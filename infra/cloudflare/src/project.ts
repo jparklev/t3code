@@ -601,115 +601,140 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       transaction: async (kind, operation, statements, access) =>
         thread.transaction(job.requestId, kind, operation, statements, access),
     };
-    const base = await project.begin(job.requestId, job.threadId);
-    const snapshot = await openRevision(revisionStore(this.env, projectId), base.revision, []);
-    const git = await openRevision(
-      {
-        get: async (key) => project.gitObject(key),
-        async put() {
-          throw new Error("Read only");
+    const host = this.env.ENVIRONMENT.getByName("default");
+    const auth = inference(this.env)[job.selection.instanceId];
+    if (!auth) throw new Error("Missing inference credentials");
+    const needTargets =
+      !job.fromAgent &&
+      Boolean(
+        this.env.T3_PEER ||
+        this.env.T3_OPUS ||
+        this.env.T3_NEON ||
+        this.env.T3_CLAUDE_PLAN === "1" ||
+        this.env.T3_ANTIGRAVITY_PLAN === "1",
+      );
+    const needConnectors = Boolean(this.env.T3_CONNECTORS);
+    let baseRevision: string | null = null;
+    let getBranchUpdates: (() => Promise<Pick<Update, "path" | "after" | "mode">[]>) | undefined;
+    const cloudHandPromise = this.env.CLOUD_TEST
+      ? (() => {
+          const box = this.env.CLOUD_TEST.getByName("box-" + job.threadId);
+          let synced: Promise<void> | undefined;
+          const ensureSynced = () =>
+            (synced ??= (async () => {
+              const updates = getBranchUpdates ? await getBranchUpdates() : [];
+              await withOverlay(this.env.REVISIONS, updates, async (overlay) => {
+                const stream = await checkoutStream(this.env.REVISIONS, {
+                  projectId,
+                  revision: baseRevision,
+                  command: "sync",
+                  timeoutSeconds: 60,
+                  target: "cloudflare",
+                  ...(overlay ? { overlay } : {}),
+                });
+                const res = await box.syncWorkspace(stream);
+                if (!res.ok) throw new Error(res.error ?? "Cloud container sync failed.");
+              });
+            })().catch((error) => {
+              synced = undefined;
+              throw error;
+            }));
+          const cloudWorkspace: Contracts.WorkspaceHost = {
+            async read(path) {
+              await ensureSynced();
+              const res = await box.fs({ op: "read", path });
+              if (res.error) throw new Error(res.error);
+              return res.text ?? null;
+            },
+            async readBytes(path) {
+              await ensureSynced();
+              const res = await box.fs({ op: "readBytes", path });
+              if (res.error) throw new Error(res.error);
+              return res.bytesBase64 != null
+                ? new Uint8Array(NodeBuffer.Buffer.from(res.bytesBase64, "base64"))
+                : (null as unknown as Uint8Array);
+            },
+            async write(path, contents) {
+              await ensureSynced();
+              const res = await box.fs({ op: "write", path, contents });
+              if (res.error) throw new Error(res.error);
+            },
+            async writeBytes(path, data, append) {
+              await ensureSynced();
+              const res = await box.fs({
+                op: "writeBytes",
+                path,
+                bytesBase64: NodeBuffer.Buffer.from(data).toString("base64"),
+                append,
+              });
+              if (res.error) throw new Error(res.error);
+            },
+            async remove(path) {
+              await ensureSynced();
+              const res = await box.fs({ op: "remove", path });
+              if (res.error) throw new Error(res.error);
+            },
+            async run(request) {
+              await ensureSynced();
+              return box.exec({
+                command: request.command,
+                cwd: request.cwd,
+                timeout_ms: request.timeout_ms,
+              });
+            },
+          };
+          return createLocalHand(nanocode, "cloudflare", cloudWorkspace);
+        })()
+      : Promise.resolve(undefined);
+
+    // Stage 1: fetch base revision, home, online Hands, targets, connectors, and cloud Hand in parallel.
+    const [base, home, onlineHands, targets, remote, cloudHand] = await Promise.all([
+      project.begin(job.requestId, job.threadId),
+      host.home(),
+      host.onlineHands().catch(() => [] as string[]),
+      needTargets ? host.targets() : Promise.resolve([]),
+      needConnectors ? host.connectors(projectId) : Promise.resolve([] as Contracts.HostTool[]),
+      cloudHandPromise,
+    ]);
+    baseRevision = base.revision;
+    const extraHands: Record<string, HandExecutor> = cloudHand ? { cloudflare: cloudHand } : {};
+
+    // Stage 2: open snapshot/git revisions and connect attached Hands in parallel.
+    const [snapshot, git, hands] = await Promise.all([
+      openRevision(revisionStore(this.env, projectId), base.revision, []),
+      openRevision(
+        {
+          get: async (key) => project.gitObject(key),
+          async put() {
+            throw new Error("Read only");
+          },
         },
-      },
-      base.git,
-      [],
-    );
+        base.git,
+        [],
+      ),
+      onlineHands.length || Object.keys(extraHands).length
+        ? connectHands(this.env.HANDS, onlineHands, extraHands)
+        : Promise.resolve(undefined),
+    ]);
+
     const branch = await fork(sql, job.requestId, [...snapshot.files, ...git.files], (path) =>
       path.startsWith(".git/") ? git.read(path) : snapshot.read(path),
     );
-    const host = this.env.ENVIRONMENT.getByName("default");
-    const home = await host.home();
+    getBranchUpdates = () => branch.updates();
     const shell = await createShell(branch.fs, { python: this.env.PYTHON, home });
-    const projectInstructions = await resolveInstructions(branch.fs, home);
-    const auth = inference(this.env)[job.selection.instanceId];
-    if (!auth) throw new Error("Missing inference credentials");
+    const resolvedDoc = await resolveInstructions(branch.fs, home);
+    const computeHint =
+      hands && hands.attached.length > 1
+        ? "Compute routing: use local WASM for reading, editing, git, and quick scripts; prefer attached personal Hands (lab-1 first, then com-0101) for native builds/tests to save cloud cost; use hand 'cloudflare' only as fallback when personal Hands are offline or for isolated/parallel container bursts."
+        : undefined;
+    const projectInstructions =
+      [resolvedDoc, computeHint].filter(Boolean).join("\n\n") || undefined;
     const progress = async (update: Progress) => {
       await host.progress(job.threadId, job.requestId, update);
     };
     const native =
       this.env.T3_ADMIN || this.env.CLOUD_TEST ? execution(this.env, projectId) : undefined;
     const workspace = shell.workspace();
-    const extraHands: Record<string, HandExecutor> = {};
-    if (this.env.CLOUD_TEST) {
-      const box = this.env.CLOUD_TEST.getByName("box-" + job.threadId);
-      let synced: Promise<void> | undefined;
-      const ensureSynced = () =>
-        (synced ??= (async () => {
-          await withOverlay(this.env.REVISIONS, await branch.updates(), async (overlay) => {
-            const stream = await checkoutStream(this.env.REVISIONS, {
-              projectId,
-              revision: base.revision,
-              command: "sync",
-              timeoutSeconds: 60,
-              target: "cloudflare",
-              ...(overlay ? { overlay } : {}),
-            });
-            const res = await box.syncWorkspace(stream);
-            if (!res.ok) throw new Error(res.error ?? "Cloud container sync failed.");
-          });
-        })().catch((error) => {
-          synced = undefined;
-          throw error;
-        }));
-      const cloudWorkspace: Contracts.WorkspaceHost = {
-        async read(path) {
-          await ensureSynced();
-          const res = await box.fs({ op: "read", path });
-          if (res.error) throw new Error(res.error);
-          return res.text ?? null;
-        },
-        async readBytes(path) {
-          await ensureSynced();
-          const res = await box.fs({ op: "readBytes", path });
-          if (res.error) throw new Error(res.error);
-          return res.bytesBase64 != null
-            ? new Uint8Array(NodeBuffer.Buffer.from(res.bytesBase64, "base64"))
-            : (null as unknown as Uint8Array);
-        },
-        async write(path, contents) {
-          await ensureSynced();
-          const res = await box.fs({ op: "write", path, contents });
-          if (res.error) throw new Error(res.error);
-        },
-        async writeBytes(path, data, append) {
-          await ensureSynced();
-          const res = await box.fs({
-            op: "writeBytes",
-            path,
-            bytesBase64: NodeBuffer.Buffer.from(data).toString("base64"),
-            append,
-          });
-          if (res.error) throw new Error(res.error);
-        },
-        async remove(path) {
-          await ensureSynced();
-          const res = await box.fs({ op: "remove", path });
-          if (res.error) throw new Error(res.error);
-        },
-        async run(request) {
-          await ensureSynced();
-          return box.exec({
-            command: request.command,
-            cwd: request.cwd,
-            timeout_ms: request.timeout_ms,
-          });
-        },
-      };
-      extraHands.cloudflare = await createLocalHand(nanocode, "cloudflare", cloudWorkspace);
-    }
-    const onlineHands = await host.onlineHands().catch(() => []);
-    const hands =
-      onlineHands.length || Object.keys(extraHands).length
-        ? await connectHands(this.env.HANDS, onlineHands, extraHands)
-        : undefined;
-    const targets =
-      !job.fromAgent &&
-      (this.env.T3_PEER ||
-        this.env.T3_OPUS ||
-        this.env.T3_NEON ||
-        this.env.T3_CLAUDE_PLAN === "1" ||
-        this.env.T3_ANTIGRAVITY_PLAN === "1")
-        ? await host.targets()
-        : [];
     const delegate = makeDelegation(targets, async (call, input) => {
       try {
         const changes =
@@ -721,9 +746,6 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         };
       }
     });
-    const remote: Contracts.HostTool[] = this.env.T3_CONNECTORS
-      ? await host.connectors(projectId)
-      : [];
     const conversations = threadTools(targets);
     const tools = [
       ...conversations,

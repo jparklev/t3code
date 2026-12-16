@@ -180,7 +180,7 @@ export async function connectHands(
           webSocket.accept();
           return webSocket as unknown as Contracts.MessageSocket;
         },
-        { max_frame_bytes: maxFrameBytes, timeout_ms: 5000 },
+        { max_frame_bytes: maxFrameBytes, timeout_ms: 1500 },
       ).catch(() => undefined);
       if (!executor) return;
       if (executor.catalog && Remote.toolsOnly(executor.catalog))

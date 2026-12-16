@@ -457,7 +457,8 @@ export const handlers = (
           Effect.tap(() =>
             operation === "status" || operation === "listRefs" ? Effect.void : changed,
           ),
-          serial,
+          (effect) =>
+            operation === "status" || operation === "listRefs" ? effect : serial(effect),
           Effect.mapError(
             (cause) =>
               new GitCommandError({
@@ -776,7 +777,6 @@ export const handlers = (
                 return sh.entries(prefix);
               }),
             ),
-            serial,
             Effect.mapError(
               (cause) =>
                 new ProjectListEntriesError({ cause, cwd, failure: "directory_list_failed" }),
@@ -864,7 +864,6 @@ export const handlers = (
                 };
               }),
             ),
-            serial,
             Effect.mapError(
               (cause) =>
                 new ProjectReadFileError({ cause, cwd, relativePath, failure: "operation_failed" }),
