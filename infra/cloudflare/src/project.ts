@@ -277,6 +277,32 @@ export class Project extends DurableObject<Env> {
     if (!this.ctx.storage.kv.get("initialized")) return [];
     return discoverProjectSkills(this.filesystem());
   }
+  async runGate(script: string): Promise<{ ok: boolean; exitCode: number; output: string }> {
+    if (!this.ctx.storage.kv.get("initialized"))
+      return { ok: false, exitCode: 1, output: "Project not initialized." };
+    const shell = await createShell(this.filesystem(), { python: this.env.PYTHON });
+    const controller = new AbortController();
+    // oxlint-disable-next-line effecttsgo/global-timers -- Bound gate script execution inside WASM sandbox.
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const result = await shell
+        .workspace()
+        .run({ command: script, cwd: "/workspace", timeout_ms: 15_000 }, controller.signal);
+      return {
+        ok: result.exit_code === 0,
+        exitCode: result.exit_code,
+        output: [result.stdout, result.stderr].filter(Boolean).join("\n").slice(0, 4000),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        exitCode: 1,
+        output: error instanceof Error ? error.message : "Gate script failed.",
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   async revisions(restore?: { revision: string; expected: string }) {
     if (!this.ctx.storage.kv.get("initialized")) throw new Error("Unknown project.");
     return this.exclusive(async () => {
@@ -626,11 +652,35 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       ? await host.connectors(projectId)
       : [];
     const conversations = threadTools(targets);
+    const boardTools: Contracts.HostTool[] = [
+      {
+        name: "board_status",
+        effect: "idempotent",
+        description:
+          "List tasks on this project's Nanocode Board (scheduled runs, queued webhooks, and active work).",
+        parameters: { type: "object", properties: {}, additionalProperties: false },
+      },
+      {
+        name: "board_steer",
+        effect: "idempotent",
+        description: "Send a mandatory mid-run steering note to a task on the Nanocode Board.",
+        parameters: {
+          type: "object",
+          properties: {
+            taskId: { type: "string" },
+            message: { type: "string" },
+          },
+          required: ["taskId", "message"],
+          additionalProperties: false,
+        },
+      },
+    ];
     const tools = [
       ...conversations,
       ...(native?.tools ?? []),
       ...(delegate ? [delegate.tool] : []),
       ...projectTools,
+      ...boardTools,
       ...remote,
     ];
     const actions: NonNullable<Contracts.RuntimeOptions["tools"]> = {
@@ -643,6 +693,8 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           return host.conversation(job.threadId, job.requestId, name, input);
         if (name === "project_history") return project.listHistory(job.requestId);
         if (name === "project_memory") return project.memory(job.requestId, input);
+        if (name === "board_status" || name === "board_steer")
+          return host.boardTool(projectId, name, input);
         if (remote.some((t) => t.name === name)) return host.callConnector(projectId, name, input);
         return { error: "Unknown tool." };
       },

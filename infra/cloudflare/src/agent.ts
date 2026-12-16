@@ -298,7 +298,7 @@ export async function runAgent(input: {
         hands: !!attachedHands,
         ...(attachedHands ? { attached_hands: attachedHands.attached } : {}),
         host_cells: !!cells,
-        subagents: false,
+        subagents: !neon && !("signal" in input.inference),
         ...(input.delegation ? { tools: input.delegation.tools } : {}),
       },
       {

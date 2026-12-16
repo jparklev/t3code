@@ -27,6 +27,8 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as NetAddress from "effect/net/NetAddress";
 import * as Digest from "effect/crypto/Digest";
+import * as Mac from "effect/crypto/Mac";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import { RpcSerialization, RpcServer } from "effect/rpc";
 import { Socket, SocketServer } from "effect/socket";
 import * as EventSink from "../../../apps/server/src/orchestration-v2/EventSink.ts";
@@ -104,7 +106,13 @@ const runtime = (
     handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, hands).pipe(
       Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
-      Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
+      Layer.provide(
+        Layer.mergeAll(
+          Sqlite.layer({ storage }),
+          Digest.layerWebCrypto,
+          Mac.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto)),
+        ),
+      ),
     ),
   );
 };
@@ -230,6 +238,38 @@ export class Environment extends DurableObject<Env> {
       targets: await Effect.runPromise(targets),
     };
   }
+  async boardTool(projectId: string, name: string, input: unknown): Promise<unknown> {
+    return this.services.runPromise(
+      Effect.flatMap(Turns, ({ serial, schedule }) =>
+        serial(
+          Effect.gen(function* () {
+            if (name === "board_status") {
+              const tasks = yield* schedule.boardTasks(projectId);
+              return {
+                tasks: tasks.map((task) => ({
+                  id: task.id,
+                  stage: task.stage,
+                  phase: task.phase,
+                  labels: task.labels,
+                  attempts: task.attempts,
+                  outcome: task.outcome,
+                })),
+              };
+            }
+            const { taskId, message } = (input ?? {}) as { taskId?: unknown; message?: unknown };
+            if (typeof taskId !== "string" || typeof message !== "string" || !message.trim()) {
+              return { error: "Expected taskId and non-empty message." };
+            }
+            const tasks = yield* schedule.boardTasks(projectId);
+            if (!tasks.some((task) => task.id === taskId)) {
+              return { error: "Unknown board task for this project." };
+            }
+            return yield* schedule.steer(taskId, message.trim());
+          }),
+        ),
+      ),
+    );
+  }
   async onlineHands() {
     return this.machine.onlineNames();
   }
@@ -262,6 +302,40 @@ export class Environment extends DurableObject<Env> {
   }
   private async handle(request: Request) {
     const path = new URL(request.url).pathname;
+    const hookMatch = path.match(/^\/api\/hooks\/([^/]+)\/([^/]+)$/);
+    if (hookMatch && ["POST", "PUT", "PATCH", "GET"].includes(request.method)) {
+      const taskId = decodeURIComponent(hookMatch[1]!);
+      const token = decodeURIComponent(hookMatch[2]!);
+      const rawBody = new Uint8Array(await request.arrayBuffer());
+      if (rawBody.length > 512 * 1024) return new Response("Payload too large.", { status: 413 });
+      const url = new URL(request.url);
+      const headers: Record<string, string> = {};
+      request.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+      const result = await this.services.runPromise(
+        Effect.flatMap(Turns, ({ serial, schedule }) =>
+          serial(
+            schedule.handleWebhook(
+              taskId,
+              token,
+              {
+                method: request.method,
+                path: url.pathname,
+                query: url.search.startsWith("?") ? url.search.slice(1) : "",
+                headers,
+                bodyText: new TextDecoder().decode(rawBody),
+              },
+              rawBody,
+            ),
+          ),
+        ),
+      );
+      return Response.json(result.body, {
+        status: result.status,
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
     if (path === "/peer") {
       if (
         !this.env.T3_PEER ||
@@ -450,7 +524,8 @@ export default {
         "/api/auth/browser-session",
         "/api/orchestration/shell",
       ].includes(path) &&
-      !path.startsWith("/api/orchestration/threads/")
+      !path.startsWith("/api/orchestration/threads/") &&
+      !path.startsWith("/api/hooks/")
     )
       return new Response(null, { status: 404 });
     return env.ENVIRONMENT.getByName("default").fetch(request);

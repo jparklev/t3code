@@ -576,9 +576,7 @@ it.live(
             schedule: yield* soon(2),
           });
           for (const unsupported of [
-            { schedule: { type: "webhook" } },
             { workspaceStrategy: { type: "worktree", baseRef: "main" } },
-            { gateScript: "true" },
             {
               modelSelection: {
                 ...input.modelSelection,
@@ -1496,4 +1494,135 @@ it.live("exposes synced user skills and project skills through config and tools.
       ],
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "runs gateScript in WASM sandbox and handles edge webhooks with HMAC, filters, and Board dedupe",
+  () =>
+    Effect.gen(function* () {
+      const { start, token } = yield* prepare({ T3_NEON: "test-neon-key" });
+      const worker = yield* start;
+      const client = yield* connect(worker.port, token);
+      const config = yield* client["server.getConfig"]({});
+      NodeAssert.equal(config.environment.capabilities.scheduledTaskGateScripts, true);
+
+      const { projectId, workspaceRoot: cwd } = yield* client["projects.createNew"]({
+        name: "Board schedules test",
+      });
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+      };
+
+      // 1. gateScript fails -> skips without creating any thread or waking an LLM.
+      const gated = yield* client["scheduledTasks.upsert"]({
+        title: "Gated check",
+        prompt: "Investigate flag",
+        enabled: true,
+        projectId,
+        schedule: { type: "interval", everyMs: 3_600_000 },
+        gateScript: "test -f /workspace/ready.flag",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+      });
+      const skipped = yield* client["scheduledTasks.runNow"]({ id: gated.task.id });
+      NodeAssert.equal(skipped.task.runCount, 1);
+      NodeAssert.equal(skipped.task.lastRunStatus, "succeeded");
+      NodeAssert.equal(skipped.task.threadId, null);
+      const shell = yield* Stream.runHead(client["orchestration.subscribeShell"]({}));
+      NodeAssert.ok(Option.isSome(shell) && shell.value.kind === "snapshot");
+      NodeAssert.equal(shell.value.snapshot.threads.length, 0);
+
+      // 2. Edge webhook with HMAC-SHA256, filter, and Board replayKey dedupe.
+      const secret = "hook-secret";
+      const hooked = yield* client["scheduledTasks.upsert"]({
+        title: "PR webhook",
+        prompt: "Handle {{body.action}} #{{body.id}}",
+        enabled: true,
+        projectId,
+        schedule: {
+          type: "webhook",
+          signature: { header: "x-sig", prefix: "sha256=", encoding: "hex", secret },
+          filters: [{ path: "body.action", op: "equals", value: "opened" }],
+          dedupe: { replayKey: "{{body.id}}" },
+        },
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+      });
+      const hookPath = hooked.task.webhook?.path;
+      if (!hookPath || !hookPath.startsWith("/api/hooks/")) {
+        return NodeAssert.fail("expected webhook path");
+      }
+      NodeAssert.equal(hooked.task.webhook?.hasSecret, true);
+
+      const sign = async (body: string) => {
+        const key = await crypto.subtle.importKey(
+          "raw",
+          new TextEncoder().encode(secret),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"],
+        );
+        const mac = new Uint8Array(
+          await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)),
+        );
+        return "sha256=" + Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
+      };
+
+      // Wrong URL token -> 401
+      const badToken = yield* Effect.promise(() =>
+        worker.fetch(hookPath.replace(/[^/]+$/, "wrong-token"), { method: "POST", body: "{}" }),
+      );
+      NodeAssert.equal(badToken.status, 401);
+
+      // Bad signature -> 401
+      const badSig = yield* Effect.promise(() =>
+        worker.fetch(hookPath, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-sig": "sha256=deadbeef" },
+          body: JSON.stringify({ action: "opened", id: "evt-1" }),
+        }),
+      );
+      NodeAssert.equal(badSig.status, 401);
+
+      // Valid signature, filtered out -> 202 filtered
+      const closedBody = JSON.stringify({ action: "closed", id: "evt-0" });
+      const closedSig = yield* Effect.promise(() => sign(closedBody));
+      const filtered = yield* Effect.promise(async () => {
+        const res = await worker.fetch(hookPath, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-sig": closedSig },
+          body: closedBody,
+        });
+        return { status: res.status, body: (await res.json()) as { status?: string } };
+      });
+      NodeAssert.equal(filtered.status, 202);
+      NodeAssert.equal(filtered.body.status, "filtered");
+
+      // Valid signature, matching filter -> 202 accepted; replay -> 202 duplicate
+      const openedBody = JSON.stringify({ action: "opened", id: "evt-1" });
+      const openedSig = yield* Effect.promise(() => sign(openedBody));
+      const postOpened = () =>
+        Effect.promise(async () => {
+          const res = await worker.fetch(hookPath, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-sig": openedSig },
+            body: openedBody,
+          });
+          return { status: res.status, body: (await res.json()) as { status?: string } };
+        });
+      const first = yield* postOpened();
+      NodeAssert.equal(first.status, 202, JSON.stringify(first.body));
+      NodeAssert.equal(first.body.status, "accepted");
+      const replay = yield* postOpened();
+      NodeAssert.equal(replay.status, 202, JSON.stringify(replay.body));
+      NodeAssert.equal(replay.body.status, "duplicate");
+
+      // Keep cwd referenced cleanly
+      NodeAssert.ok(cwd.startsWith("/projects/"));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

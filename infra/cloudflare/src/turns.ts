@@ -484,7 +484,12 @@ const make = Effect.fn("Turns.make")(function* (
     active,
     pending: () => pending().length > 0,
     changed,
-    start: Effect.fn("Turns.startScheduled")(function* (task: ScheduledTask) {
+    runGate: (projectId, script) =>
+      Effect.promise(async () => (await open(projectId)).runGate(script)),
+    start: Effect.fn("Turns.startScheduled")(function* (
+      task: ScheduledTask,
+      promptOverride?: string,
+    ) {
       const threadId = task.threadId ?? ThreadId.make(uuid());
       const author = { createdBy: task.createdBy, creationSource: task.creationSource };
       yield* dispatch(
@@ -496,7 +501,7 @@ const make = Effect.fn("Turns.make")(function* (
           modelSelection: task.modelSelection,
           commandId: CommandId.make(uuid()),
           messageId: MessageId.make(uuid()),
-          text: task.prompt,
+          text: promptOverride ?? task.prompt,
           attachments: [],
           dispatchMode: { type: "start_immediately" },
         },
