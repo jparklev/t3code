@@ -8,7 +8,7 @@ import {
   type Pack,
 } from "../cloud-test/commands.ts";
 import type { Update } from "./fork.ts";
-import type { Edit } from "./proposal.ts";
+
 import { digest } from "./revisions.ts";
 
 export type NativeJob = {
@@ -25,14 +25,10 @@ const encoder = new TextEncoder();
 // applying its own writes. The private overlay never enters published history.
 export async function withOverlay<T>(
   bucket: R2Bucket,
-  updates: Update[],
-  prerequisites: Edit[][],
+  updates: Pick<Update, "path" | "after" | "mode">[],
   run: (overlay: NativeJob["overlay"]) => Promise<T>,
 ) {
   const changes = new Map<string, { data: Uint8Array | null; mode: number }>();
-  for (const edits of prerequisites)
-    for (const { path, after } of edits)
-      changes.set(path, { data: after === null ? null : encoder.encode(after), mode: 0o644 });
   for (const { path, after, mode } of updates) {
     if (!path.startsWith("/workspace/") || path.startsWith("/workspace/.git/")) continue;
     changes.set(path.slice(11), { data: after, mode: mode ?? 0o644 });
@@ -83,7 +79,8 @@ export async function checkoutStream(bucket: Source, job: NativeJob, cached = ne
     if (index.links) throw new Error("Native checkouts cannot include symbolic links.");
     packs = index.packs;
   }
-  if (overlay) packs.push(overlay.pack);
+  const extra = overlay && { ...overlay.pack };
+  if (extra) packs.push(extra);
   let total = 0,
     count = 0;
   for (const pack of packs) {
@@ -111,7 +108,7 @@ export async function checkoutStream(bucket: Source, job: NativeJob, cached = ne
       while (index < packs.length) {
         const pack = packs[index++]!;
         if (pack.cached) continue;
-        const key = pack === overlay?.pack ? overlay.key : prefix + "pack/" + pack.hash;
+        const key = overlay && pack === extra ? overlay.key : prefix + "pack/" + pack.hash;
         const data = await bucket.get(key);
         if (!data) throw new Error("Missing checkout pack.");
         controller.enqueue(new Uint8Array(await data.arrayBuffer()));

@@ -2,9 +2,9 @@ import { unpack } from "./cloud-test/commands.ts";
 import { checkoutStream } from "./src/checkout.ts";
 import { nativeTests } from "./src/machine.ts";
 import { openRevision, publish } from "./src/revisions.ts";
-import { fork, merge } from "./src/fork.ts";
+import { fork, merge, listing } from "./src/fork.ts";
 import { SqlFileSystem } from "nanocode-ts/bash";
-import { applyEdits, changes, overlay, readTree } from "./src/proposal.ts";
+import { applyEdits, changes, overlay } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
 import { coordinate } from "./src/delegate.ts";
 import * as NodeAssert from "node:assert/strict";
@@ -781,11 +781,27 @@ it.live(
           { ...row, type: "assistant_message", text: "hello", phase: "final_answer" },
         ],
       );
+      // Switching only effort should preserve the tool history inside the same Nanocode session.
+      yield* client["orchestration.dispatchCommand"]({
+        type: "thread.model-selection.set",
+        threadId: thread.id,
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6.3-astra",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      });
       // Exercise the real Nanocode tool host. Another project's thread ID is not a grant.
       yield* client["orchestration.dispatchCommand"](send(thread.id, "Find our sibling."));
       const peer = { environmentId: "cloudflare", threadId: sibling };
       const foreign = all.find((t) => t.projectId !== once.projectId)!;
       let request = yield* Queue.take(requests);
+      NodeAssert.match(request.frame, /echo out; exit 3/);
+      NodeAssert.ok(
+        request.frame.includes("persistent-mode instructions no longer apply."),
+        "Persistent mode still active",
+      );
       for (const [n, name, args, expected] of [
         [1, "t3_thread_list", { query: "sibling" }, sibling],
         [9, "t3_thread_search", { query: "Find our sibling." }, "Find our sibling."],
@@ -814,6 +830,11 @@ it.live(
         );
         request = yield* Queue.take(requests);
         NodeAssert.ok(request.frame.includes(expected), request.frame.slice(-1000));
+        if (name === "t3_thread_search")
+          NodeAssert.match(
+            JSON.stringify(JSON.parse(request.frame).input.at(-1).output),
+            /Find our sibling/,
+          );
       }
       // The owner can lend that thread, read-only, while the turn runs.
       const { projectId } = once;
@@ -1029,7 +1050,14 @@ it("isolates sibling proposals, composes prerequisites and checks all preimages 
       fs.write("/workspace/" + name, new TextEncoder().encode(value));
     await write("a", "seed");
     await write(".env.local", "excluded");
-    const base = await readTree(fs);
+    const readTree = async () =>
+      Promise.all(
+        (await listing(fs, () => {})).map(async ({ path }) => ({
+          path,
+          text: new TextDecoder().decode(await fs.read("/workspace/" + path)),
+        })),
+      );
+    const base = await readTree();
     NodeAssert.deepEqual(base, [{ path: "a", text: "seed" }]);
     const left = changes(base, [{ path: "a", text: "new" }]);
     const right = changes(base, [{ path: "dir/b", text: "extra" }]);
@@ -1041,15 +1069,15 @@ it("isolates sibling proposals, composes prerequisites and checks all preimages 
       () => overlay(base, [left, changes(base, [{ path: "a", text: null }])]),
       /Conflicting/,
     );
-    NodeAssert.deepEqual(await readTree(fs), base);
+    NodeAssert.deepEqual(await readTree(), base);
     for (const path of ["../outside", "a/b", ".git/config", "p/.ENV", "/absolute", "A", "\\root"])
       NodeAssert.throws(() => changes(base, [{ path, text: "bad" }]));
     await write("a", "changed");
     await NodeAssert.rejects(applyEdits(fs, [...right, ...left]), /Parent changed/);
-    NodeAssert.deepEqual(await readTree(fs), [{ path: "a", text: "changed" }]);
+    NodeAssert.deepEqual(await readTree(), [{ path: "a", text: "changed" }]);
     await applyEdits(fs, right);
-    await applyEdits(fs, changes(await readTree(fs), [{ path: "a", text: null }]));
-    NodeAssert.deepEqual(await readTree(fs), [{ path: "dir/b", text: "extra" }]);
+    await applyEdits(fs, changes(await readTree(), [{ path: "a", text: null }]));
+    NodeAssert.deepEqual(await readTree(), [{ path: "dir/b", text: "extra" }]);
   } finally {
     db.close();
   }
@@ -1124,6 +1152,19 @@ it("forks a large workspace lazily and resumes the same proposal after reopening
       updated.find((f) => f.path === "file1099")?.bytes,
       bytes("z".repeat(1024)),
     );
+    // A cached checkout on a disconnected Hand must not change the next target's download.
+    const [hash, data] = [...cache.entries()][0]!;
+    const pack = { hash, files: [{ path: "script", mode: 0o755, size: data.length }] };
+    const retry = {
+      ...job,
+      revision: null,
+      overlay: { key: "v1/test/pack/" + hash, pack, removed: [] },
+    };
+    await new Response(await checkoutStream(bucket, retry, new Set([hash]))).arrayBuffer();
+    const cold = await unpack(
+      new Uint8Array(await new Response(await checkoutStream(bucket, retry)).arrayBuffer()),
+    );
+    NodeAssert.deepEqual([...cold.files][0]?.bytes, data);
     initial[initial.length - 1] = 0;
     await NodeAssert.rejects(unpack(initial), /hash mismatch/);
     const { files, read } = await openRevision(store, base, [

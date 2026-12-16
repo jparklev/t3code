@@ -179,12 +179,13 @@ export async function runAgent(input: {
     published: publish,
   });
   try {
+    const thinking = reasoning(input.selection) as Contracts.Thinking;
     await runtime.open(
       {
         provider: claude ? "claude" : "codex",
         model: input.selection.model,
         // The WASM catalog includes ultra and persistent ahead of the SDK declarations.
-        thinking: reasoning(input.selection) as Contracts.Thinking,
+        thinking,
         subscription,
         endpoint: claude ? anthropic : subscription ? "https://chatgpt.com/backend-api/codex" : api,
         session_id: input.session,
@@ -220,6 +221,7 @@ export async function runAgent(input: {
         ...transport(input.inference),
       },
     );
+    if (thinking) await runtime.setThinking(thinking);
     await input.progress({ type: "ready" });
     const submitted = await runtime.submit(input.session, {
       request_id: input.requestId,

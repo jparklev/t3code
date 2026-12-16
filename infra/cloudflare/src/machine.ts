@@ -8,36 +8,7 @@ import type {
 import { checkoutStream, type NativeJob } from "./checkout.ts";
 import type { R2Bucket } from "@cloudflare/workers-types";
 import { Remote, type Contracts } from "nanocode-ts";
-import type { FileSystem } from "nanocode-ts/bash";
-
-export async function checkout<T>(
-  fs: FileSystem.FileSystem,
-  encode: (path: string, data: Uint8Array) => Promise<T> | T,
-) {
-  const files: T[] = [];
-  let bytes = 0;
-  const visit = async (dir: string) => {
-    for (const name of await fs.list("/workspace/" + dir)) {
-      if ([".git", "target", "node_modules"].includes(name) || name.startsWith(".env")) continue;
-      const path = dir + name;
-      if (path.length > 512 || files.length >= 1024)
-        throw new Error("Too many files or path too long.");
-      const absolute = "/workspace/" + path;
-      const stat = await fs.lstat?.(absolute);
-      if (!stat || stat.kind === "symlink") throw new Error("Checkouts require regular files.");
-      if (stat.kind === "directory") {
-        await visit(path + "/");
-        continue;
-      }
-      bytes += stat.size;
-      if (bytes > 2 * 1024 * 1024) throw new Error("Checkout exceeds 2 MiB.");
-      files.push(await encode(path, await fs.read(absolute)));
-    }
-  };
-  await visit("");
-  return files;
-}
-
+import type { HandRelay } from "nanocode-ts/cloudflare";
 // "lost" means the connection dropped or timed out after dispatch. Tests change nothing outside
 // their container, so the caller may run any unavailable test elsewhere.
 export type NativeResult =
@@ -93,8 +64,8 @@ export class Machines {
   private readonly tickets = new Map<string, NativeJob>();
   private readonly busy = new Set<string>();
   private readonly storage: DurableObjectStorage;
-  private readonly relays: DurableObjectNamespace;
-  constructor(storage: DurableObjectStorage, relays: DurableObjectNamespace) {
+  private readonly relays: DurableObjectNamespace<HandRelay>;
+  constructor(storage: DurableObjectStorage, relays: DurableObjectNamespace<HandRelay>) {
     this.storage = storage;
     this.relays = relays;
   }
@@ -112,8 +83,7 @@ export class Machines {
   async available() {
     const hands = await Promise.all(
       this.names().map(async (name) => {
-        const response = await this.relays.getByName(name).fetch(relayUrl("hand"));
-        return (await response.json<{ hands: string[] }>()).hands.length ? name : null;
+        return (await this.relays.getByName(name).status()).hands.length ? name : null;
       }),
     );
     return hands.filter((name) => name !== null);

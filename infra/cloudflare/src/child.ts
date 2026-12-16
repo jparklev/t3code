@@ -52,7 +52,17 @@ export async function execute(
     const { files, read } = await openRevision(store, source.revision, source.edits);
     const branch = await fork(sql, task.threadId, files, read);
     workspace = branch;
-    native = execution(env, task.projectId, source.revision, () => branch.updates(), source.edits);
+    if (env.T3_ADMIN) {
+      const inherited = source.edits.flat().map(({ path, after }) => ({
+        path: "/workspace/" + path,
+        after: after === null ? null : new TextEncoder().encode(after),
+        mode: files.find((file) => file.path === path)?.mode ?? 0o644,
+      }));
+      native = execution(env, task.projectId, source.revision, async () => [
+        ...inherited,
+        ...(await branch.updates()),
+      ]);
+    }
   }
   const fs = workspace?.fs ?? SqlFileSystem.create(sql, { scope: task.threadId });
   const shell = await Bash.create({ fs, cwd: "/workspace", psh });

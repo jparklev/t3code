@@ -49,7 +49,7 @@ Use **Current checkout**, **Full access**, and default interaction mode.
 Luna remains the project default. GPT-6.3 Astra offers Persistent under
 Reasoning. With `T3_OPUS` configured, choose **Nanocode · Claude** for
 Opus 5.5, including scheduled work. Hosted Codex and Opus roots use JavaScript
-Code Mode. Children and local environments without Worker Loader call tools directly. Changing model or reasoning starts
+Code Mode. Children and local environments without Worker Loader call tools directly. Changing reasoning effort updates the current Nanocode session in place, retaining tool history. Changing the model starts
 a new Nanocode session in the same T3 thread with up to 32,000 characters
 of recent completed dialogue.
 The Durable Object keeps the transcript and checkout. New turns stream
@@ -372,7 +372,9 @@ does not grant permission to use its Docker daemon.
 
 Each job references an immutable R2 revision plus up to 32 MiB of private edits.
 The Worker streams hashed packs through a one-use ticket to a Hand, or directly
-to the container. The Hand reuses unchanged packs from the last checkout.
+to the container. The Hand reuses unchanged packs from the last checkout. Temporary edits are deleted
+after the job. For crash cleanup, add an R2 lifecycle rule with
+`pnpm exec wrangler r2 bucket lifecycle add t3-nanocode-revisions expire-native-overlays native/ --expire-days 1`.
 Only output and exit status return. Checkouts allow 128 MiB and 50,000 files,
 excluding Git, symlinks, `.env*`, `target` and `node_modules`. Cargo needs
 vendored dependencies. No host mounts are shared. Trust each Hand with the files.

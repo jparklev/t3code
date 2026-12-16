@@ -9,16 +9,10 @@ import {
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type { FileSystem } from "nanocode-ts/bash";
 import type { Files, Replacements } from "./peerRpc.ts";
-import { checkout } from "./machine.ts";
 
 export type Edit = { path: string; before: string | null; after: string | null };
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
-export async function readTree(fs: FileSystem.FileSystem) {
-  const files = await checkout(fs, (path, data) => ({ path, text: decoder.decode(data) }));
-  validate(files);
-  return files;
-}
 export function validate(files: Files) {
   if (files.length > 1024 || encoder.encode(JSON.stringify(files)).length > 512 * 1024)
     throw new Error("A project snapshot must fit in 512 KiB of JSON and 1,024 files.");

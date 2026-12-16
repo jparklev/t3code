@@ -39,7 +39,6 @@ import type { Env } from "./worker.ts";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { modelSelectionsEqual } from "../../../packages/shared/src/model.ts";
-import { reasoning } from "./models.ts";
 
 import { makeSchedule, supported } from "./schedule.ts";
 
@@ -528,16 +527,14 @@ const make = Effect.fn("Turns.make")(function* (
       return;
     }
     const slot = "thread-session:" + threadId;
-    // Nanocode binds the model and effort when creating a session. Keep the T3
-    // thread and checkout on a switch, carrying recent dialogue across the boundary.
-    const key = run.modelSelection.model + "/" + reasoning(run.modelSelection);
+    const key = run.modelSelection.model;
     type Session = { id: string; key: string; since: number; handoff?: string };
     const current = storage.kv.get<Session>(slot);
     const legacy =
       storage.kv.get<{ since?: number }>("project-session:" + threadId) ??
       storage.kv.get<{ since?: number }>("session:" + threadId);
     const session: Session =
-      current?.key === key
+      current && (current.key === key || current.key.startsWith(key + "/"))
         ? current
         : {
             id: Contracts.sessionUuid(),

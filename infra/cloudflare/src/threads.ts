@@ -155,27 +155,39 @@ export function directory(
       .toArray()[0];
   return {
     list,
-    search: (query: string) =>
-      sql
+    search: (query: string) => {
+      const indexed =
+        Array.from(query).length >= 3 &&
+        sql
+          .exec("SELECT 1 FROM sqlite_schema WHERE name='orchestration_v2_message_search'")
+          .toArray().length > 0;
+      const filter = indexed
+        ? "AND m.rowid IN (SELECT rowid FROM orchestration_v2_message_search(?))"
+        : "";
+      const phrase = '"' + query.replaceAll(/['‘’]/g, "'").replaceAll('"', '""') + '"';
+      return sql
         .exec<{ id: string; title: string; role: string; at: string; excerpt: string }>(
           `
       WITH messages AS (
         SELECT t.thread_id id,t.title,m.role,m.created_at at,json_extract(m.payload_json,'$.text') text
         FROM orchestration_v2_projection_messages m JOIN orchestration_v2_projection_threads t USING(thread_id)
         WHERE t.project_id=? AND t.deleted_at IS NULL AND t.archived_at IS NULL AND m.streaming=0
-        AND m.role IN ('user','assistant')
+        ${filter}
+        AND (m.role='assistant' OR (m.role='user' AND coalesce(json_extract(m.payload_json,'$.createdBy'),'user')='user'))
         AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'
       ), hits AS (SELECT *,instr(lower(text),lower(?)) pos FROM messages)
       SELECT id,title,role,at,substr(text,max(1,pos-240),800) excerpt FROM hits WHERE pos>0
       ORDER BY at DESC LIMIT 20`,
           projectId,
+          ...(indexed ? [phrase] : []),
           query,
         )
         .toArray()
         .map(({ id, title, ...hit }) => ({
           ...linked({ environmentId: local, threadId: ThreadId.make(id), title }),
           ...hit,
-        })),
+        }));
+    },
     remember: (ref: Ref) => kv.put(remoteKey(ref), ref),
     remote: (ref: ThreadKey) => kv.get<Ref>(remoteKey(ref)),
     shared: (ref: ThreadKey) => shared.find((other) => sameThread(ref, other)),

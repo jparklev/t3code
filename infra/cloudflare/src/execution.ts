@@ -3,15 +3,14 @@ import { nativeCommand, validTimeout } from "../cloud-test/commands.ts";
 import type { Env } from "./worker.ts";
 import { withOverlay } from "./checkout.ts";
 import type { Update } from "./fork.ts";
-import type { Edit } from "./proposal.ts";
+
 import { nativeTests } from "./machine.ts";
 
 export function execution(
   env: Env,
   projectId: string,
   revision: string | null,
-  updates: () => Promise<Update[]>,
-  prerequisites: Edit[][] = [],
+  updates: () => Promise<Pick<Update, "path" | "after" | "mode">[]>,
 ) {
   const host = env.ENVIRONMENT.getByName("default");
   const inventory = async () => host.execution(projectId);
@@ -23,7 +22,7 @@ export function execution(
       timeoutSeconds ??= defaults.timeoutSeconds;
     }
     const job = { projectId, revision, command, target, timeoutSeconds };
-    return withOverlay(env.REVISIONS, await updates(), prerequisites, async (overlay) =>
+    return withOverlay(env.REVISIONS, await updates(), async (overlay) =>
       host.nativeTest(overlay ? { ...job, overlay } : job),
     );
   };

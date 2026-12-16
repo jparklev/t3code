@@ -58,7 +58,7 @@ export interface Env extends Partial<Hosted> {
   PROJECT: DurableObjectNamespace<Project>;
   REVISIONS: import("@cloudflare/workers-types").R2Bucket;
   CLOUD_TEST?: CloudTestNamespace;
-  HANDS: DurableObjectNamespace;
+  HANDS: DurableObjectNamespace<import("nanocode-ts/cloudflare").HandRelay>;
   T3_PEER?: string;
   T3_CONNECTORS?: string;
   T3_THREAD_SHARES?: string;

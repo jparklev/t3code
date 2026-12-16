@@ -399,15 +399,17 @@ export class Project extends DurableObject<Env> {
     if (!key.startsWith("proposal:")) return "Unknown proposal.";
     const storage = this.ctx.storage;
     try {
-      return await storage.transaction(async (txn) => {
-        const saved = await txn.get<Edit[] | boolean>(key);
-        if (typeof saved === "boolean")
-          return saved === accept ? null : "Proposal already resolved.";
-        if (!Array.isArray(saved) || !saved.length) return "Unknown proposal.";
-        if (accept) await applyEdits((await this.shell()).fs, saved);
-        await txn.put(key, accept);
-        return null;
-      });
+      return await this.exclusive(() =>
+        storage.transaction(async (txn) => {
+          const saved = await txn.get<Edit[] | boolean>(key);
+          if (typeof saved === "boolean")
+            return saved === accept ? null : "Proposal already resolved.";
+          if (!Array.isArray(saved) || !saved.length) return "Unknown proposal.";
+          if (accept) await applyEdits((await this.shell()).fs, saved);
+          await txn.put(key, accept);
+          return null;
+        }),
+      );
     } catch (error) {
       return error instanceof Error ? error.message : "Could not apply this proposal.";
     }
