@@ -19,7 +19,9 @@ const token =
 const origin = process.argv[2] ?? process.env.T3CODE_HAND_URL;
 const name = process.argv[3] ?? process.env.T3CODE_HAND_NAME ?? NodeOS.hostname();
 const readOnly = process.env.T3CODE_HAND_MODE === "read-only";
-const useBwrap = process.env.T3CODE_HAND_SANDBOX === "bwrap";
+const sandbox = process.env.T3CODE_HAND_SANDBOX ?? "";
+const useBwrap = sandbox === "bwrap";
+const useSeatbelt = sandbox === "seatbelt";
 
 if (!origin || !token) throw new Error("Expected Worker origin and hand token.");
 const base = new URL(origin);
@@ -40,12 +42,24 @@ const envRoots = (process.env.T3CODE_HAND_ROOTS ?? "")
   .filter(Boolean);
 const cwd = NodePath.resolve(process.env.T3CODE_HAND_CWD ?? envRoots[0] ?? process.cwd());
 const roots = (envRoots.length ? envRoots : [cwd]).map((r) => real(NodePath.resolve(r)));
-if (useBwrap && roots.some((r) => r === real(home)))
-  throw new Error("Refusing to bind entire HOME under bwrap; list explicit project dirs.");
+if ((useBwrap || useSeatbelt) && roots.some((r) => r === real(home)))
+  throw new Error("Refusing to bind entire HOME under sandbox; list explicit project dirs.");
 
 const safeBaseEnv = Object.fromEntries(
   Object.entries(process.env).filter(([k]) => !k.startsWith("T3CODE_HAND_")),
 );
+
+const toolchainDirs = [
+  ".cargo",
+  ".rustup",
+  ".foundry",
+  ".foundry-zksync",
+  ".local",
+  ".cache",
+  ".elan",
+  ".zksync",
+  ".npm",
+];
 
 function bwrapArgs(workdir, command) {
   const args = [
@@ -63,17 +77,7 @@ function bwrapArgs(workdir, command) {
     "--tmpfs",
     home,
   ];
-  for (const rel of [
-    ".cargo",
-    ".rustup",
-    ".foundry",
-    ".foundry-zksync",
-    ".local",
-    ".cache",
-    ".elan",
-    ".zksync",
-    ".npm",
-  ]) {
+  for (const rel of toolchainDirs) {
     const dir = NodePath.join(home, rel);
     if (NodeFS.existsSync(dir)) args.push("--bind", dir, dir);
   }
@@ -86,6 +90,30 @@ function bwrapArgs(workdir, command) {
   }
   args.push("--chdir", workdir, "bash", "-lc", command);
   return args;
+}
+
+const sbplString = (p) => JSON.stringify(p);
+
+function seatbeltProfile() {
+  const realHome = real(home);
+  const allowSubpaths = [...roots];
+  for (const rel of [...toolchainDirs, "Library/Caches", "Library/pnpm"]) {
+    const dir = NodePath.join(home, rel);
+    if (NodeFS.existsSync(dir)) allowSubpaths.push(real(dir));
+  }
+  const lines = [
+    "(version 1)",
+    "(allow default)",
+    `(deny file-read-data file-write* (subpath ${sbplString(realHome)}))`,
+    ...allowSubpaths.map((p) => `(allow file-read-data file-write* (subpath ${sbplString(p)}))`),
+  ];
+  const gitconfig = NodePath.join(home, ".gitconfig");
+  if (NodeFS.existsSync(gitconfig))
+    lines.push(`(allow file-read-data (literal ${sbplString(real(gitconfig))}))`);
+  const handShare = NodePath.join(home, ".local/share/t3-cloudflare");
+  if (NodeFS.existsSync(handShare))
+    lines.push(`(deny file-read-data file-write* (subpath ${sbplString(real(handShare))}))`);
+  return lines.join("\n");
 }
 
 function assertAllowed(rawPath) {
@@ -132,7 +160,9 @@ const workspace = {
     const timeout = Math.min(Math.max(1000, request.timeout_ms ?? 120_000), 900_000);
     const [bin, args] = useBwrap
       ? ["bwrap", bwrapArgs(workdir, request.command)]
-      : ["bash", ["-lc", request.command]];
+      : useSeatbelt
+        ? ["sandbox-exec", ["-p", seatbeltProfile(), "bash", "-lc", request.command]]
+        : ["bash", ["-lc", request.command]];
     try {
       const { stdout, stderr } = await execFile(bin, args, {
         cwd: workdir,

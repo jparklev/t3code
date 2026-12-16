@@ -18,7 +18,7 @@ const Config = Schema.Struct({
   tokenFile: Schema.optionalKey(Schema.String),
   allowedRoots: Schema.optionalKey(Schema.Array(Schema.String)),
   runtimeMode: Schema.optionalKey(Schema.Literals(["read-only", "full-access"])),
-  sandbox: Schema.optionalKey(Schema.Literals(["bwrap", "none"])),
+  sandbox: Schema.optionalKey(Schema.Literals(["bwrap", "seatbelt", "none"])),
   handScript: Schema.optionalKey(Schema.String),
 });
 const decodeConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(Config));
@@ -29,7 +29,7 @@ export interface ResolvedHandLaunch {
   readonly token: string;
   readonly allowedRoots: readonly string[];
   readonly runtimeMode: "read-only" | "full-access";
-  readonly sandbox?: "bwrap" | "none" | undefined;
+  readonly sandbox?: "bwrap" | "seatbelt" | "none" | undefined;
   readonly handScript: string;
 }
 
@@ -78,6 +78,12 @@ export const resolveHandLaunch = Effect.fn("NanocodeHand.resolveHandLaunch")(fun
   const allowedRoots = Array.from(new Set(rawRoots.map((root) => path.resolve(root))));
   if (!handScript || !allowedRoots.length) return null;
 
+  const sandbox =
+    env.T3CODE_HAND_SANDBOX === "bwrap" || env.T3CODE_HAND_SANDBOX === "seatbelt"
+      ? env.T3CODE_HAND_SANDBOX
+      : cfg?.sandbox === "bwrap" || cfg?.sandbox === "seatbelt"
+        ? cfg.sandbox
+        : undefined;
   return {
     url,
     name: env.T3CODE_HAND_NAME?.trim() || cfg?.name?.trim() || NodeOS.hostname(),
@@ -87,9 +93,7 @@ export const resolveHandLaunch = Effect.fn("NanocodeHand.resolveHandLaunch")(fun
       env.T3CODE_HAND_MODE === "read-only" || cfg?.runtimeMode === "read-only"
         ? "read-only"
         : "full-access",
-    ...(env.T3CODE_HAND_SANDBOX === "bwrap" || cfg?.sandbox === "bwrap"
-      ? { sandbox: "bwrap" as const }
-      : {}),
+    ...(sandbox ? { sandbox } : {}),
     handScript,
   };
 });

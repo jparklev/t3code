@@ -57,7 +57,12 @@ if (process.argv[3] === "--codex") {
   process.exit(0);
 }
 const app = process.argv[3] ?? "T3 Code (Nightly)";
-const query = app === "T3 Code (Nightly)" ? "" : "?app=" + encodeURIComponent(app);
+const slot = process.argv[4];
+const query = slot
+  ? "?app=" + encodeURIComponent(slot)
+  : app === "T3 Code (Nightly)"
+    ? ""
+    : "?app=" + encodeURIComponent(app);
 const { token } = await admin("/admin/pair" + query);
 if (!token) throw new Error("Missing pairing token");
 const result = NodeChildProcess.spawnSync(
