@@ -20,6 +20,7 @@ import psh from "nanocode-ts/psh.wasm";
 import { runAgent, type Inference } from "./agent.ts";
 import { codexSocket, planModel, type Hosted } from "./hosted.ts";
 import { execution } from "./execution.ts";
+import { discoverProjectSkills, resolveInstructions } from "./instructions.ts";
 import { createShell } from "./shell.ts";
 import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
@@ -270,6 +271,10 @@ export class Project extends DurableObject<Env> {
   async listHistory(run: string) {
     const { base } = this.assertActive(run);
     return { base: base.revision, revisions: this.history().list().slice(0, 100) };
+  }
+  async skills() {
+    if (!this.ctx.storage.kv.get("initialized")) return [];
+    return discoverProjectSkills(this.filesystem());
   }
   async revisions(restore?: { revision: string; expected: string }) {
     if (!this.ctx.storage.kv.get("initialized")) throw new Error("Unknown project.");
@@ -580,8 +585,10 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const branch = await fork(sql, job.requestId, [...snapshot.files, ...git.files], (path) =>
       path.startsWith(".git/") ? git.read(path) : snapshot.read(path),
     );
-    const shell = await createShell(branch.fs, { python: this.env.PYTHON });
     const host = this.env.ENVIRONMENT.getByName("default");
+    const home = await host.home();
+    const shell = await createShell(branch.fs, { python: this.env.PYTHON, home });
+    const projectInstructions = await resolveInstructions(branch.fs, home);
     const auth = inference(this.env)[job.selection.instanceId];
     if (!auth) throw new Error("Missing inference credentials");
     const progress = async (update: Progress) => {
@@ -592,7 +599,14 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       : undefined;
     const workspace = native ? native.workspace(shell.workspace()) : shell.workspace();
     const targets =
-      !job.fromAgent && (this.env.T3_PEER || this.env.T3_OPUS) ? await host.targets() : [];
+      !job.fromAgent &&
+      (this.env.T3_PEER ||
+        this.env.T3_OPUS ||
+        this.env.T3_NEON ||
+        this.env.T3_CLAUDE_PLAN === "1" ||
+        this.env.T3_ANTIGRAVITY_PLAN === "1")
+        ? await host.targets()
+        : [];
     const delegate = makeDelegation(targets, async (call, input) => {
       try {
         const changes =
@@ -637,6 +651,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         inference: auth,
         progress,
         delegation: { tools, host: actions },
+        projectInstructions,
       });
       if (text === null) return null;
       try {

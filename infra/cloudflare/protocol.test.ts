@@ -5,7 +5,8 @@ import { cloud } from "./src/peerRpc.ts";
 import { inventory } from "./src/resources.ts";
 import { digest, openRevision, publish } from "./src/revisions.ts";
 import { fork, merge, listing } from "./src/fork.ts";
-import { SqlFileSystem } from "nanocode-ts/bash";
+import { MemoryFileSystem, SqlFileSystem } from "nanocode-ts/bash";
+import { mountHome, PROJECT_DOC_SEPARATOR, resolveInstructions } from "./src/instructions.ts";
 import { applyEdits, changes, overlay } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
 import { coordinate } from "./src/delegate.ts";
@@ -1412,6 +1413,106 @@ it.live("advertises Antigravity Neon alongside Claude when T3_NEON is configured
     NodeAssert.deepEqual(
       antigravity.models.map((m) => ({ slug: m.slug, name: m.name })),
       [{ slug: "gemini-4-neon", name: "Gemini 4 Neon" }],
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it("combines user AGENTS.md, project CLAUDE.md fallback, and mounted skills", async () => {
+  const home = {
+    agentsMd: "Global rule: be brief.",
+    skills: {
+      "scandinavian-design/SKILL.md":
+        "---\nname: scandinavian-design\ndescription: Restrained neutral UI design.\n---\nBody.",
+      "shared/SKILL.md": "---\nname: shared\ndescription: User version.\n---\nUser.",
+    },
+  };
+  const fs = MemoryFileSystem.create({
+    files: {
+      "/workspace/CLAUDE.md": "Project Claude doc.",
+      "/workspace/.agents/skills/shared/SKILL.md":
+        "---\nname: shared\ndescription: Project version.\n---\nProject.",
+    },
+  });
+  const mounted = mountHome(fs, home);
+  const mountedSkill = await mounted.read("/home/user/.agents/skills/scandinavian-design/SKILL.md");
+  NodeAssert.ok(mountedSkill, "expected mounted user skill");
+  NodeAssert.match(new TextDecoder().decode(mountedSkill), /Restrained neutral UI design/);
+
+  const withClaudeFallback = await resolveInstructions(fs, home);
+  NodeAssert.ok(
+    withClaudeFallback?.includes(
+      `Global rule: be brief.${PROJECT_DOC_SEPARATOR}Project Claude doc.`,
+    ),
+  );
+  NodeAssert.ok(
+    withClaudeFallback?.includes(
+      "- scandinavian-design (/home/user/.agents/skills/scandinavian-design/SKILL.md): Restrained neutral UI design.",
+    ),
+  );
+  NodeAssert.ok(
+    withClaudeFallback?.includes(
+      "- shared (/workspace/.agents/skills/shared/SKILL.md): Project version.",
+    ),
+  );
+  NodeAssert.ok(!withClaudeFallback?.includes("User version."));
+
+  const encode = (text: string) => new TextEncoder().encode(text);
+  await fs.write("/workspace/AGENTS.md", encode("Project AGENTS doc."));
+  const withAgents = await resolveInstructions(fs, home);
+  NodeAssert.ok(withAgents?.includes("Project AGENTS doc."));
+  NodeAssert.ok(!withAgents?.includes("Project Claude doc."));
+
+  await fs.write("/workspace/AGENTS.override.md", encode("Override doc."));
+  const withOverride = await resolveInstructions(fs, home);
+  NodeAssert.ok(withOverride?.includes("Override doc."));
+  NodeAssert.ok(!withOverride?.includes("Project AGENTS doc."));
+});
+
+it.live("exposes synced user skills and project skills through config and tools.list", () =>
+  Effect.gen(function* () {
+    const admin = SecureRandom.uuidV4Unsafe();
+    const { start } = yield* prepare({ T3_ADMIN: admin, T3_NEON: "test-neon-key" });
+    const worker = yield* start;
+    const put = yield* Effect.promise(() =>
+      worker.fetch("/admin/home", {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer " + admin,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          agentsMd: "Global instructions.",
+          skills: {
+            "ponytail-review/SKILL.md":
+              "---\nname: ponytail-review\ndescription: Hunt over-engineering.\n---\nDetails.",
+          },
+        }),
+      }),
+    );
+    NodeAssert.equal(put.status, 200);
+    const client = yield* connect(worker.port, admin);
+    const config = yield* client["server.getConfig"]({});
+    const antigravity = config.providers.find((entry) => entry.instanceId === "antigravity");
+    NodeAssert.ok(antigravity);
+    NodeAssert.deepEqual(
+      antigravity.skills.map((s) => ({ name: s.name, description: s.description, scope: s.scope })),
+      [{ name: "ponytail-review", description: "Hunt over-engineering.", scope: "user" }],
+    );
+    const { projectId, workspaceRoot: cwd } = yield* client["projects.createNew"]({
+      name: "Skills test",
+    });
+    yield* client["projects.writeFile"]({
+      cwd,
+      relativePath: ".agents/skills/repo-skill/SKILL.md",
+      contents: "---\nname: repo-skill\ndescription: Local repo workflow.\n---\nBody.",
+    });
+    const tools = yield* client["tools.list"]({ projectId });
+    NodeAssert.deepEqual(
+      tools.skills.map((s) => ({ name: s.name, description: s.description })),
+      [
+        { name: "ponytail-review", description: "Hunt over-engineering." },
+        { name: "repo-skill", description: "Local repo workflow." },
+      ],
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );

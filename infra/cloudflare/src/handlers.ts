@@ -40,6 +40,13 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
 import { auth, environment } from "./browser.ts";
+import {
+  discoverHomeSkills,
+  mergeSkills,
+  readHome,
+  toAgentToolsSkills,
+  toProviderSkills,
+} from "./instructions.ts";
 import { releaseTask } from "./releases.ts";
 import { selectionEvents, threadCreated, Turns } from "./turns.ts";
 import { provider, reasoning } from "./models.ts";
@@ -523,10 +530,15 @@ export const handlers = (
         settings: DEFAULT_SERVER_SETTINGS,
       };
       const currentConfig = () => {
+        const homeSkills = toProviderSkills(discoverHomeSkills(readHome(storage)));
         const task = remote && schedule.list().find((t) => t.id === releaseTask && t.enabled);
+        const withSkills = {
+          ...config,
+          providers: config.providers.map((entry) => ({ ...entry, skills: homeSkills })),
+        };
         return task || linked
           ? {
-              ...config,
+              ...withSkills,
               environment: {
                 ...environment,
                 capabilities: {
@@ -536,7 +548,7 @@ export const handlers = (
                 },
               },
             }
-          : config;
+          : withSkills;
       };
       return group.of({
         ...turns.peers.reads,
@@ -545,7 +557,24 @@ export const handlers = (
           if (threadId && (!thread || thread.lineage.relationshipToParent === "subagent"))
             return { skills: [], mcpServers: [] };
           const id = thread?.projectId ?? projectId ?? "";
-          return yield* projectServers(id, env.T3_CONNECTORS, disabledTools(storage, id));
+          const { mcpServers } = yield* projectServers(
+            id,
+            env.T3_CONNECTORS,
+            disabledTools(storage, id),
+          );
+          const projectSkills = id
+            ? yield* virtualIO(() => env.PROJECT.getByName(id).skills()).pipe(
+                Effect.orElseSucceed(() => []),
+              )
+            : [];
+          const merged = mergeSkills(projectSkills, discoverHomeSkills(readHome(storage)));
+          return {
+            skills: toAgentToolsSkills(
+              merged,
+              instances.map((instance) => ProviderInstanceId.make(instance)),
+            ),
+            mcpServers,
+          };
         }, Effect.orDie),
         "cloudProject.resources": ({ projectId }) => resources.read(projectId),
         "cloudProject.updateResources": ({ projectId, change }) =>

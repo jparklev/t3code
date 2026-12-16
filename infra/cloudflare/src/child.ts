@@ -9,6 +9,7 @@ import { openRevision } from "./revisions.ts";
 import { fork } from "./fork.ts";
 import { cloud } from "./peerRpc.ts";
 import { execution } from "./execution.ts";
+import { resolveInstructions } from "./instructions.ts";
 import { createShell } from "./shell.ts";
 import type { Edit } from "./proposal.ts";
 import type { Env } from "./worker.ts";
@@ -81,8 +82,10 @@ export async function execute(
     }
   }
   const fs = workspace?.fs ?? SqlFileSystem.create(sql, { scope: task.threadId });
-  const shell = await createShell(fs, { python: env.PYTHON });
   const host = env.ENVIRONMENT.getByName("default");
+  const home = await host.home();
+  const shell = await createShell(fs, { python: env.PYTHON, home });
+  const projectInstructions = await resolveInstructions(fs, home);
   const session = kv.get<string>("session") ?? Contracts.sessionUuid();
   kv.put("session", session);
   const result = await runAgent({
@@ -100,6 +103,7 @@ export async function execute(
     ...(native ? { delegation: { tools: native.tools, host: { call: native.call } } } : {}),
     workspace: native ? native.workspace(shell.workspace()) : shell.workspace(),
     progress: async (update) => host.progress(task.threadId, task.threadId, update),
+    projectInstructions,
   });
   if (signal.aborted) return interrupted;
   if (result === null) throw new Error("Child needs to resume.");

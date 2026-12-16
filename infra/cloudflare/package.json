@@ -18,6 +18,7 @@
     "deploy:build": "wrangler deploy -c wrangler.build.jsonc",
     "deploy:hosted": "node schema.ts && wrangler deploy -e hosted --secrets-file \"$HOME/.config/t3-cloudflare/admin.json\"",
     "pair": "node pair.mjs",
+    "sync:home": "node sync-home.mjs",
     "history": "node history.mjs",
     "seed": "node seed.mjs",
     "prepare-env": "node cloud-test/prepare-env.mjs",

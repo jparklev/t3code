@@ -207,6 +207,7 @@ export async function runAgent(input: {
   selection: ModelSelection;
   progress: (update: Progress) => Promise<void>;
   delegation?: { tools: Contracts.HostTool[]; host: ToolHost };
+  projectInstructions?: string | undefined;
 }) {
   const claude = "opus" in input.inference || "claudePlan" in input.inference;
   const neon = "neon" in input.inference || "neonPlan" in input.inference;
@@ -263,6 +264,14 @@ export async function runAgent(input: {
         scope: input.session,
         workspace: "/workspace",
         workspace_tools: "all",
+        ...(input.projectInstructions && !neon
+          ? {
+              environment: {
+                cwd: "/workspace",
+                project_instructions: input.projectInstructions,
+              },
+            }
+          : {}),
         ...(!neon ? { codex_orchestration: orchestration } : {}),
         ...(claude
           ? {
@@ -299,7 +308,10 @@ export async function runAgent(input: {
     await input.progress({ type: "ready" });
     const submitted = await runtime.submit(input.session, {
       request_id: input.requestId,
-      prompt: input.prompt,
+      prompt:
+        neon && input.projectInstructions
+          ? `${input.projectInstructions}\n\n---\n\n${input.prompt}`
+          : input.prompt,
       metadata: {},
     });
     if (submitted.submitted !== "accepted" && submitted.submitted !== "existing")

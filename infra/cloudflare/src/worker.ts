@@ -2,6 +2,7 @@ import { connectors, callConnector } from "./connectors.ts";
 import { disabledTools, projectRevisions, executionDefaults, inventory } from "./resources.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
+import { readHome } from "./instructions.ts";
 import { cloud, cloudNeon, type Delegation } from "./peerRpc.ts";
 import { Releases } from "./releases.ts";
 import { checkoutStream, type NativeJob } from "./checkout.ts";
@@ -164,6 +165,9 @@ export class Environment extends DurableObject<Env> {
   }
   override webSocketError(ws: PeerSocket) {
     this.webSocketClose(ws);
+  }
+  async home() {
+    return readHome(this.storage);
   }
   async connectors(projectId: string) {
     const off = disabledTools(this.storage, projectId);
