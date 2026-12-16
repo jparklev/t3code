@@ -1,0 +1,287 @@
+import {
+  NodeId,
+  TurnItemId,
+  EventId,
+  PeerLinkThreadReadError,
+  type PeerLinkSummary,
+  type PeerLinkThreadInput,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2Run,
+  type OrchestrationV2DomainEvent,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as Schedule from "effect/Schedule";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import { RpcClient, RpcSerialization, type RpcClientError } from "effect/rpc";
+import { Socket } from "effect/socket";
+import type { DurableObjectStorage } from "@cloudflare/workers-types";
+import { PeerRpc, type Target, type Delegation, type Outcome } from "./peerRpc.ts";
+import { environment } from "./browser.ts";
+
+type Client = RpcClient.FromGroup<typeof PeerRpc, RpcClientError.RpcClientError>;
+const key = (ref: PeerLinkThreadInput) =>
+  "child:" + JSON.stringify([ref.environmentId, ref.threadId]);
+const unavailable = () =>
+  new PeerLinkThreadReadError({
+    reason: "unreachable",
+    label: null,
+    message: "The linked T3 machine is unavailable.",
+  });
+
+// T3 machines dial out. The Worker calls back over the same authenticated connection.
+// A desktop may follow only children that this environment actually launched.
+export class Peers {
+  private routes = new Map<
+    string,
+    { link: PeerLinkSummary; targets: readonly Target[]; client: Client }
+  >();
+  private readonly storage;
+  constructor(storage: DurableObjectStorage) {
+    this.storage = storage;
+  }
+  connect(socket: Socket.Socket) {
+    const routes = this.routes;
+    return Effect.gen(function* () {
+      const client = yield* RpcClient.make(PeerRpc);
+      const { links, targets } = yield* client.discover().pipe(Effect.timeout("15 seconds"));
+      for (const link of links)
+        routes.set(link.environmentId, {
+          client,
+          link,
+          targets: targets.filter((t) => t.environmentId === link.environmentId),
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          for (const [id, route] of routes) if (route.client === client) routes.delete(id);
+        }),
+      );
+      return yield* Effect.never;
+    }).pipe(
+      Effect.provide(
+        RpcClient.layerProtocolSocket({
+          retryTransientErrors: false,
+          pingInterval: "15 seconds",
+          pingTimeout: "45 seconds",
+        }).pipe(
+          Layer.provide(RpcSerialization.layerJson),
+          Layer.provide(Layer.succeed(Socket.Socket, socket)),
+        ),
+      ),
+      Effect.scoped,
+    );
+  }
+  links() {
+    return Array.from(this.routes.values(), (r) => r.link);
+  }
+  targets() {
+    return Array.from(this.routes.values()).flatMap((r) => r.targets);
+  }
+  private read(ref: PeerLinkThreadInput): Effect.Effect<Client, PeerLinkThreadReadError> {
+    const route = this.routes.get(ref.environmentId);
+    return route && this.storage.kv.get(key(ref))
+      ? Effect.succeed(route.client)
+      : Effect.fail(unavailable());
+  }
+  readonly reads = {
+    "peerLinks.list": () => Effect.sync(() => ({ links: this.links() })),
+    "peerLinks.names": () =>
+      Effect.sync(() => ({
+        links: this.links().map(({ environmentId, label }) => ({ environmentId, label })),
+      })),
+    "peerLinks.subscribeThread": (input: Parameters<Client["peerLinks.subscribeThread"]>[0]) =>
+      Stream.unwrap(
+        this.read(input).pipe(Effect.map((client) => client["peerLinks.subscribeThread"](input))),
+      ).pipe(Stream.mapError(() => unavailable())),
+    "peerLinks.threadHistoryPage": (input: Parameters<Client["peerLinks.threadHistoryPage"]>[0]) =>
+      this.read(input).pipe(
+        Effect.flatMap((client) => client["peerLinks.threadHistoryPage"](input)),
+        Effect.mapError(() => unavailable()),
+      ),
+    "peerLinks.threadItem": (input: Parameters<Client["peerLinks.threadItem"]>[0]) =>
+      this.read(input).pipe(
+        Effect.flatMap((client) => client["peerLinks.threadItem"](input)),
+        Effect.mapError(() => unavailable()),
+      ),
+  };
+  stop(task: OrchestrationV2Subagent) {
+    const ref = task.remoteChild;
+    if (!ref) return Effect.fail("Unknown remote child.");
+    return this.read(ref).pipe(
+      Effect.flatMap((client) => client.stop({ ...ref, runId: ref.runId ?? null })),
+      Effect.mapError(() => "Cannot stop the remote child while its machine is offline."),
+    );
+  }
+  delegate<E>(
+    run: OrchestrationV2Run,
+    title: string,
+    callId: string,
+    input: Delegation,
+    previous: OrchestrationV2Subagent | undefined,
+    record: (task: OrchestrationV2Subagent) => Effect.Effect<void, E>,
+  ) {
+    const routes = this.routes;
+    const route = routes.get(input.machine);
+    const target = route?.targets.find((t) => t.modelSelection.model === input.model);
+    const storage = this.storage;
+    return Effect.gen(function* () {
+      if (previous?.completedAt) return { status: previous.status, result: previous.result };
+      if (!target || !route) return { error: "This machine or model is unavailable." };
+      const parent = { environmentId: environment.environmentId, threadId: run.threadId, title };
+      const child =
+        previous?.remoteChild ??
+        (yield* route.client
+          .launch({ input, requestId: callId, parent })
+          .pipe(Effect.timeout("45 seconds")));
+      const ref = {
+        environmentId: input.machine,
+        threadId: child.threadId,
+        runId: child.runId ?? null,
+      };
+      storage.kv.put(key(ref), true);
+      const now = yield* DateTime.now;
+      const task: OrchestrationV2Subagent = previous ?? {
+        id: NodeId.make(callId),
+        threadId: run.threadId,
+        runId: run.id,
+        parentNodeId: NodeId.make(run.id),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: target.driver,
+        providerInstanceId: target.modelSelection.instanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        remoteChild: {
+          environmentId: ref.environmentId,
+          threadId: ref.threadId,
+          label: target.label,
+          title: input.title,
+          ...(ref.runId ? { runId: ref.runId } : {}),
+        },
+        nativeTaskRef: null,
+        prompt: input.task,
+        title: input.title,
+        model: input.model,
+        modelSelection: target.modelSelection,
+        status: "running",
+        result: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      };
+      if (!previous) yield* record(task);
+      let status = task.status;
+      for (;;) {
+        // A machine may reconnect while its child is running. Follow the same run on
+        // the replacement connection. Never launch a second thread after a dropped reply.
+        const outcome: Outcome = yield* Effect.suspend(() => {
+          const current = routes.get(ref.environmentId);
+          return current
+            ? current.client.follow(ref).pipe(Effect.mapError(() => unavailable()))
+            : Effect.fail(unavailable());
+        }).pipe(
+          Effect.timeout("35 seconds"),
+          Effect.retry({ times: 4, schedule: Schedule.spaced("3 seconds") }),
+          Effect.orElseSucceed(() => ({
+            status: "interrupted" as const,
+            result: "Lost the link. Check the child thread before retrying.",
+          })),
+        );
+        const done = outcome.status !== "running" && outcome.status !== "waiting";
+        if (done || status !== outcome.status) {
+          const at = yield* DateTime.now;
+          yield* record({ ...task, ...outcome, updatedAt: at, completedAt: done ? at : null });
+          status = outcome.status;
+        }
+        if (done) return { ...outcome, machine: target.label };
+        if (status === "waiting") yield* Effect.sleep("2 seconds");
+      }
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.succeed({
+          error:
+            typeof cause === "string"
+              ? cause
+              : "Could not confirm delegation. Check the linked machine.",
+        }),
+      ),
+    );
+  }
+}
+
+export function childEvents(
+  task: OrchestrationV2Subagent,
+  ordinal: number,
+): OrchestrationV2DomainEvent[] {
+  const {
+    threadId,
+    runId,
+    driver,
+    providerInstanceId,
+    childThreadId,
+    remoteChild,
+    origin,
+    prompt,
+    result,
+    status,
+    title,
+    startedAt,
+    completedAt,
+    updatedAt,
+  } = task;
+  const context = { threadId, occurredAt: updatedAt };
+  const base = {
+    threadId,
+    runId: runId!,
+    status,
+    startedAt,
+    completedAt,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+  };
+  const id = () => EventId.make(SecureRandom.uuidV4Unsafe());
+  return [
+    {
+      ...context,
+      id: id(),
+      type: "node.updated",
+      payload: {
+        ...base,
+        id: task.id,
+        parentNodeId: task.parentNodeId,
+        rootNodeId: task.parentNodeId,
+        kind: "subagent",
+        countsForRun: false,
+        runtimeRequestId: null,
+        checkpointScopeId: null,
+      },
+    },
+    { ...context, id: id(), type: "subagent.updated", payload: task },
+    {
+      ...context,
+      id: id(),
+      type: "turn-item.updated",
+      payload: {
+        ...base,
+        type: "subagent",
+        nodeId: task.id,
+        subagentId: task.id,
+        id: TurnItemId.make("item:" + task.id),
+        parentItemId: null,
+        ordinal,
+        title,
+        updatedAt,
+        origin,
+        driver,
+        providerInstanceId,
+        childThreadId,
+        remoteChild,
+        prompt,
+        result,
+      },
+    },
+  ];
+}

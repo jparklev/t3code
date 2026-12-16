@@ -15,11 +15,13 @@
     "bindings": [
       { "name": "ENVIRONMENT", "class_name": "Environment" },
       { "name": "PROJECT", "class_name": "Project" },
+      { "name": "HANDS", "class_name": "HandRelay" },
     ],
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Environment"] },
     { "tag": "v2", "new_sqlite_classes": ["Project"] },
+    { "tag": "v3", "new_sqlite_classes": ["HandRelay"] },
   ],
   "env": {
     "hosted": {
@@ -34,6 +36,12 @@
         "bindings": [
           { "name": "ENVIRONMENT", "class_name": "Environment" },
           { "name": "PROJECT", "class_name": "Project" },
+          { "name": "HANDS", "class_name": "HandRelay" },
+          {
+            "name": "CLOUD_TEST",
+            "class_name": "CloudTestContainer",
+            "script_name": "t3-native-tests",
+          },
           {
             "name": "PLANS",
             "class_name": "PlanVault",
@@ -60,6 +68,7 @@
         "bindings": [
           { "name": "ENVIRONMENT", "class_name": "Environment" },
           { "name": "PROJECT", "class_name": "Project" },
+          { "name": "HANDS", "class_name": "HandRelay" },
         ],
       },
     },

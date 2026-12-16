@@ -91,6 +91,7 @@ export async function runAgent(input: {
   inference: Inference;
   selection: ModelSelection;
   progress: (update: Progress) => Promise<void>;
+  delegation?: { tool: Contracts.HostTool; host: NonNullable<Contracts.RuntimeOptions["tools"]> };
 }) {
   const subscription = !("key" in input.inference);
   const cells =
@@ -154,9 +155,15 @@ export async function runAgent(input: {
         codex_orchestration: cells ? "code_mode" : "direct",
         host_cells: !!cells,
         subagents: false,
+        ...(input.delegation ? { tools: [input.delegation.tool] } : {}),
         web_search: false,
       },
-      { workspace: input.workspace, ...(cells ? { cells } : {}), ...transport(input.inference) },
+      {
+        workspace: input.workspace,
+        ...(input.delegation ? { tools: input.delegation.host } : {}),
+        ...(cells ? { cells } : {}),
+        ...transport(input.inference),
+      },
     );
     await input.progress({ type: "ready" });
     const submitted = await runtime.submit(input.session, {

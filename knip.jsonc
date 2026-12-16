@@ -168,7 +168,14 @@
       ],
     },
     "infra/cloudflare": {
-      "entry": ["src/worker.ts!", "src/sea.ts!", "src/sqlite.ts!", "schema.ts", "protocol.test.ts"],
+      "entry": [
+        "src/worker.ts!",
+        "cloud-test/server.mjs!",
+        "src/sea.ts!",
+        "src/sqlite.ts!",
+        "schema.ts",
+        "protocol.test.ts",
+      ],
     },
     "infra/relay": {
       // Alchemy loads src/worker.ts as the Worker entry and reads its default export.

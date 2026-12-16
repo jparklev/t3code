@@ -1,5 +1,6 @@
 // Syncs upstream, tests and deploys when the Worker asks. The request carries only an id.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -9,18 +10,28 @@ const upstream = "https://github.com/pingdotgg/t3code.git";
 const fork = "https://github.com/jparklev/t3code.git";
 const branch = "cloudflare-do";
 const base = new URL(process.argv[2]);
-const { T3_ADMIN } = JSON.parse(
-  NodeFS.readFileSync(NodePath.join(NodeOS.homedir(), ".config/t3-cloudflare/admin.json"), "utf8"),
-);
-if (base.protocol !== "https:" || !T3_ADMIN)
-  throw new Error("Expected the HTTPS Worker origin and T3_ADMIN.");
+const once = process.argv.includes("--once");
+const credentials = NodePath.join(NodeOS.homedir(), ".config/t3-cloudflare/admin.json");
+const auth = once ? process.env : JSON.parse(NodeFS.readFileSync(credentials, "utf8"));
+const token = auth.T3_RELEASE || auth.T3_ADMIN;
+if (base.protocol !== "https:" || !token)
+  throw new Error("Expected an HTTPS Worker origin and a release credential.");
+if (
+  once &&
+  (!auth.GITHUB_TOKEN ||
+    !auth.CLOUDFLARE_API_TOKEN ||
+    !auth.CLOUDFLARE_ACCOUNT_ID ||
+    !auth.T3_SCHEMA_SHA256)
+)
+  throw new Error("Incomplete CI release credentials.");
+const sha256 = (bytes) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 
 async function api(result) {
   const response = await fetch(new URL("/admin/update", base), {
     method: result ? "POST" : "GET",
     redirect: "error",
     signal: AbortSignal.timeout(30000),
-    headers: { authorization: "Bearer " + T3_ADMIN, "content-type": "application/json" },
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
     body: result && JSON.stringify(result),
   });
   if (!response.ok) throw new Error("Update API returned " + response.status);
@@ -28,7 +39,7 @@ async function api(result) {
 }
 
 const read = (dir, file) => NodeFS.readFileSync(NodePath.join(dir, file));
-const schema = read(import.meta.dirname, "schema.json");
+const schema = once ? auth.T3_SCHEMA_SHA256 : sha256(read(import.meta.dirname, "schema.json"));
 const config = read(import.meta.dirname, "wrangler.jsonc");
 
 function release() {
@@ -40,20 +51,40 @@ function release() {
   const run = (name, cwd, command, capture) => {
     stage = name;
     const [file, ...args] = Array.isArray(command) ? command : command.split(" ");
-    const { status, stdout } = NodeChildProcess.spawnSync(file, args, {
-      cwd,
-      encoding: "utf8",
-      env: {
-        HOME: NodeOS.homedir(),
-        PATH: process.env.PATH,
-        TMPDIR: NodeOS.tmpdir(),
-        WRANGLER_SEND_METRICS: "false",
-        GIT_TERMINAL_PROMPT: "0",
-        CI: "1",
+    const wrangler = once && file === "pnpm" && args[0] === "exec" && args[1] === "wrangler";
+    const { status, stdout } = NodeChildProcess.spawnSync(
+      wrangler ? "wrangler" : file,
+      wrangler ? args.slice(2) : args,
+      {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...(wrangler
+            ? {
+                CLOUDFLARE_API_TOKEN: auth.CLOUDFLARE_API_TOKEN,
+                CLOUDFLARE_ACCOUNT_ID: auth.CLOUDFLARE_ACCOUNT_ID,
+              }
+            : {}),
+          ...(once && name === "Push"
+            ? {
+                GIT_CONFIG_COUNT: "1",
+                GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+                GIT_CONFIG_VALUE_0:
+                  "AUTHORIZATION: basic " +
+                  Buffer.from("x-access-token:" + auth.GITHUB_TOKEN).toString("base64"),
+              }
+            : {}),
+          HOME: NodeOS.homedir(),
+          PATH: process.env.PATH,
+          TMPDIR: NodeOS.tmpdir(),
+          WRANGLER_SEND_METRICS: "false",
+          GIT_TERMINAL_PROMPT: "0",
+          CI: "1",
+        },
+        stdio: ["ignore", capture ? "pipe" : "inherit", "inherit"],
+        timeout: 30 * 60000,
       },
-      stdio: ["ignore", capture ? "pipe" : "inherit", "inherit"],
-      timeout: 30 * 60000,
-    });
+    );
     if (status !== 0) throw new Error("Command failed");
     return stdout?.trim();
   };
@@ -85,8 +116,7 @@ function release() {
       "docker",
       "run",
       "--rm",
-      "--cpus=5",
-      "--memory=8g",
+      ...(once ? [] : ["--cpus=5", "--memory=8g"]),
       "-e",
       "CI=1",
       "-e",
@@ -118,7 +148,10 @@ function release() {
       )
         throw new Error("Unexpected build output");
     }
-    if (!schema.equals(read(out, "schema.json")) || !config.equals(read(worker, "wrangler.jsonc")))
+    if (
+      schema !== sha256(read(out, "schema.json")) ||
+      !config.equals(read(worker, "wrangler.jsonc"))
+    )
       return {
         ok: false,
         message: "Review the changed database schema or Worker configuration before deploying" + at,
@@ -136,8 +169,7 @@ function release() {
       "-e",
       "hosted",
       "--no-bundle",
-      "--secrets-file",
-      NodePath.join(NodeOS.homedir(), ".config/t3-cloudflare/admin.json"),
+      ...(once ? ["--keep-vars"] : ["--secrets-file", credentials]),
       "--tag",
       commit,
     ]);
@@ -162,9 +194,12 @@ for (;;) {
         console.log(result.message);
       }
       await api(result);
+      if (once && !result.ok) process.exitCode = 1;
     }
   } catch (error) {
+    if (once) throw error;
     console.error(error.message);
   }
+  if (once) break;
   await NodeTimersPromises.setTimeout(60000);
 }

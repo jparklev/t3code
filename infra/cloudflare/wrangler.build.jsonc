@@ -1,0 +1,17 @@
+{
+  "name": "t3-native-tests",
+  "main": "src/cloudTest.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "containers": [
+    {
+      "class_name": "CloudTestContainer",
+      "image": "./cloud-test/Dockerfile",
+      "instance_type": "basic",
+      "max_instances": 4,
+    },
+  ],
+  "durable_objects": { "bindings": [{ "name": "CLOUD_TEST", "class_name": "CloudTestContainer" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CloudTestContainer"] }],
+}

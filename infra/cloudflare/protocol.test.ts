@@ -1,3 +1,5 @@
+import { Board, Sql } from "nanocode-ts/node";
+import { coordinate } from "./src/delegate.ts";
 import * as NodeAssert from "node:assert/strict";
 import { it } from "@effect/vitest";
 import { codexRelay } from "./codex.ts";
@@ -9,6 +11,7 @@ import {
   MessageId,
   ProviderInstanceId,
   ThreadId,
+  RunId,
   type OrchestrationV2Command,
   type ScheduledTask,
   type ScheduledTaskUpsertInput,
@@ -242,9 +245,9 @@ it.live(
           NodeAssert.equal(first.snapshot.threads.length, 0);
           const prompt = send(
             cmd.threadId,
-            "Remember the codeword " +
+            "Remember this public sample ID " +
               word +
-              " for later. Never write the codeword to disk. In /workspace write slug.sh, a POSIX shell script that turns its first argument into a lowercase slug. Replace runs of non-alphanumeric characters with one hyphen and trim edge hyphens. Run it with sh on '  Orbit !! 917 ' and 'Blue__Moon' and save the two output lines to results.txt. Commit slug.sh and results.txt locally using git. Reply only with the full commit hash.",
+              " for my next question. Keep the sample ID out of the project files. In /workspace write slug.sh, a POSIX shell script that turns its first argument into a lowercase slug. Replace runs of non-alphanumeric characters with one hyphen and trim edge hyphens. Run it with sh on '  Orbit !! 917 ' and 'Blue__Moon' and save the two output lines to results.txt. Commit slug.sh and results.txt locally using git. Reply only with the full commit hash.",
           );
           const launch = {
             ...cmd,
@@ -330,7 +333,7 @@ it.live(
         yield* client["orchestration.dispatchCommand"](
           send(
             cmd.threadId,
-            "Run sh slug.sh '  T3..Is   HERE!! ' and git rev-parse HEAD. Reply with both outputs and the codeword from my previous message.",
+            "Run sh slug.sh '  T3..Is   HERE!! ' and git rev-parse HEAD. Reply with both outputs and the public sample ID from my previous message.",
           ),
         );
         const reply = yield* answer(client, cmd.threadId, 2);
@@ -338,6 +341,26 @@ it.live(
         NodeAssert.ok(reply.includes("t3-is-here"));
         NodeAssert.ok(reply.includes(proof.sha));
       } else NodeAssert.equal(shell.snapshot.snapshotSequence, sequence);
+      const settle = {
+        type: "thread.settle",
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        threadId: cmd.threadId,
+      } as const;
+      const dispatch = client["orchestration.dispatchCommand"];
+      NodeAssert.ok(
+        yield* Effect.isFailure(dispatch({ ...settle, expectedLatestRunId: RunId.make("stale") })),
+      );
+      const settled = yield* dispatch(settle);
+      NodeAssert.equal((yield* dispatch(settle)).sequence, settled.sequence);
+      NodeAssert.equal((yield* threads(client))[0]?.settledOverride, "settled");
+      yield* dispatch({
+        type: "thread.unsettle",
+        reason: "user",
+        threadId: cmd.threadId,
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        restoreUnsettledAt: null,
+      });
+      NodeAssert.equal((yield* threads(client))[0]?.settledOverride, "active");
       NodeAssert.equal((yield* client["vcs.listRefs"]({ cwd })).totalCount, 2);
       yield* client["vcs.switchRef"]({ cwd, refName: "demo" });
       if (proof)
@@ -525,6 +548,15 @@ it.live(
       NodeAssert.ok(active);
       const snapshot = yield* client["orchestration.getThreadProjection"]({ threadId: active.id });
       NodeAssert.ok(
+        yield* Effect.isFailure(
+          client["orchestration.dispatchCommand"]({
+            type: "thread.settle",
+            commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+            threadId: active.id,
+          }),
+        ),
+      );
+      NodeAssert.ok(
         snapshot.providerTurns.some(
           (turn) =>
             turn.status === "running" &&
@@ -612,3 +644,40 @@ it.live(
       NodeAssert.equal(yield* answer(client, thread.id, 2), "hello");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it("coordinates linked children once, reuses outcomes and blocks dependents on failure", async () => {
+  const sql = Sql.open(":memory:");
+  const board = await Board.open({ sql, scope: "agents", actor: "agent:coordinator" });
+  try {
+    const task = {
+      machine: "mac",
+      model: "claude-opus-5-5",
+      title: "test",
+      task: "hello",
+      needs: [],
+    };
+    const plan = { tasks: [task, task, { ...task, needs: [0, 1] }] };
+    const launched: string[] = [];
+    const launch = async (id: string, input: { task: string }) => {
+      launched.push(id);
+      if (id.endsWith(":2")) {
+        NodeAssert.match(input.task, /left/);
+        NodeAssert.match(input.task, /right/);
+      }
+      if (id === "fail:0") return { error: "offline" };
+      return { status: "completed", result: id.endsWith(":0") ? "left" : "right" };
+    };
+    const result = await coordinate(board, "ok", plan, launch);
+    NodeAssert.deepEqual(result, [{ done: "left" }, { done: "right" }, { done: "right" }]);
+    NodeAssert.deepEqual(await coordinate(board, "ok", plan, launch), result);
+    NodeAssert.equal(launched.length, 3);
+    await coordinate(board, "fail", plan, launch);
+    NodeAssert.equal(launched.length, 5);
+    NodeAssert.ok(!launched.includes("fail:2"));
+    await coordinate(board, "cycle", { tasks: [{ ...task, needs: [0] }] }, launch);
+    NodeAssert.equal(launched.length, 5);
+  } finally {
+    await board.close();
+    sql.close();
+  }
+});

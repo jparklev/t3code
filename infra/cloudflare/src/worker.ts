@@ -1,8 +1,12 @@
+import type { CloudTestNamespace } from "./cloudTest.ts";
+import { Peers } from "./peers.ts";
+import type { Delegation } from "./peerRpc.ts";
 import { Releases } from "./releases.ts";
-import { MachinePool, type File } from "./machine.ts";
+import { Machines, type File } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
 import { Project, TurnRunner, inference, type Answer, type Progress } from "./project.ts";
 export { Project, TurnRunner };
+export { HandRelay } from "nanocode-ts/cloudflare";
 import type {
   DurableObjectState,
   DurableObjectNamespace,
@@ -47,6 +51,10 @@ export interface Env extends Partial<Hosted> {
   ENVIRONMENT: DurableObjectNamespace<Environment>;
   RUNNER: import("@cloudflare/workers-types").Service<TurnRunner>;
   PROJECT: DurableObjectNamespace<Project>;
+  CLOUD_TEST?: CloudTestNamespace;
+  HANDS: DurableObjectNamespace;
+  T3_PEER?: string;
+  T3_RELEASE?: string;
   T3_MACHINE?: string;
   T3_TOKEN?: string;
   T3_BROWSER_PAIRING?: string;
@@ -55,7 +63,7 @@ export interface Env extends Partial<Hosted> {
   CODEX_RELAY_TOKEN?: string;
 }
 
-const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases) => {
+const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases, peers: Peers) => {
   const enabled = !!inference(env);
   storage.transactionSync(() => {
     if (
@@ -72,8 +80,8 @@ const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases) =>
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(enabled, !!env.T3_ADMIN).pipe(
-      Layer.provideMerge(turnsLayer(storage, env, enabled, releases)),
+    handlers(enabled, !!env.T3_ADMIN, !!env.T3_PEER).pipe(
+      Layer.provideMerge(turnsLayer(storage, env, enabled, releases, peers)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
     ),
@@ -82,7 +90,8 @@ const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases) =>
 
 export class Environment extends DurableObject<Env> {
   private readonly releases;
-  private readonly machine = new MachinePool();
+  private readonly peers;
+  private readonly machine;
   private readonly services;
   private readonly storage;
 
@@ -90,10 +99,24 @@ export class Environment extends DurableObject<Env> {
     super(ctx, env);
     this.storage = ctx.storage;
     this.releases = new Releases(ctx.storage);
-    this.services = runtime(ctx.storage, env, this.releases);
+    this.machine = new Machines(ctx.storage, env.HANDS);
+    this.peers = new Peers(ctx.storage);
+    this.services = runtime(ctx.storage, env, this.releases, this.peers);
+  }
+  async targets() {
+    return this.peers.targets();
+  }
+  async delegate(threadId: string, runId: string, callId: string, input: Delegation) {
+    return this.services.runPromise(
+      Effect.flatMap(Turns, (t) => t.delegate(threadId, runId, callId, input)),
+    );
   }
   async nativeTest(command: string, files: File[]) {
-    return this.machine.run(command, files);
+    const result = await this.machine.run(command, files);
+    if ("output" in result || !this.env.CLOUD_TEST) return result;
+    const slot = crypto.getRandomValues(new Uint8Array(1))[0]! % 4;
+    const box = this.env.CLOUD_TEST.getByName("test-" + slot);
+    return { output: await box.runTest(command, files) };
   }
   async progress(threadId: string, runId: string, update: Progress) {
     await this.services.runPromise(
@@ -112,9 +135,31 @@ export class Environment extends DurableObject<Env> {
   }
   private async handle(request: Request) {
     const path = new URL(request.url).pathname;
+    if (path === "/peer") {
+      if (
+        !this.env.T3_PEER ||
+        request.headers.get("Authorization") !== "Bearer " + this.env.T3_PEER ||
+        request.headers.get("upgrade")?.toLowerCase() !== "websocket"
+      )
+        return new Response(null, { status: 401 });
+      const { 0: client, 1: server } = new WebSocketPair();
+      server.accept();
+      const socket = await Effect.runPromise(
+        Socket.fromWebSocket(Effect.succeed(server), { disableReconnects: true }),
+      );
+      const fiber = Effect.runFork(
+        this.peers.connect(socket).pipe(Effect.ensuring(Effect.sync(() => server.close()))),
+      );
+      server.addEventListener("close", () => Effect.runFork(Fiber.interrupt(fiber)));
+      const upgrade = { status: 101, webSocket: client };
+      return new Response(null, upgrade);
+    }
     if (this.env.T3_ADMIN) {
       if (path === "/admin/update") {
-        if (request.headers.get("Authorization") !== "Bearer " + this.env.T3_ADMIN)
+        if (
+          request.headers.get("Authorization") !==
+          "Bearer " + (this.env.T3_RELEASE || this.env.T3_ADMIN)
+        )
           return new Response(null, { status: 401 });
         return this.releases.handle(request, (thread, id, result) =>
           this.finish(thread, id, result),
@@ -127,12 +172,14 @@ export class Environment extends DurableObject<Env> {
           request.headers.get("Upgrade")?.toLowerCase() !== "websocket"
         )
           return new Response(null, { status: 401 });
-        const { 0: client, 1: server } = new WebSocketPair();
-        this.machine.attach(server);
-        const upgrade = { status: 101, webSocket: client };
-        return new Response(null, upgrade);
+        return this.machine.attach(request);
       }
-      const response = await hosted(request, this.storage, this.env as Hosted, this.machine.size);
+      const response = await hosted(
+        request,
+        this.storage,
+        this.env as Hosted,
+        path === "/admin/status" ? await this.machine.connected() : 0,
+      );
       if (response) return response;
     } else if (
       !this.env.T3_TOKEN ||
@@ -223,6 +270,7 @@ export default {
     if (
       ![
         "/ws",
+        "/peer",
         "/api/auth/session",
         "/api/auth/browser-session",
         "/api/orchestration/shell",

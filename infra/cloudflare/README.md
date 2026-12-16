@@ -22,6 +22,7 @@ Only the deployment machine needs this file. For native tests add a separate
 random `T3_MACHINE` string. Keep these secrets stable across deploys.
 
 ```sh
+pnpm run deploy:build  # once, and when the isolated test service changes
 pnpm run deploy:hosted
 pnpm run pair https://YOUR-WORKER.workers.dev
 ```
@@ -81,6 +82,48 @@ Changes to the schema or deployment configuration need a manual review and an
 updater restart. Keep the polling process running. If it stops, the release waits
 on Cloudflare. Disable the schedule to stop future automatic checks.
 
+### Running the updater without a laptop
+
+The [release workflow](../../.github/workflows/cloudflare-release.yml) can replace
+the polling process. Install it on the fork's default branch (`main`). Restrict
+the `t3-cloudflare` Actions environment to that branch. Provision a dedicated
+`T3_RELEASE` Worker secret and put its value in that environment along with a
+`CLOUDFLARE_API_TOKEN` scoped to this account. Set the environment variables
+`CLOUDFLARE_ACCOUNT_ID`, `T3_RELEASE_REF` (a reviewed full commit hash for the
+updater and Wrangler configuration) and `T3_SCHEMA_SHA256` (SHA-256 of the
+deployed schema.json). Stop the laptop poller before enabling this workflow.
+
+The project alarm still owns the schedule. Actions checks for a pending job
+hourly at minute 17 UTC or on manual dispatch. GitHub can delay scheduled
+workflows. A failed push, including one that needs permission to change a
+workflow, stops the release before deployment. A failed check is recorded
+in the T3 thread. The build gets neither the repository token nor Worker secrets.
+
+### Linked T3 agents
+
+Use a dedicated link store at `~/.config/t3-cloudflare/peer`. Pair only the
+machines you want available through `t3 environment link --base-dir
+"$HOME/.config/t3-cloudflare/peer" --from - --access approval-required`.
+Set a separate random `T3_PEER` in the deployment secrets and put only that
+value in `~/.config/t3-cloudflare/agent` (mode 600) on the bridge host.
+
+```sh
+pnpm run peer https://YOUR-WORKER.workers.dev
+```
+
+The bridge dials out to the Worker. It uses T3's own peer links, limits and
+thread relay. Only Opus 5.5 and Neon High appear, subject to availability.
+Restart the bridge after changing the link inventory. Ask the parent to
+delegate up to four tasks, with dependencies if needed. Nanocode Board records
+claims and outcomes in the project. Each child gets its own native T3 thread
+and empty scratch directory on its selected machine. Include the needed context
+in the task. There is no implicit copy or merge of the parent's files.
+
+Open children from the parent timeline. T3 can read a linked child while the
+bridge and its machine are online. A disconnected machine can keep working.
+Check its thread before retrying a lost delegation. Approvals happen on the
+target. A read-only peer cannot receive tasks.
+
 ### Optional native tests
 
 A trusted machine needs Docker, Node, tar and a mode-600 file containing just
@@ -90,10 +133,10 @@ process running on each machine you want in the pool. Each accepts one test at a
 ```sh
 docker pull rust:1-slim
 docker pull node:24-slim
-pnpm run machine https://YOUR-WORKER.workers.dev
+pnpm run machine https://YOUR-WORKER.workers.dev my-mac
 ```
 
-The adapter opens an outbound WebSocket. Only standalone `cargo test` and
+The adapter connects a tools-only Nanocode Hand to its own HandRelay. Only standalone `cargo test` and
 `node --test` commands at `/workspace` trigger a fresh offline container.
 There are no host mounts. Cargo runs offline, so dependencies must be vendored
 or unnecessary. The first request sends the virtual checkout, subsequent
@@ -101,7 +144,11 @@ requests send a manifest and changed contents. Reconnecting clears the cache.
 The machine receives project files, so use a machine you trust. The adapter
 omits `.git`, `.env*`, `target` and `node_modules` and rejects symbolic links.
 Keep checkouts under 2 MiB and 1,024 files. Only output and exit status return.
-Tests have 30 seconds. Stopping the adapter leaves virtual tools available.
+Tests have 30 seconds. The hosted Worker uses a private Cloudflare Container
+when no Hand can take the job. A test failure is final. Four slots limit
+concurrency, outbound internet is disabled and each container is destroyed
+after its test. A lost response can cause a repeat in the cloud. Linking
+an agent machine does not grant permission to use its Docker daemon.
 
 ## Run the local T3 web app
 
@@ -147,7 +194,7 @@ pnpm run build
   the results. The sending client disconnects after acceptance. A second client
   sees the reply. After a full Worker restart, the test checks the files, retries
   the same command, and asks the agent to run the program on new input and recall
-  a codeword. See [protocol.test.ts](protocol.test.ts).
+  a sample ID. See [protocol.test.ts](protocol.test.ts).
 - `build` runs Wrangler in dry-run mode. It does not deploy anything.
 
 ## Connect an RPC client without the UI
@@ -190,6 +237,5 @@ Other schema changes need an explicit migration.
 
 Workspace RPCs lock during a turn in that project. Git status omits line counts.
 Some stock controls remain visible for unsupported features, including native
-terminals, worktrees, remote Git and cancellation. There is no general machine
-delegation or WebSocket hibernation. Open connections keep the environment
+terminals, worktrees, remote Git and cancellation. Peer connections do not hibernate. Open connections keep the environment
 active. An interrupted tool with external effects may run more than once.

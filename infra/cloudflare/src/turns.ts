@@ -1,3 +1,5 @@
+import { childEvents, type Peers } from "./peers.ts";
+import type { Delegation } from "./peerRpc.ts";
 import { releaseTask, type Releases } from "./releases.ts";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
@@ -206,6 +208,7 @@ const make = Effect.fn("Turns.make")(function* (
   env: Env,
   enabled: boolean,
   releases: Releases,
+  peers: Peers,
 ) {
   const sink = yield* EventSinkV2;
   const projections = yield* ProjectionStoreV2;
@@ -267,7 +270,7 @@ const make = Effect.fn("Turns.make")(function* (
       modelSelection: selection,
       providerThreadId: null,
       userMessageId: cmd.messageId,
-      rootNodeId: null,
+      rootNodeId: NodeId.make(runId),
       activeAttemptId: RunAttemptId.make(runId),
       status: "running",
       requestedAt: now,
@@ -276,6 +279,21 @@ const make = Effect.fn("Turns.make")(function* (
       checkpointId: null,
       contextHandoffId: null,
     };
+    const opening: OrchestrationV2DomainEvent[] = creation ? [creation] : [];
+    if (thread.settledOverride !== null)
+      opening.push({
+        id: EventId.make(uuid()),
+        threadId,
+        occurredAt: now,
+        type: "thread.unsettled",
+        payload: {
+          ...thread,
+          settledOverride: null,
+          settledAt: null,
+          unsettledAt: thread.settledOverride === "active" ? (thread.unsettledAt ?? null) : now,
+          updatedAt: now,
+        },
+      });
     // Arm before accepting work. The alarm takes the same permit before looking up the run.
     yield* Effect.promise(() => storage.setAlarm(DateTime.toEpochMillis(now)));
     const { receipt } = yield* sink.commitCommand({
@@ -285,7 +303,7 @@ const make = Effect.fn("Turns.make")(function* (
       acceptedAt: now,
       effects: [],
       events: [
-        ...(creation ? [creation] : []),
+        ...opening,
         {
           id: EventId.make(uuid()),
           threadId,
@@ -487,7 +505,44 @@ const make = Effect.fn("Turns.make")(function* (
           );
       }),
     );
+  const delegate = Effect.fn("CloudAgent.delegate")(function* (
+    id: string,
+    requestId: string,
+    callId: string,
+    input: Delegation,
+  ) {
+    const threadId = ThreadId.make(id);
+    const run = yield* serial(projections.getRun(threadId, RunId.make(requestId)));
+    if (run?.status !== "running") return { error: "Inactive parent turn." };
+    const { thread, subagents } = yield* serial(
+      projections.getThreadRecords(threadId, ["subagents"]),
+    );
+    const previous = subagents.find((t) => t.id === callId);
+    if (
+      previous &&
+      (previous.runId !== run.id ||
+        previous.prompt !== input.task ||
+        previous.remoteChild?.environmentId !== input.machine ||
+        previous.model !== input.model)
+    )
+      return { error: "Delegation ID reused." };
+    return yield* peers.delegate(run, thread.title, callId, input, previous, (task) =>
+      serial(
+        Effect.gen(function* () {
+          const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"]);
+          const items = turnItems.filter((i) => i.runId === run.id);
+          const ordinal =
+            items.find((i) => i.type === "subagent" && i.subagentId === task.id)?.ordinal ??
+            items.length + 1;
+          yield* sink.write({ events: childEvents(task, ordinal) });
+          yield* changed;
+        }),
+      ),
+    );
+  });
   return {
+    peers,
+    delegate,
     serial,
     revision,
     details,
@@ -510,4 +565,5 @@ export const turnsLayer = (
   env: Env,
   enabled: boolean,
   releases: Releases,
-) => Layer.effect(Turns, make(storage, env, enabled, releases));
+  peers: Peers,
+) => Layer.effect(Turns, make(storage, env, enabled, releases, peers));

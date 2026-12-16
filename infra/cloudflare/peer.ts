@@ -1,0 +1,242 @@
+import {
+  OrchestratorMcpThreadReadResult,
+  OrchestratorMcpThreadWaitResult,
+  OrchestratorMcpThreadInterruptResult,
+} from "@t3tools/contracts";
+import { PeerRpc, modelIds, Child, type Target, type Outcome } from "./src/peerRpc.ts";
+import * as FileSystem from "effect/FileSystem";
+import * as Console from "effect/Console";
+import * as NetAddress from "effect/net/NetAddress";
+import { RpcServer, RpcSerialization } from "effect/rpc";
+import { Socket, SocketServer } from "effect/socket";
+import WebSocket from "ws";
+import * as Net from "../../packages/shared/src/Net.ts";
+import * as GlobalFlag from "effect/cli/GlobalFlag";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { OrchestratorMcpCapabilitiesResult } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as NodeOS from "node:os";
+import { runWithPeerLinks } from "../../apps/server/src/cli/environment.ts";
+import * as PeerLinks from "../../apps/server/src/peer/PeerLinks.ts";
+import * as PeerMcpClient from "../../apps/server/src/peer/PeerMcpClient.ts";
+import * as PeerThreadRelay from "../../apps/server/src/peer/PeerThreadRelay.ts";
+import * as ServerEnvironment from "../../apps/server/src/environment/ServerEnvironment.ts";
+import * as ProcessRunner from "../../apps/server/src/processRunner.ts";
+import { environment } from "./src/browser.ts";
+
+const limits = { runtimeMode: "approval-required", interactionMode: "default" } as const;
+const root = NodeOS.homedir() + "/.config/t3-cloudflare";
+const run = Effect.gen(function* () {
+  const token = (yield* (yield* FileSystem.FileSystem).readFileString(root + "/agent")).trim();
+  return yield* runWithPeerLinks(
+    { baseDir: Option.some(root + "/peer") },
+    (links) =>
+      Effect.gen(function* () {
+        const client = yield* PeerMcpClient.PeerMcpClient;
+        const relay = yield* PeerThreadRelay.PeerThreadRelay;
+        const url = new URL("/peer", process.argv[2]);
+        if (
+          url.protocol !== "https:" &&
+          !(url.protocol === "http:" && url.hostname === "127.0.0.1")
+        )
+          throw new Error("Use an HTTPS Worker origin");
+        url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+
+        if (!token || links.disabled) throw new Error("T3 peer bridge disabled");
+        const serve = Effect.gen(function* () {
+          const targets: Target[] = [];
+          const machines = yield* links.list;
+          for (const { environmentId, label, status, access } of machines) {
+            if (status !== "reachable" || access === "read-only") continue;
+            for (const model of modelIds) {
+              const caps = yield* client
+                .call({
+                  environmentId,
+                  tool: "orchestrator_capabilities",
+                  arguments: { search: model },
+                  limits,
+                  success: OrchestratorMcpCapabilitiesResult,
+                })
+                .pipe(Effect.option);
+              if (Option.isNone(caps)) continue;
+              const provider = caps.value.providers.find((p) =>
+                p.models.some((m) => m.id === model),
+              );
+              if (provider)
+                targets.push({
+                  environmentId,
+                  label,
+                  driver: provider.driverKind,
+                  modelSelection: { instanceId: provider.providerInstanceId, model },
+                });
+            }
+          }
+          yield* Console.log(
+            "T3 agent targets",
+            targets.map((t) => [t.label, t.modelSelection.model]),
+          );
+          const handlers = PeerRpc.toLayer(
+            PeerRpc.of({
+              discover: () =>
+                Effect.succeed({
+                  links: machines.map((m) => ({ ...m, urls: [], lastError: null })),
+                  targets,
+                }),
+              launch: Effect.fn("Peer.launch")(function* ({ input, requestId, parent }) {
+                const target = targets.find(
+                  (t) =>
+                    t.environmentId === input.machine && t.modelSelection.model === input.model,
+                );
+                if (!target || parent.environmentId !== environment.environmentId)
+                  return yield* Effect.fail("Unavailable agent target.");
+                return yield* client
+                  .call({
+                    environmentId: target.environmentId,
+                    limits,
+                    tool: "t3_thread_launch",
+                    sender: parent,
+                    arguments: {
+                      scratch: true,
+                      title: input.title,
+                      modelSelection: target.modelSelection,
+                      ...limits,
+                      message:
+                        input.task +
+                        "\n\nWork only on this task. Do not launch other agents or consultations.",
+                      clientRequestId: requestId,
+                      delegatedFrom: parent,
+                    },
+                    success: Child,
+                  })
+                  .pipe(Effect.mapError((e) => e.message));
+              }),
+              follow: Effect.fn("Peer.follow")(
+                function* ({ environmentId, threadId, runId }) {
+                  const ref = { threadId, ...(runId ? { runId } : {}) };
+                  const current = yield* client.call({
+                    environmentId,
+                    limits,
+                    tool: "t3_thread_wait",
+                    arguments: { ...ref, timeoutMs: 15000 },
+                    success: OrchestratorMcpThreadWaitResult,
+                  });
+                  const status = current.status;
+                  if (
+                    current.timedOut ||
+                    !["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(
+                      status,
+                    )
+                  )
+                    return {
+                      status: status === "waiting" ? "waiting" : "running",
+                      result: null,
+                    } as const;
+                  const read = yield* client.call({
+                    environmentId,
+                    limits,
+                    tool: "t3_thread_read",
+                    arguments: { threadId, view: "messages", limit: 10, maxCharsPerItem: 20000 },
+                    success: OrchestratorMcpThreadReadResult,
+                  });
+                  const message = read.items
+                    .filter(
+                      (item) =>
+                        item.type === "assistant_message" &&
+                        item.text &&
+                        item.runId === (runId ?? current.runId),
+                    )
+                    .toSorted((a, b) => b.position - a.position)[0];
+                  return {
+                    status:
+                      status === "completed"
+                        ? "completed"
+                        : status === "cancelled" || status === "interrupted"
+                          ? status
+                          : "failed",
+                    result: message?.text ?? "Task ended without a reply (" + status + ").",
+                  } satisfies Outcome;
+                },
+                Effect.mapError((e) => e.message),
+              ),
+              stop: ({ environmentId, threadId, runId }) =>
+                client
+                  .call({
+                    environmentId,
+                    limits,
+                    tool: "t3_thread_interrupt",
+                    arguments: { threadId, ...(runId ? { runId } : {}) },
+                    success: OrchestratorMcpThreadInterruptResult,
+                  })
+                  .pipe(
+                    Effect.asVoid,
+                    Effect.mapError((e) => e.message),
+                  ),
+              "peerLinks.subscribeThread": relay.subscribe,
+              "peerLinks.threadHistoryPage": relay.historyPage,
+              "peerLinks.threadItem": relay.item,
+            }),
+          );
+          const ws = new WebSocket(url, {
+            headers: { Authorization: "Bearer " + token },
+            handshakeTimeout: 10000,
+          });
+          const closed = new Promise<void>((resolve) => ws.once("close", () => resolve()));
+          const socket = yield* Socket.fromWebSocket(Effect.succeed(ws), {
+            disableReconnects: true,
+          });
+          const protocol = RpcServer.layerProtocolSocketServer.pipe(
+            Layer.provide(RpcSerialization.layerJson),
+            Layer.provide(
+              Layer.succeed(SocketServer.SocketServer, {
+                address: NetAddress.inetAddressUnsafe(NetAddress.ipv4Loopback, 0),
+                run: Effect.fn("PeerSocket.run")(function* <R, E, A>(
+                  handle: (socket: Socket.Socket) => Effect.Effect<A, E, R>,
+                ) {
+                  yield* Effect.ignoreCause(handle(socket));
+                  return yield* Effect.never;
+                }),
+              }),
+            ),
+          );
+          yield* RpcServer.make(PeerRpc).pipe(
+            Effect.provide(Layer.merge(handlers, protocol)),
+            Effect.scoped,
+            Effect.raceFirst(Effect.promise(() => closed)),
+            Effect.ensuring(Effect.sync(() => ws.terminate())),
+          );
+        });
+        return yield* Effect.forever(
+          serve.pipe(Effect.ignoreCause, Effect.andThen(Effect.sleep("5 seconds"))),
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.merge(PeerMcpClient.layer, PeerThreadRelay.layer).pipe(
+            Layer.provide(Layer.succeed(PeerLinks.PeerLinks, links)),
+            Layer.provide(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, {
+                getEnvironmentId: Effect.succeed(environment.environmentId),
+                getDescriptor: Effect.succeed(environment),
+              }),
+            ),
+            Layer.provide(FetchHttpClient.layer),
+          ),
+        ),
+      ),
+    { quietLogs: true },
+  );
+});
+await Effect.runPromise(
+  run.pipe(
+    Effect.provideService(GlobalFlag.LogLevel, Option.none()),
+    Effect.provide(
+      Layer.mergeAll(FetchHttpClient.layer, ProcessRunner.layer, Net.layer).pipe(
+        Layer.provideMerge(Layer.merge(NodeCrypto.layer, NodeServices.layer)),
+      ),
+    ),
+    Effect.scoped,
+  ),
+);

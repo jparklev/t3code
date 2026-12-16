@@ -1,3 +1,5 @@
+import boardModule from "nanocode-ts/nanocode_board.wasm";
+import { delegation as makeDelegation } from "./delegate.ts";
 import type { Contracts } from "nanocode-ts";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
@@ -211,8 +213,19 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         await progress({ ...event, exit });
       }
     };
+    const targets = this.env.T3_PEER ? await host.targets() : [];
+    const delegation = makeDelegation(boardModule, sql, targets, job.requestId, (id, input) =>
+      host.delegate(job.threadId, job.requestId, id, input),
+    );
     try {
-      const text = await runAgent({ ...job, sql, workspace, inference: auth, progress });
+      const text = await runAgent({
+        ...job,
+        sql,
+        workspace,
+        inference: auth,
+        progress,
+        ...(delegation ? { delegation } : {}),
+      });
       return text === null ? null : { ok: true, text };
     } catch (error) {
       const cause = error instanceof Error ? error.name : "Unknown";

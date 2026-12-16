@@ -81,10 +81,11 @@ export const makeShellReader = Effect.gen(function* () {
   });
 });
 
-export const handlers = (enabled: boolean, remote: boolean) =>
+export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
   group.toLayer(
     Effect.gen(function* () {
       const sink = yield* EventSinkV2;
+      const events = yield* EventStoreV2;
       const projects = yield* ProjectStoreV2;
       const projections = yield* ProjectionStoreV2;
       const receipts = yield* CommandReceiptStoreV2;
@@ -150,10 +151,21 @@ export const handlers = (enabled: boolean, remote: boolean) =>
         return { projectId, workspaceRoot };
       });
       const dispatch = Effect.fn("CloudThread.dispatch")(function* (cmd: OrchestrationV2Command) {
+        if (cmd.type === "subagent.stop") {
+          const { subagents } = yield* projections.getThreadRecords(cmd.threadId, ["subagents"], {
+            subagentIds: [cmd.subagentId],
+          });
+          const task = subagents[0];
+          if (!task || task.runId !== cmd.runId) return yield* Effect.fail("Unknown child.");
+          if (!task.completedAt) yield* turns.peers.stop(task);
+          return { sequence: yield* events.latestApplicationSequence };
+        }
         if (
           cmd.type !== "thread.create" &&
           cmd.type !== "message.dispatch" &&
           cmd.type !== "thread.model-selection.set" &&
+          cmd.type !== "thread.settle" &&
+          cmd.type !== "thread.unsettle" &&
           cmd.type !== "thread.visit"
         )
           return yield* Effect.fail("Unsupported command.");
@@ -165,7 +177,7 @@ export const handlers = (enabled: boolean, remote: boolean) =>
             return yield* Effect.fail("Command ID already used.");
           return { sequence: prior.value.resultSequence };
         }
-        if (cmd.type === "thread.visit" || cmd.type === "thread.model-selection.set") {
+        if (cmd.type !== "thread.create" && cmd.type !== "message.dispatch") {
           const { threadId, commandId } = cmd;
           const thread = yield* projections.findThread(threadId);
           if (!thread) return yield* Effect.fail("Unknown thread.");
@@ -176,7 +188,50 @@ export const handlers = (enabled: boolean, remote: boolean) =>
             occurredAt: now,
           };
           let update: OrchestrationV2DomainEvent;
-          if (cmd.type === "thread.model-selection.set") {
+          if (cmd.type === "thread.settle") {
+            const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+            if (
+              cmd.expectedLatestRunId !== undefined &&
+              runs.at(-1)?.id !== cmd.expectedLatestRunId
+            )
+              return yield* Effect.fail("The thread received another run before settlement.");
+            if (runs.some((r) => r.status === "running" || r.status === "waiting"))
+              return yield* Effect.fail("Wait for this thread to finish before settling.");
+            update = {
+              ...event,
+              type: "thread.settled",
+              payload: {
+                ...thread,
+                settledOverride: "settled",
+                settledAt: thread.settledAt ?? cmd.settledAt ?? now,
+                updatedAt: now,
+                activeOrderKey: null,
+                activeOrderAt: null,
+                pinnedAt: null,
+                pinOrderKey: null,
+                snoozedAt: null,
+                snoozedUntil: null,
+              },
+            };
+          } else if (cmd.type === "thread.unsettle") {
+            const restored =
+              cmd.restoreUnsettledAt === undefined
+                ? now
+                : cmd.restoreUnsettledAt === null
+                  ? null
+                  : DateTime.makeUnsafe(cmd.restoreUnsettledAt);
+            update = {
+              ...event,
+              type: "thread.unsettled",
+              payload: {
+                ...thread,
+                settledOverride: "active",
+                settledAt: null,
+                unsettledAt: restored,
+                updatedAt: now,
+              },
+            };
+          } else if (cmd.type === "thread.model-selection.set") {
             if (!enabled || !reasoning(cmd.modelSelection))
               return yield* Effect.fail("Unsupported Codex model or reasoning level.");
             update = {
@@ -391,17 +446,22 @@ export const handlers = (enabled: boolean, remote: boolean) =>
       };
       const currentConfig = () => {
         const task = remote && schedule.list().find((t) => t.id === releaseTask && t.enabled);
-        return task
+        return task || linked
           ? {
               ...config,
               environment: {
                 ...environment,
-                capabilities: { ...environment.capabilities, serverUpdateTask: task.id },
+                capabilities: {
+                  ...environment.capabilities,
+                  ...(linked ? { peerLinks: true } : {}),
+                  ...(task ? { serverUpdateTask: task.id } : {}),
+                },
               },
             }
           : config;
       };
       return group.of({
+        ...turns.peers.reads,
         "orchestration.getArchivedShellSnapshot": () =>
           shell("archive").pipe(
             Effect.map(({ snapshot }) => ({ ...snapshot, threads: snapshot.archivedThreads })),

@@ -11,12 +11,15 @@
     "dev:codex": "node schema.ts && node codex.ts",
     "dev": "node schema.ts && wrangler dev --local --ip 127.0.0.1",
     "build": "node schema.ts && wrangler deploy --dry-run",
+    "deploy:build": "wrangler deploy -c wrangler.build.jsonc",
     "deploy:hosted": "node schema.ts && wrangler deploy -e hosted --secrets-file \"$HOME/.config/t3-cloudflare/admin.json\"",
     "pair": "node pair.mjs",
     "machine": "node machine.mjs",
+    "peer": "node peer.ts",
     "updater": "node update.mjs"
   },
   "dependencies": {
+    "@cloudflare/containers": "0.3.7",
     "@effect/sql-sqlite-do": "catalog:",
     "@t3tools/contracts": "workspace:*",
     "effect": "catalog:",
