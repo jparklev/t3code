@@ -334,7 +334,7 @@ it.live(
           ),
         );
         const reply = yield* answer(client, cmd.threadId, 2);
-        NodeAssert.ok(reply.includes(word));
+        NodeAssert.ok(reply.includes(word), JSON.stringify({ word, reply }));
         NodeAssert.ok(reply.includes("t3-is-here"));
         NodeAssert.ok(reply.includes(proof.sha));
       } else NodeAssert.equal(shell.snapshot.snapshotSequence, sequence);
@@ -521,6 +521,16 @@ it.live(
       NodeAssert.equal(rest.length, 0);
       NodeAssert.equal(running?.id, once.id);
       NodeAssert.equal(running.lastRunStatus, "running");
+      const [active] = yield* threads(client);
+      NodeAssert.ok(active);
+      const snapshot = yield* client["orchestration.getThreadProjection"]({ threadId: active.id });
+      NodeAssert.ok(
+        snapshot.providerTurns.some(
+          (turn) =>
+            turn.status === "running" &&
+            turn.runAttemptId === snapshot.runs.at(-1)?.activeAttemptId,
+        ),
+      );
       const item = {
         type: "message",
         id: "msg_1",
@@ -544,12 +554,28 @@ it.live(
         ])
           socket.send(JSON.stringify(event));
       };
+      // A project with an outstanding model request must not block another project's alarm.
+      const second = yield* taskInput(client, {
+        title: "Other project",
+        prompt: "Say hello.",
+        schedule: yield* soon(90),
+      });
+      const { task: other } = yield* client["scheduledTasks.upsert"](second);
+      yield* client["scheduledTasks.runNow"]({ id: other.id });
+      const concurrent = yield* Queue.take(requests);
+      NodeAssert.notEqual(concurrent.socket, resumed);
+      respond(concurrent.socket);
+      yield* tasksWhen(client, (tasks) =>
+        tasks.some((t) => t.id === other.id && t.lastRunStatus === "succeeded"),
+      );
+      yield* client["scheduledTasks.delete"]({ id: other.id });
       respond(resumed);
       // A one-time task leaves the list once its turn succeeds.
       yield* tasksWhen(client, (tasks) => tasks.length === 0);
-      const [thread, ...others] = yield* threads(client);
+      const all = yield* threads(client);
+      const thread = all.find((row) => row.projectId === once.projectId);
       NodeAssert.ok(thread);
-      NodeAssert.equal(others.length, 0);
+      NodeAssert.equal(all.length, 2);
       const { runs, messages } = yield* client["orchestration.getThreadProjection"]({
         threadId: thread.id,
       });

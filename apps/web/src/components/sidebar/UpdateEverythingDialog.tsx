@@ -92,6 +92,7 @@ export function UpdateEverythingDialog({
 const APP_LABELS = {
   "this-app": msg("This app"),
   server: msg("Server"),
+  scheduled: msg("Scheduled run"),
   "desktop-app": msg("Desktop app"),
 } as const;
 

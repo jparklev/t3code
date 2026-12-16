@@ -6,6 +6,8 @@ import type {
 } from "@cloudflare/workers-types";
 import {
   AuthAccessTokenType,
+  authScopeResponse,
+  AuthEnvironmentMaintainScope,
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
 } from "@t3tools/contracts";
@@ -13,7 +15,11 @@ import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { Egress } from "nanocode-ts/plans/cloudflare";
 import { relay } from "nanocode-ts/plans/cloudflare/container";
-import { auth, permissions } from "./browser.ts";
+import { auth, permissions as basePermissions } from "./browser.ts";
+const permissions = authScopeResponse([
+  ...basePermissions.permissions,
+  AuthEnvironmentMaintainScope,
+]);
 
 export interface Hosted extends LoaderEnv {
   PLANS: DurableObjectNamespace;
@@ -55,7 +61,7 @@ export async function hosted(
   request: WorkerRequest,
   storage: DurableObjectStorage,
   env: Hosted,
-  machine: boolean,
+  machines: number,
 ) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -69,8 +75,7 @@ export async function hosted(
   if (admin && path === "/admin/status") {
     const grant = kv.get<Grant>("desktop");
     return ok({
-      machine,
-      lastRequest: kv.get("lastRequest"),
+      machines,
       codex: await plans(env, account).signedIn("codex"),
       paired: !!grant && grant.expires > now,
       connectedAt: kv.get("connectedAt"),
@@ -97,7 +102,7 @@ export async function hosted(
     const pair = kv.get<Grant>("pair");
     if (!pair || pair.expires <= now || pair.hash !== candidate) return deny();
     kv.delete("pair");
-    kv.delete("ticket");
+    for (const [key] of kv.list({ prefix: "ticket:" })) kv.delete(key);
     kv.delete("connectedAt");
     kv.put("desktop", grant);
     return ok({
@@ -113,7 +118,7 @@ export async function hosted(
   const token = ticket || (authorization?.startsWith("Bearer ") && authorization.slice(7));
   if (!token) return deny();
   const candidate = await hash(token);
-  const grant = kv.get<Grant>(ticket ? "ticket" : "desktop");
+  const grant = kv.get<Grant>(ticket ? "ticket:" + candidate : "desktop");
   if (!grant || grant.expires <= now || grant.hash !== candidate) return deny();
   if (path === "/api/auth/session")
     return ok({
@@ -129,11 +134,15 @@ export async function hosted(
   ) {
     const ticket = uuid();
     const expires = Math.min(now + 30000, grant.expires);
-    kv.put("ticket", { hash: await hash(ticket), expires });
+    const key = await hash(ticket);
+    if (kv.get<Grant>("desktop")?.hash !== grant.hash) return deny();
+    for (const [key, grant] of kv.list<Grant>({ prefix: "ticket:" }))
+      if (grant.expires <= now) kv.delete(key);
+    kv.put("ticket:" + key, { hash: key, expires });
     return ok({ ticket, expiresAt: DateTime.formatIso(DateTime.makeUnsafe(expires)) });
   }
   if (path === "/ws" && request.headers.get("upgrade")?.toLowerCase() === "websocket") {
-    if (ticket) kv.delete("ticket");
+    if (ticket) kv.delete("ticket:" + candidate);
     kv.put("connectedAt", now);
   }
 }

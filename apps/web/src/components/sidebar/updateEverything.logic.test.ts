@@ -1,4 +1,8 @@
-import { EnvironmentId, type ServerSelfUpdateCapability } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ScheduledTaskId,
+  type ServerSelfUpdateCapability,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -73,6 +77,31 @@ describe("resolveFleetTargetVersion", () => {
 });
 
 describe("collectServerUpdateTargets", () => {
+  it("queues a connected release task once without claiming a server restart", () => {
+    const cloud = machine("Cloudflare", "0.1.14", undefined);
+    const id = ScheduledTaskId.make("release");
+    const config = cloud.serverConfig!;
+    const host = {
+      ...cloud,
+      serverConfig: {
+        ...config,
+        environment: {
+          ...config.environment,
+          capabilities: { ...config.environment.capabilities, serverUpdateTask: id },
+        },
+      },
+    };
+    const collect = (changes: Partial<UpdateEverythingMachine>) =>
+      collectServerUpdateTargets([{ ...host, ...changes }], "0.1.14");
+    expect(collect({})).toEqual({
+      targets: [],
+      skipped: [],
+      tasks: [{ environmentId: cloud.environmentId, label: cloud.label, id }],
+    });
+    expect(collect({ connected: false }).tasks).toEqual([]);
+    expect(collect({ canMaintain: false }).tasks).toEqual([]);
+    expect(collect({ turnedOff: true }).tasks).toEqual([]);
+  });
   it("updates remote servers that can move to the target and names every skipped one", () => {
     const { targets, skipped } = collectServerUpdateTargets(
       [

@@ -13,7 +13,8 @@
     "build": "node schema.ts && wrangler deploy --dry-run",
     "deploy:hosted": "node schema.ts && wrangler deploy -e hosted --secrets-file \"$HOME/.config/t3-cloudflare/admin.json\"",
     "pair": "node pair.mjs",
-    "machine": "node machine.mjs"
+    "machine": "node machine.mjs",
+    "updater": "node update.mjs"
   },
   "dependencies": {
     "@effect/sql-sqlite-do": "catalog:",

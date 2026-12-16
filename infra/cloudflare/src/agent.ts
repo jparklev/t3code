@@ -1,5 +1,7 @@
-import type { Machine } from "./machine.ts";
 import type { ModelSelection } from "@t3tools/contracts";
+import type { Progress } from "./project.ts";
+import { LiveEvent } from "nanocode-ts/client";
+import * as DateTime from "effect/DateTime";
 import { reasoning } from "./models.ts";
 import * as Effect from "effect/Effect";
 import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
@@ -10,10 +12,8 @@ const api = "https://api.openai.com/v1";
 
 export type Inference =
   | {
-      machine: Machine;
       loader: LoaderCells.Env["LOADER"];
       connect: () => Promise<Response>;
-      onRequest: (model: string, effort: string, persistent: boolean) => void;
     }
   | { key: string }
   | { port: number; token: string };
@@ -68,11 +68,6 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
                     if (typeof message === "string") {
                       const frame = JSON.parse(message);
                       if (frame.type === "response.create") {
-                        auth.onRequest(
-                          frame.model,
-                          frame.reasoning?.effort,
-                          message.includes("<persistent_mode>"),
-                        );
                         frame.parallel_tool_calls = false;
                         message = JSON.stringify(frame);
                       }
@@ -96,6 +91,7 @@ export async function runAgent(input: {
   prompt: string;
   inference: Inference;
   selection: ModelSelection;
+  progress: (update: Progress) => Promise<void>;
 }) {
   const subscription = !("key" in input.inference);
   const cells =
@@ -108,7 +104,36 @@ export async function runAgent(input: {
           },
         })
       : undefined;
-  const runtime = await AgentRuntime.instantiate(codex, input.sql, {});
+  let last = 0;
+  let writing: Promise<void> | undefined;
+  let item: unknown;
+  let text = "";
+  const publish = (events: Contracts.LoggedEvent[]) => {
+    for (const event of events) {
+      if (event.request_id && event.request_id !== input.requestId) continue;
+      const update = LiveEvent.fromLogged(event);
+      if (update?.type !== "text" || typeof update.delta !== "string") continue;
+      if (item !== update.item) {
+        item = update.item;
+        text = "";
+      }
+      const offset = typeof update.offset === "number" ? update.offset : text.length;
+      text = text.slice(0, offset) + update.delta;
+      const now = DateTime.toEpochMillis(DateTime.nowUnsafe());
+      if (!text || writing || now - last < 750) continue;
+      last = now;
+      writing = input
+        .progress({ type: "text", text })
+        .catch(() => undefined)
+        .finally(() => {
+          writing = undefined;
+        });
+    }
+  };
+  const runtime = await AgentRuntime.instantiate(codex, input.sql, {
+    live: publish,
+    published: publish,
+  });
   try {
     await runtime.open(
       {
@@ -129,6 +154,7 @@ export async function runAgent(input: {
       },
       { workspace: input.workspace, ...(cells ? { cells } : {}), ...transport(input.inference) },
     );
+    await input.progress({ type: "ready" });
     const submitted = await runtime.submit(input.session, {
       request_id: input.requestId,
       prompt: input.prompt,
@@ -140,7 +166,7 @@ export async function runAgent(input: {
       (await runtime.pending(input.session)).some((t) => t.report.request_id === input.requestId)
     ) {
       const result = await runtime.drive(input.requestId);
-      if (result.retry || result.busy || result.idle) throw new Error("Nanocode interrupted");
+      if (result.retry || result.busy || result.idle) return null;
       if (result.waiting) await Effect.runPromise(Effect.sleep("500 millis"));
     }
     const report = (await runtime.turn(input.session, input.requestId))?.report;
@@ -156,5 +182,6 @@ export async function runAgent(input: {
     return ok.message;
   } finally {
     await runtime.dispose();
+    await writing;
   }
 }

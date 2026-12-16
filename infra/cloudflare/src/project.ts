@@ -1,0 +1,225 @@
+import type { Contracts } from "nanocode-ts";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import type { DurableObjectStorage } from "@cloudflare/workers-types";
+import type { ModelSelection } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { Bash, SqlFileSystem } from "nanocode-ts/bash";
+import { Sql } from "nanocode-ts/cloudflare";
+import psh from "nanocode-ts/psh.wasm";
+import { runAgent, type Inference } from "./agent.ts";
+import { codexSocket, type Hosted } from "./hosted.ts";
+import { nativeTests } from "./machine.ts";
+import type { Env } from "./worker.ts";
+
+export type Job = {
+  threadId: string;
+  requestId: string;
+  session: string;
+  prompt: string;
+  selection: ModelSelection;
+};
+export type Answer = { ok: boolean; text: string };
+
+export const inference = (env: Env): Inference | undefined =>
+  env.T3_ADMIN
+    ? { loader: (env as Hosted).LOADER, connect: codexSocket(env as Hosted) }
+    : env.CODEX_RELAY_PORT && env.CODEX_RELAY_TOKEN
+      ? { port: Number(env.CODEX_RELAY_PORT), token: env.CODEX_RELAY_TOKEN }
+      : env.OPENAI_API_KEY
+        ? { key: env.OPENAI_API_KEY }
+        : undefined;
+
+const now = () => DateTime.toEpochMillis(DateTime.nowUnsafe());
+
+// Copy the prototype's scoped SQL filesystem once, including virtual Git. Leave its original intact.
+const tables = ["nanocode_files", "nanocode_file_chunks", "nanocode_file_sources"];
+function legacy(storage: DurableObjectStorage, id: string) {
+  const { sql } = storage;
+  return tables.flatMap((table) =>
+    sql.exec("SELECT 1 FROM sqlite_schema WHERE name=?", table).toArray().length
+      ? [
+          {
+            table,
+            rows: Array.from(sql.exec("SELECT * FROM " + table + " WHERE scope = ?", id).raw()),
+          },
+        ]
+      : [],
+  );
+}
+
+export async function openProject(storage: DurableObjectStorage, env: Env, id: string) {
+  const project = env.PROJECT.getByName(id);
+  const key = "project:" + id;
+  if (!storage.kv.get(key)) {
+    await project.initialize(id, legacy(storage, id));
+    storage.kv.put(key, true);
+  }
+  return project;
+}
+
+// One writer per checkout. The T3 run ID is also Nanocode's durable request ID.
+export class Project extends DurableObject<Env> {
+  private readonly sql = Sql.create(this.ctx.storage);
+  private shell() {
+    const scope = this.ctx.storage.kv.get<string>("projectId");
+    if (!scope) throw new Error("Missing project");
+    return Bash.create({ fs: SqlFileSystem.create(this.sql, { scope }), cwd: "/workspace", psh });
+  }
+  async initialize(id: string, seed: ReturnType<typeof legacy>) {
+    if (this.ctx.storage.kv.get("initialized")) return;
+    this.ctx.storage.kv.put("projectId", id);
+    const shell = await this.shell();
+    await shell.fs.stat("/workspace");
+    this.ctx.storage.transactionSync(() => {
+      for (const { table, rows } of seed) {
+        if (!tables.includes(table)) throw new Error("Invalid project table");
+        for (const row of rows)
+          this.ctx.storage.sql.exec(
+            "INSERT OR REPLACE INTO " + table + " VALUES (" + row.map(() => "?").join(",") + ")",
+            ...row,
+          );
+      }
+      this.ctx.storage.kv.put("initialized", true);
+    });
+  }
+  async exec(command: string) {
+    const { exitCode, stdout } = await (await this.shell()).exec(command);
+    return { exitCode, stdout };
+  }
+  async entries(prefix: string) {
+    const { fs } = await this.shell();
+    const entries = [];
+    for (const name of await fs.list("/workspace/" + prefix)) {
+      if (name === ".git") continue;
+      const path = prefix + name;
+      const stat = await fs.stat("/workspace/" + path);
+      if (stat) entries.push({ path, kind: stat.kind });
+    }
+    return { entries, truncated: false };
+  }
+  async read(path: string, allowMissing: boolean) {
+    const { fs } = await this.shell();
+    if (allowMissing && !(await fs.stat(path))) return null;
+    return fs.read(path);
+  }
+  async writeFile(path: string, contents: string) {
+    await (await this.shell()).writeFile(path, contents);
+  }
+  private driving = false;
+  transaction(
+    id: string,
+    kind: Contracts.SqlKind,
+    operation: string,
+    statements: Contracts.Statement[],
+    access?: Contracts.SqlAccess,
+  ) {
+    if (this.ctx.storage.kv.get<Job>("job")?.requestId !== id) throw new Error("Superseded turn");
+    return this.sql.transaction(kind, operation, statements, access);
+  }
+  async start(job: Job) {
+    const { storage } = this.ctx;
+    if (this.driving && storage.kv.get<Job>("job")?.requestId === job.requestId) return;
+    storage.kv.put("job", job);
+    await this.resume(job);
+  }
+  private async resume(job: Job) {
+    const { storage } = this.ctx;
+    await storage.setAlarm(now() + (this.env.T3_ADMIN ? 30000 : 5000));
+    if (this.driving) return;
+    this.driving = true;
+    this.ctx.waitUntil(
+      this.drive(job).finally(() => {
+        this.driving = false;
+      }),
+    );
+  }
+  override async alarm() {
+    const job = this.ctx.storage.kv.get<Job>("job");
+    if (job) await this.resume(job);
+  }
+  private async drive(job: Job) {
+    const { storage } = this.ctx;
+    const projectId = storage.kv.get<string>("projectId")!;
+    const attempts = storage.kv.get<number>("attempts") ?? 0;
+    storage.kv.put("attempts", attempts + 1);
+    const result =
+      attempts >= 4
+        ? { ok: false, text: "Nanocode could not recover this turn after four attempts." }
+        : await this.env.RUNNER.run(projectId, job);
+    if (!result) return;
+    await this.env.ENVIRONMENT.getByName("default").finish(job.threadId, job.requestId, result);
+    storage.kv.delete("attempts");
+    if (storage.kv.get<Job>("job")?.requestId === job.requestId) {
+      storage.kv.delete("job");
+      await storage.deleteAlarm();
+    } else {
+      await storage.setAlarm(now());
+    }
+  }
+}
+
+export type Progress =
+  | { type: "ready" }
+  | { type: "text"; text: string }
+  | { type: "command"; index: number; command: string; started: number; exit?: number };
+
+// A service binding keeps inference off the scheduler and out of project alarm handlers.
+// Only an active run can access its project's Nanocode journal and workspace.
+export class TurnRunner extends WorkerEntrypoint<Env> {
+  async run(projectId: string, job: Job): Promise<Answer | null> {
+    const project = this.env.PROJECT.getByName(projectId);
+    const sql: Contracts.SqlHost = {
+      sole_writer: true,
+      value_limit: Sql.valueLimitBytes,
+      // Nanocode distinguishes a native Promise from the Workers RPC thenable.
+      transaction: async (kind, operation, statements, access) =>
+        project.transaction(job.requestId, kind, operation, statements, access),
+    };
+    const shell = await Bash.create({
+      fs: SqlFileSystem.create(sql, { scope: projectId }),
+      cwd: "/workspace",
+      psh,
+    });
+    const host = this.env.ENVIRONMENT.getByName("default");
+    const auth = inference(this.env);
+    if (!auth) throw new Error("Missing inference credentials");
+    const progress = async (update: Progress) => {
+      await host.progress(job.threadId, job.requestId, update);
+    };
+    const workspace =
+      "loader" in auth
+        ? nativeTests(shell.workspace(), shell.fs, (command, files) =>
+            host.nativeTest(command, files),
+          )
+        : shell.workspace();
+    const run = workspace.run;
+    let index = 0;
+    workspace.run = async (request, signal) => {
+      const event = {
+        type: "command" as const,
+        index: ++index,
+        command: request.command.slice(0, 2048),
+        started: now(),
+      };
+      await progress(event);
+      let exit = 1;
+      try {
+        const result = await run(request, signal);
+        exit = result.exit_code;
+        return result;
+      } finally {
+        await progress({ ...event, exit });
+      }
+    };
+    try {
+      const text = await runAgent({ ...job, sql, workspace, inference: auth, progress });
+      return text === null ? null : { ok: true, text };
+    } catch (error) {
+      const cause = error instanceof Error ? error.name : "Unknown";
+      return {
+        ok: false,
+        text: "Nanocode could not complete the turn (" + cause + "). Check the model connection.",
+      };
+    }
+  }
+}

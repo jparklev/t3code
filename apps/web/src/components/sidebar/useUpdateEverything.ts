@@ -97,8 +97,12 @@ export function useUpdateEverything(
     localUpdateVersion ?? APP_VERSION,
     AsyncResult.isSuccess(registry) ? (registry.value?.version ?? null) : null,
   );
-  const { targets: servers, skipped } = channelSwitch
-    ? collectChannelSwitchTargets(machines, channelSwitch, resolve)
+  const {
+    targets: servers,
+    skipped,
+    tasks,
+  } = channelSwitch
+    ? { ...collectChannelSwitchTargets(machines, channelSwitch, resolve), tasks: [] }
     : collectServerUpdateTargets(machines, targetVersion, resolve);
   // Track-only hosts save a setting and restart nothing, so they are neither listed nor counted.
   const moving = servers.filter((server) => server.trackOnly !== true);
@@ -107,6 +111,7 @@ export function useUpdateEverything(
   // A track switch moves app and servers only; provider updates stay a separate choice.
   const providers = channelSwitch ? { machines: [], updateAll: async () => [] } : providerUpdates;
   const updateServer = useServerUpdate();
+  const runTask = useAtomCommand(serverEnvironment.runScheduledTaskNow);
   const stageServerUpdate = useAtomCommand(serverEnvironment.stageServerUpdate, {
     reportFailure: false,
   });
@@ -116,6 +121,7 @@ export function useUpdateEverything(
       localVersion: localUpdateVersion,
       localMachines: machines.filter((machine) => machine.hostedByThisApp),
       servers: moving,
+      tasks,
       skipped,
       providerMachines: providers.machines,
     },
@@ -184,6 +190,14 @@ export function useUpdateEverything(
           prepareLocal: () =>
             downloadLocal ? downloadLocal(reportLocalError) : Promise.resolve(localVersion),
           updateProviders: async () => {
+            // Wait for acceptance before a desktop restart. The scheduled thread reports deployment.
+            await Promise.all(
+              tasks.map(async ({ environmentId, label, id }) => {
+                const result = await runTask({ environmentId, input: { id } });
+                if (result._tag === "Failure" || result.value.task.lastRunStatus === "failed")
+                  reportLocalError(label, resolve(msg("Could not update scheduled task")));
+              }),
+            );
             const runs = await providers.updateAll({ quiet: true });
             const outcomes = runs.map((run) => {
               const runOutcome = getProviderUpdateRunOutcome(run, resolve);

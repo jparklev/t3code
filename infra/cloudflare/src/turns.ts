@@ -1,5 +1,10 @@
+import { releaseTask, type Releases } from "./releases.ts";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  NodeId,
   CommandId,
   EventId,
   MessageId,
@@ -21,13 +26,12 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Contracts } from "nanocode-ts";
-import { Bash, SqlFileSystem } from "nanocode-ts/bash";
-import { Sql } from "nanocode-ts/cloudflare";
-import psh from "nanocode-ts/psh.wasm";
+import { openProject, type Progress, type Answer } from "./project.ts";
+import type { Env } from "./worker.ts";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { reasoning } from "./models.ts";
-import { runAgent, type Inference } from "./agent.ts";
+
 import { makeSchedule, supported } from "./schedule.ts";
 
 type Dispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }>;
@@ -82,14 +86,67 @@ export const threadCreated = (
   },
 });
 
+function providerEvents(
+  run: OrchestrationV2Run,
+  at: DateTime.Utc,
+  status: "running" | "completed" | "failed",
+): OrchestrationV2DomainEvent[] {
+  const { threadId } = run;
+  const providerTurnId = ProviderTurnId.make(run.id);
+  const providerThreadId = ProviderThreadId.make(threadId);
+  const rootNodeId = NodeId.make(run.id);
+  const runAttemptId = RunAttemptId.make(run.id);
+  const timing = {
+    startedAt: run.startedAt,
+    completedAt: status === "running" ? null : at,
+    status,
+  };
+  return [
+    {
+      id: EventId.make(uuid()),
+      threadId,
+      occurredAt: at,
+      type: "run-attempt.updated",
+      payload: {
+        id: runAttemptId,
+        runId: run.id,
+        attemptOrdinal: 1,
+        rootNodeId,
+        providerInstanceId: run.providerInstanceId,
+        providerThreadId,
+        providerTurnId,
+        reason: "initial",
+        ...timing,
+      },
+    },
+    {
+      id: EventId.make(uuid()),
+      threadId,
+      occurredAt: at,
+      type: "provider-turn.updated",
+      payload: {
+        id: providerTurnId,
+        providerThreadId,
+        runAttemptId,
+        nodeId: rootNodeId,
+        ordinal: run.ordinal,
+        nativeTurnRef: null,
+        model: run.modelSelection.model,
+        ...timing,
+      },
+    },
+  ];
+}
+
 function messageEvents(
   run: OrchestrationV2Run,
   text: string,
   at: DateTime.Utc,
   input?: Dispatch,
+  streaming = false,
 ): OrchestrationV2DomainEvent[] {
   const { threadId, id: runId } = run;
-  const messageId = input?.messageId ?? MessageId.make(uuid());
+  const messageId = input?.messageId ?? MessageId.make("answer:" + runId);
   const author = input
     ? {
         createdBy: input.createdBy,
@@ -110,7 +167,7 @@ function messageEvents(
         id: messageId,
         role: input ? "user" : "assistant",
         attachments: [],
-        streaming: false,
+        streaming,
         createdAt: at,
       },
     },
@@ -120,17 +177,17 @@ function messageEvents(
       type: "turn-item.updated",
       payload: {
         ...message,
-        id: TurnItemId.make(uuid()),
+        id: TurnItemId.make("item:" + messageId),
         messageId,
         providerThreadId: null,
         providerTurnId: null,
         nativeItemRef: null,
         parentItemId: null,
-        ordinal: input ? 1 : 2,
-        status: "completed",
+        ordinal: input ? 1 : 1000000,
+        status: streaming ? "running" : "completed",
         title: null,
         startedAt: at,
-        completedAt: at,
+        completedAt: streaming ? null : at,
         ...(input
           ? {
               type: "user_message" as const,
@@ -138,7 +195,7 @@ function messageEvents(
               attachments: [],
               ...author,
             }
-          : { type: "assistant_message" as const, streaming: false }),
+          : { type: "assistant_message" as const, streaming }),
       },
     },
   ];
@@ -146,27 +203,29 @@ function messageEvents(
 
 const make = Effect.fn("Turns.make")(function* (
   storage: DurableObjectStorage,
-  inference: Inference | undefined,
+  env: Env,
+  enabled: boolean,
+  releases: Releases,
 ) {
   const sink = yield* EventSinkV2;
   const projections = yield* ProjectionStoreV2;
   const db = yield* SqlClient.SqlClient;
   const revision = yield* SubscriptionRef.make(0);
+  const details = yield* SubscriptionRef.make<{ threadId: ThreadId } | null>(null);
   const changed = SubscriptionRef.update(revision, (n) => n + 1);
   const serial = (yield* Semaphore.make(1)).withPermit;
-  const sql = Sql.create(storage);
-  const open = (scope: string) =>
-    Bash.create({ fs: SqlFileSystem.create(sql, { scope }), cwd: "/workspace", psh });
-
-  // The persisted T3 run is the work queue. One writer owns the virtual checkout at a time.
-  const active = () =>
+  const open = (id: string) => openProject(storage, env, id);
+  // The T3 log owns ordering. Each project can have one active writer.
+  const running = () =>
     storage.sql
-      .exec<{ run_id: string; thread_id: string }>(
-        "SELECT run_id, thread_id FROM orchestration_v2_projection_runs WHERE status = 'running' LIMIT 1",
+      .exec<{ thread_id: string; run_id: string; project_id: string }>(
+        "SELECT r.thread_id,r.run_id,t.project_id FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t USING(thread_id) WHERE r.status='running'",
       )
-      .toArray()[0];
+      .toArray();
+  const active = (id: string) => running().some((row) => row.project_id === id);
+  const pending = () => running().filter((row) => !storage.kv.get("dispatched:" + row.run_id));
   const dispatch = Effect.fn("Turns.dispatch")(function* (cmd: Dispatch, creation?: ThreadCreated) {
-    if (!inference) return yield* Effect.fail("No Codex connection configured.");
+    if (!enabled) return yield* Effect.fail("No Codex connection configured.");
     if (
       cmd.dispatchMode.type !== "start_immediately" ||
       cmd.attachments.length ||
@@ -187,7 +246,8 @@ const make = Effect.fn("Turns.make")(function* (
     const selection = cmd.modelSelection ?? thread.modelSelection;
     if (!supported({ ...thread, modelSelection: selection }))
       return yield* Effect.fail("Select Nanocode Codex in full-access, default mode.");
-    if (active()) return yield* Effect.fail("This environment already has an active turn.");
+    if (active(thread.projectId))
+      return yield* Effect.fail("This project already has an active turn.");
     if (
       storage.sql
         .exec(
@@ -198,8 +258,9 @@ const make = Effect.fn("Turns.make")(function* (
     )
       return yield* Effect.fail("Message ID already used.");
     const now = yield* DateTime.now;
+    const runId = RunId.make(uuid());
     const run: OrchestrationV2Run = {
-      id: RunId.make(uuid()),
+      id: runId,
       threadId,
       ordinal: creation ? 1 : (yield* projections.getRunCount(threadId)) + 1,
       providerInstanceId: selection.instanceId,
@@ -207,7 +268,7 @@ const make = Effect.fn("Turns.make")(function* (
       providerThreadId: null,
       userMessageId: cmd.messageId,
       rootNodeId: null,
-      activeAttemptId: null,
+      activeAttemptId: RunAttemptId.make(runId),
       status: "running",
       requestedAt: now,
       startedAt: now,
@@ -240,6 +301,7 @@ const make = Effect.fn("Turns.make")(function* (
   });
   const schedule = yield* makeSchedule(storage, {
     active,
+    pending: () => pending().length > 0,
     changed,
     start: Effect.fn("Turns.startScheduled")(function* (task: ScheduledTask) {
       const threadId = task.threadId ?? ThreadId.make(uuid());
@@ -261,35 +323,42 @@ const make = Effect.fn("Turns.make")(function* (
           ? undefined
           : threadCreated({ ...task, ...author, threadId, branch: null }, yield* DateTime.now),
       );
-      if (task.threadMode === "fresh_session") storage.kv.delete("session:" + threadId);
+      if (task.threadMode === "fresh_session") {
+        storage.kv.delete("session:" + threadId);
+        storage.kv.delete("project-session:" + threadId);
+      }
       return threadId;
     }),
   });
-  const alarm = Effect.gen(function* () {
-    const work = yield* serial(Effect.andThen(schedule.tick, Effect.sync(active)));
-    if (!work) return yield* serial(schedule.arm);
+  const launch = Effect.fn("Turns.launch")(function* (work: ReturnType<typeof running>[number]) {
     const threadId = ThreadId.make(work.thread_id);
     const runId = RunId.make(work.run_id);
     const run = yield* projections.getRun(threadId, runId);
     const message = yield* projections.getRunMessage(threadId, runId);
     const thread = yield* projections.findThread(threadId);
     if (!run || !message || !thread) return yield* Effect.die("Missing turn records");
-    const slot = "session:" + threadId;
+    if (env.T3_ADMIN && message.scheduledTaskId === releaseTask) {
+      yield* Effect.promise(() => releases.enqueue({ id: runId, threadId }));
+      storage.kv.put("dispatched:" + runId, true);
+      yield* sink.write({ events: providerEvents(run, yield* DateTime.now, "running") });
+      yield* changed;
+      return;
+    }
+    const slot = "project-session:" + threadId;
     // Nanocode binds the model and effort when creating a session. Keep the T3
     // thread and checkout on a switch, carrying recent dialogue across the boundary.
     const key = run.modelSelection.model + "/" + reasoning(run.modelSelection);
     type Session = { id: string; key: string; since: number; handoff?: string };
-    const prior = storage.kv.get<Session | string>(slot);
-    const current =
-      typeof prior === "string" ? { id: prior, key: "gpt-6-luna/medium", since: 1 } : prior;
+    const current = storage.kv.get<Session>(slot);
+    const legacy = storage.kv.get<{ since?: number }>("session:" + threadId);
     const session: Session =
       current?.key === key
         ? current
         : {
             id: Contracts.sessionUuid(),
             key,
-            since: current?.since ?? run.ordinal,
-            ...(current ? { handoff: runId } : {}),
+            since: current?.since ?? (legacy ? (legacy.since ?? 1) : run.ordinal),
+            ...(current || legacy ? { handoff: runId } : {}),
           };
     storage.kv.put(slot, session);
     let prompt = withMessageSenderNote(message, message.text);
@@ -300,11 +369,13 @@ const make = Effect.fn("Turns.make")(function* (
           .filter((r) => r.ordinal >= session.since && r.status === "completed")
           .map((r) => r.id),
       );
-      const history = projection.messages
-        .filter((m) => m.runId && completed.has(m.runId))
-        .map((m) => JSON.stringify([m.role, m.text]))
-        .join("\n")
-        .slice(-32000);
+      let history = "";
+      for (const m of projection.messages.toReversed()) {
+        if (!m.runId || !completed.has(m.runId)) continue;
+        const line = m.role + ": " + m.text + "\n";
+        if (line.length + history.length > 32000) break;
+        history = line + history;
+      }
       if (history)
         prompt =
           "Recent conversation before a model switch (for context):\n" +
@@ -312,63 +383,131 @@ const make = Effect.fn("Turns.make")(function* (
           "\nCurrent message:\n" +
           prompt;
     }
-    const answer = yield* Effect.tryPromise({
-      try: async () => {
-        if (!inference) throw new Error("Missing inference credentials");
-        const shell = await open(thread.projectId);
-        return runAgent({
-          sql,
-          workspace:
-            "machine" in inference
-              ? inference.machine.workspace(shell.workspace(), shell.fs)
-              : shell.workspace(),
-          selection: run.modelSelection,
-          session: session.id,
-          requestId: runId,
-          prompt,
-          inference,
-        });
-      },
-      catch: () => "Nanocode could not complete the turn. Check the model connection.",
-    }).pipe(
-      Effect.match({
-        onSuccess: (text) => ({ ok: true, text }),
-        onFailure: (text) => ({ ok: false, text }),
+    yield* Effect.promise(async () => {
+      const project = await open(thread.projectId);
+      await project.start({
+        threadId,
+        requestId: runId,
+        session: session.id,
+        prompt,
+        selection: run.modelSelection,
+      });
+      storage.kv.put("dispatched:" + runId, true);
+    });
+  });
+  const alarm = serial(
+    Effect.gen(function* () {
+      yield* schedule.tick;
+      for (const work of pending()) yield* launch(work);
+      yield* schedule.arm;
+    }),
+  );
+  const progress = (id: string, requestId: string, update: Progress) =>
+    serial(
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(id);
+        const runId = RunId.make(requestId);
+        const run = yield* projections.getRun(threadId, runId);
+        if (run?.status !== "running") return;
+        const now = yield* DateTime.now;
+        const events: OrchestrationV2DomainEvent[] =
+          update.type === "ready"
+            ? providerEvents(run, now, "running")
+            : update.type === "text"
+              ? messageEvents(run, update.text, now, undefined, true)
+              : [
+                  {
+                    type: "turn-item.updated",
+                    id: EventId.make(uuid()),
+                    threadId,
+                    occurredAt: now,
+                    payload: {
+                      type: "command_execution",
+                      input: update.command,
+                      id: TurnItemId.make(runId + ":command:" + update.index),
+                      runId,
+                      threadId,
+                      nodeId: null,
+                      providerThreadId: ProviderThreadId.make(threadId),
+                      providerTurnId: ProviderTurnId.make(runId),
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: update.index + 1,
+                      title: null,
+                      startedAt: DateTime.makeUnsafe(update.started),
+                      completedAt: update.exit === undefined ? null : now,
+                      updatedAt: now,
+                      ...(update.exit === undefined
+                        ? { status: "running" }
+                        : {
+                            status: update.exit === 0 ? "completed" : "failed",
+                            exitCode: update.exit,
+                          }),
+                    },
+                  },
+                ];
+        yield* sink.write({ events });
+        yield* SubscriptionRef.set(details, { threadId });
       }),
     );
-    const now = yield* DateTime.now;
-    yield* serial(
-      sink
-        .write({
-          events: [
-            ...messageEvents(run, answer.text, now),
-            {
-              id: EventId.make(uuid()),
-              threadId,
-              occurredAt: now,
-              type: "run.updated",
-              payload: { ...run, status: answer.ok ? "completed" : "failed", completedAt: now },
-            },
-          ],
-        })
-        .pipe(
-          Effect.andThen(
-            Effect.sync(() => {
-              if (message.scheduledTaskId)
-                schedule.finish(message.scheduledTaskId, answer.ok ? null : answer.text);
-            }),
-          ),
-          db.withTransaction,
-          Effect.andThen(schedule.arm),
-          Effect.andThen(changed),
-        ),
+  const finish = (id: string, requestId: string, answer: Answer) =>
+    serial(
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(id);
+        const runId = RunId.make(requestId);
+        const run = yield* projections.getRun(threadId, runId);
+        if (run?.status !== "running") return;
+        const message = yield* projections.getRunMessage(threadId, runId);
+        const now = yield* DateTime.now;
+        yield* sink
+          .write({
+            events: [
+              ...providerEvents(run, now, answer.ok ? "completed" : "failed"),
+              ...messageEvents(run, answer.text, now),
+              {
+                id: EventId.make(uuid()),
+                threadId,
+                occurredAt: now,
+                type: "run.updated",
+                payload: { ...run, status: answer.ok ? "completed" : "failed", completedAt: now },
+              },
+            ],
+          })
+          .pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                storage.kv.delete("dispatched:" + runId);
+                if (message?.scheduledTaskId)
+                  schedule.finish(message.scheduledTaskId, answer.ok ? null : answer.text);
+              }),
+            ),
+            db.withTransaction,
+            Effect.andThen(schedule.arm),
+            Effect.andThen(changed),
+          );
+      }),
     );
-  });
-  return { serial, revision, changed, open, active, dispatch, alarm, schedule };
+  return {
+    serial,
+    revision,
+    details,
+    changed,
+    open,
+    active,
+    dispatch,
+    alarm,
+    schedule,
+    progress,
+    finish,
+  };
 });
 
 export class Turns extends Context.Service<Turns, Effect.Success<ReturnType<typeof make>>>()(
   "@t3tools/cloudflare/turns",
 ) {}
-export const turnsLayer = (storage: DurableObjectStorage, inference: Inference | undefined) =>
-  Layer.effect(Turns, make(storage, inference));
+export const turnsLayer = (
+  storage: DurableObjectStorage,
+  env: Env,
+  enabled: boolean,
+  releases: Releases,
+) => Layer.effect(Turns, make(storage, env, enabled, releases));

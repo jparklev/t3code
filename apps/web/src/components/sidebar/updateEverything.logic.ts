@@ -8,6 +8,7 @@ import {
   type EnvironmentId,
   PROVIDER_DISPLAY_NAMES,
   type ProviderDriverKind,
+  type ScheduledTaskId,
   type ServerConfig,
   type ServerSelfUpdateCapability,
 } from "@t3tools/contracts";
@@ -97,6 +98,12 @@ export function resolveFleetTargetVersion(
     : appTarget;
 }
 
+interface UpdateTask {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly id: ScheduledTaskId;
+}
+
 /** Skip current and app-hosted servers; the latter update with the app and would relaunch mid-run.
  * Desktop-managed servers use their own feed. Each server's updater checks that it can install the
  * release before it restarts, so no registry precheck runs here. */
@@ -105,15 +112,19 @@ export function collectServerUpdateTargets(
   targetVersion: string,
   resolve: MessageResolver = mSource,
 ): {
+  readonly tasks: UpdateTask[];
   readonly targets: ServerUpdateTarget[];
   readonly skipped: SkippedMachine[];
 } {
+  const tasks: UpdateTask[] = [];
   const targets: ServerUpdateTarget[] = [];
   const skipped: SkippedMachine[] = [];
   for (const machine of machines) {
     const config = machine.serverConfig;
     if (machine.hostedByThisApp) continue;
+    const task = config?.environment.capabilities.serverUpdateTask;
     if (
+      !task &&
       config !== null &&
       resolveVersionMismatch(config.environment.serverVersion, targetVersion) === null
     ) {
@@ -134,6 +145,10 @@ export function collectServerUpdateTargets(
     );
     if (managedDenial !== undefined) {
       skip(managedDenial);
+      continue;
+    }
+    if (task) {
+      tasks.push({ environmentId: machine.environmentId, label: machine.label, id: task });
       continue;
     }
     const desktopAppUpdate = supportsDesktopAppUpdate(config);
@@ -165,7 +180,7 @@ export function collectServerUpdateTargets(
     };
     targets.push(target);
   }
-  return { targets, skipped };
+  return { targets, skipped, tasks };
 }
 
 function unavailableReason(
@@ -792,13 +807,14 @@ export interface UpdateEverythingPlan {
     readonly label: string;
     readonly candidates: ReadonlyArray<{ readonly driver: ProviderDriverKind }>;
   }>;
+  readonly tasks?: ReadonlyArray<UpdateTask>;
   readonly skipped: ReadonlyArray<SkippedMachine>;
 }
 
 export interface UpdateEverythingRow {
   readonly environmentId: EnvironmentId | null;
   readonly label: string;
-  readonly app: "this-app" | "server" | "desktop-app" | null;
+  readonly app: "this-app" | "server" | "desktop-app" | "scheduled" | null;
   readonly skipped: string | null;
   readonly providers: ReadonlyArray<string>;
 }
@@ -1034,6 +1050,7 @@ export function describeUpdateEverything(
       app: server.selfUpdate === "desktop-managed" ? "desktop-app" : "server",
     });
   }
+  for (const task of plan.tasks ?? []) update(task.environmentId, task.label, { app: "scheduled" });
   const drivers = new Set<ProviderDriverKind>();
   for (const machine of plan.providerMachines) {
     const providers = machine.candidates.map(({ driver }) => {

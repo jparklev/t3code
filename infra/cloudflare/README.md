@@ -1,9 +1,12 @@
-# T3 and Nanocode in a Durable Object
+# T3 and Nanocode on Cloudflare
 
-One SQLite Durable Object hosts the T3 project and thread stores, the Nanocode
-Codex agent loop, and a separate virtual filesystem per project. The agent
-edits files and runs shell commands and Git inside the Worker. Model inference
-runs at OpenAI.
+One environment Durable Object owns T3's event log, projections, schedules and
+desktop connections. Every project has a SQLite Durable Object for its virtual
+Git checkout, files and Nanocode sessions. Each thread has its own conversation.
+Independent projects can run at the same time. One writer owns a checkout at a time.
+
+A Worker service runs the agent loop and accesses project storage by RPC. Ordinary
+shell commands and Git stay virtual. Model inference runs at OpenAI.
 
 ## Use Cloudflare from T3 Code desktop
 
@@ -26,8 +29,7 @@ pnpm run pair https://YOUR-WORKER.workers.dev
 Pairing opens T3 Code (Nightly) on macOS. Pass a different app name as the
 second argument if needed. Confirm within two minutes. A new pairing replaces
 the previous desktop grant for future connections. Pair again after 30 days.
-Use **Cloudflare** when creating a project. **Update all** in T3 skips this
-custom backend. Redeploy with `pnpm run deploy:hosted` between turns. The
+Use **Cloudflare** when creating a project. The
 desktop and native test process reconnect after the Worker restarts.
 
 Use **Current checkout**, **Full access**, and default interaction mode.
@@ -42,16 +44,48 @@ Choose Cloudflare and a project in T3's scheduled task settings. Once,
 interval and fixed-time tasks run on the Durable Object alarm even when
 the desktop is offline. Fixed times use UTC. A task can create a thread,
 continue one, or use a fresh model session in the same thread. The latter
-keeps the project files. Tasks wait for the active turn. A fixed-time slot
+keeps the project files. Tasks wait for the active turn in their project. A fixed-time slot
 missed by more than ten minutes is skipped. Successful one-time tasks leave
 the list. The result stays in the thread. Webhooks, gate scripts, worktrees
 and automatic steering are unsupported.
+
+### Scheduled Worker updates
+
+Use a dedicated **T3 Updates** project. The hosted environment recognizes the
+task created with `scheduledTasks.upsert` and command ID `cloudflare-upstream-v1`.
+Use a daily fixed time, a continuing thread and the current checkout. Only this
+task queues the fixed release operation on Nanocode Board. Editing its prompt
+does not change the commands. **Run now** requests a check from any paired client.
+In this fork, **Update all** also queues the enabled task when updating the fleet.
+The thread reports success or failure after the desktop can safely disconnect.
+
+On one trusted machine with Docker, Wrangler and write access to the fork,
+run the following from a clean checkout of the deployed branch.
+
+```sh
+node schema.ts
+pnpm run updater https://YOUR-WORKER.workers.dev
+```
+
+The [updater](update.mjs) polls once per minute. It merges upstream main into
+`jparklev/t3code`'s `cloudflare-do` branch in a temporary clone and skips the build
+if the deployed tag matches. A fresh container receives a Git archive and an empty
+output directory. It installs frozen dependencies, runs offline protocol tests,
+typechecks the Worker and builds the hosted bundle. The host checks the schema
+and Wrangler configuration, pushes without force and deploys the built bundle.
+The job survives the deployment and records the verified Git revision in T3.
+
+This trusts the fork and upstream code with the Worker's runtime privileges. The
+build container has network access and receives no deployment credentials.
+Changes to the schema or deployment configuration need a manual review and an
+updater restart. Keep the polling process running. If it stops, the release waits
+on Cloudflare. Disable the schedule to stop future automatic checks.
 
 ### Optional native tests
 
 A trusted machine needs Docker, Node, tar and a mode-600 file containing just
 the `T3_MACHINE` value at `~/.config/t3-cloudflare/machine`. Keep the following
-process running on one machine per environment.
+process running on each machine you want in the pool. Each accepts one test at a time.
 
 ```sh
 docker pull rust:1-slim
@@ -91,7 +125,7 @@ write, run and commit a shell script. Open **Files** in the right panel to inspe
 or edit it. Scratch threads share a scratch workspace. Each named project has
 its own virtual Git repository. The app cannot open folders on your machine.
 
-This runs the unmodified T3 web client and the Worker on one loopback origin.
+This runs the fork’s T3 web client and the Worker on one loopback origin.
 It requires a local Codex ChatGPT sign-in. The Node relay below runs automatically.
 
 ## Verify the Worker
@@ -143,16 +177,19 @@ environment, including model usage. Keep this prototype on loopback.
    running state and command receipt through T3's event sink. The alarm reads the
    persisted run independently of the client socket.
 3. [Nanocode](src/agent.ts) uses the T3 run ID as the request ID and a persistent
-   session per thread. The alarm records the answer and terminal run status.
+   session per thread. A [project alarm](src/project.ts) retries interrupted turns.
+   The runner reports provider start, shell commands and partial text. The
+   environment records the final answer and terminal run status.
    Subscribers receive updated snapshots. Replaying a command ID returns its receipt.
 
 [Schema generation](schema.ts) applies T3 migrations to an empty in-memory database
-and extracts the table definitions at build time. Only fresh databases are supported.
+and extracts the table definitions at build time. The first access to an older
+project copies the scoped filesystem and Git history to its project object and
+keeps the original rows. The first new session uses recent T3 messages for context.
+Other schema changes need an explicit migration.
 
-This prototype allows one active turn per environment and locks workspace RPCs
-during a turn. It reports branch and dirty state but omits line counts. Some stock
-controls are still visible for unsupported features, including native terminals,
-worktrees, remote Git and cancellation. There is no live token streaming,
-general machine delegation or WebSocket hibernation. Open connections keep
-the object active. A restart can retry a pending turn. External side effects
-during interrupted tools are not guaranteed to run exactly once.
+Workspace RPCs lock during a turn in that project. Git status omits line counts.
+Some stock controls remain visible for unsupported features, including native
+terminals, worktrees, remote Git and cancellation. There is no general machine
+delegation or WebSocket hibernation. Open connections keep the environment
+active. An interrupted tool with external effects may run more than once.

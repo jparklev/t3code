@@ -32,6 +32,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
 import { auth, environment } from "./browser.ts";
+import { releaseTask } from "./releases.ts";
 import { threadCreated, Turns } from "./turns.ts";
 import { model, models, reasoning } from "./models.ts";
 import * as Stream from "effect/Stream";
@@ -156,6 +157,8 @@ export const handlers = (enabled: boolean, remote: boolean) =>
           cmd.type !== "thread.visit"
         )
           return yield* Effect.fail("Unsupported command.");
+        if (cmd.type === "message.dispatch" && cmd.scheduledTaskId)
+          return yield* Effect.fail("Use the scheduled task to start a scheduled turn.");
         const prior = yield* receipts.getByCommandId(cmd.commandId);
         if (Option.isSome(prior)) {
           if (prior.value.threadId !== cmd.threadId || prior.value.commandType !== cmd.type)
@@ -290,7 +293,8 @@ export const handlers = (enabled: boolean, remote: boolean) =>
             .some((p) => !p || p === "." || p === ".." || p === ".git" || p.includes("\0"))
         )
           return yield* Effect.fail("Invalid workspace or file path.");
-        if (turns.active()) return yield* Effect.fail("Workspace busy with a Codex turn.");
+        if (turns.active(project.value.projectId))
+          return yield* Effect.fail("Workspace busy with a Codex turn.");
         return yield* virtualIO(() => turns.open(project.value.projectId));
       });
       const git = <A>(
@@ -385,6 +389,18 @@ export const handlers = (enabled: boolean, remote: boolean) =>
         },
         settings: DEFAULT_SERVER_SETTINGS,
       };
+      const currentConfig = () => {
+        const task = remote && schedule.list().find((t) => t.id === releaseTask && t.enabled);
+        return task
+          ? {
+              ...config,
+              environment: {
+                ...environment,
+                capabilities: { ...environment.capabilities, serverUpdateTask: task.id },
+              },
+            }
+          : config;
+      };
       return group.of({
         "orchestration.getArchivedShellSnapshot": () =>
           shell("archive").pipe(
@@ -409,7 +425,12 @@ export const handlers = (enabled: boolean, remote: boolean) =>
         "server.getProviderRuntimeModeLimits": () => Effect.succeed({ limits: [] }),
         subscribeVcsStatus: ({ cwd }) =>
           SubscriptionRef.changes(revision).pipe(
-            Stream.filter(() => !turns.active()),
+            Stream.filterEffect(() =>
+              projects.findActiveByWorkspaceRoot(cwd).pipe(
+                Effect.orDie,
+                Effect.map((p) => Option.isSome(p) && !turns.active(p.value.projectId)),
+              ),
+            ),
             Stream.mapEffect(() => status(cwd)),
             Stream.map((local) => ({ _tag: "snapshot" as const, local, remote: null })),
           ),
@@ -528,26 +549,23 @@ export const handlers = (enabled: boolean, remote: boolean) =>
         ),
         "server.probe": () =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
-        "server.getConfig": () => Effect.succeed(config),
+        "server.getConfig": () => Effect.sync(currentConfig),
         subscribeServerConfig: () =>
-          Stream.concat(
-            Stream.succeed({ type: "snapshot" as const, version: 1 as const, config }),
-            Stream.never,
+          SubscriptionRef.changes(revision).pipe(
+            Stream.map(currentConfig),
+            Stream.changesWith(
+              (a, b) =>
+                a.environment.capabilities.serverUpdateTask ===
+                b.environment.capabilities.serverUpdateTask,
+            ),
+            Stream.map((config) => ({ type: "snapshot" as const, version: 1 as const, config })),
           ),
         "projects.listEntries": ({ cwd, directoryPath }) =>
           workspace(cwd, directoryPath || undefined).pipe(
             Effect.flatMap((sh) =>
               virtualIO(async () => {
                 const prefix = directoryPath ? directoryPath + "/" : "";
-                const names = await sh.fs.list("/workspace/" + prefix);
-                const entries = [];
-                for (const name of names) {
-                  if (name === ".git") continue;
-                  const path = prefix + name;
-                  const stat = await sh.fs.stat("/workspace/" + path);
-                  if (stat) entries.push({ path, kind: stat.kind });
-                }
-                return { entries, truncated: false };
+                return sh.entries(prefix);
               }),
             ),
             serial,
@@ -577,7 +595,10 @@ export const handlers = (enabled: boolean, remote: boolean) =>
             ),
           ),
         "orchestration.getThreadProjection": ({ threadId }) =>
-          snapshot(threadId).pipe(Effect.map((x) => x.projection)),
+          snapshot(threadId).pipe(
+            serial,
+            Effect.map((x) => x.projection),
+          ),
         "orchestration.subscribeShell": ({ requestCompletionMarker }) =>
           SubscriptionRef.changes(revision).pipe(
             Stream.mapEffect(() => shell("active")),
@@ -585,7 +606,13 @@ export const handlers = (enabled: boolean, remote: boolean) =>
           ),
         "orchestration.subscribeThread": ({ threadId, requestCompletionMarker }) =>
           SubscriptionRef.changes(revision).pipe(
-            Stream.mapEffect(() => snapshot(threadId)),
+            Stream.merge(
+              SubscriptionRef.changes(turns.details).pipe(
+                Stream.drop(1),
+                Stream.filter((event) => event?.threadId === threadId),
+              ),
+            ),
+            Stream.mapEffect(() => serial(snapshot(threadId))),
             Stream.map(({ snapshotSequence, projection }) => ({
               kind: "snapshot" as const,
               snapshotSequence,
@@ -598,7 +625,8 @@ export const handlers = (enabled: boolean, remote: boolean) =>
             Effect.flatMap((sh) =>
               virtualIO(async () => {
                 const path = "/workspace/" + relativePath;
-                if (allowMissing && !(await sh.fs.stat(path)))
+                const bytes = await sh.read(path, !!allowMissing);
+                if (!bytes)
                   return {
                     relativePath,
                     contents: "",
@@ -606,7 +634,7 @@ export const handlers = (enabled: boolean, remote: boolean) =>
                     truncated: false,
                     exists: false,
                   };
-                const bytes = await sh.fs.read(path);
+
                 return {
                   relativePath,
                   contents: new TextDecoder("utf-8", { fatal: true }).decode(bytes),

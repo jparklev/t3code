@@ -47,7 +47,8 @@ function nextRunAt(
 export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { message: string }, R>(
   storage: DurableObjectStorage,
   turns: {
-    active: () => unknown;
+    active: (projectId: string) => boolean;
+    pending: () => boolean;
     changed: Effect.Effect<void>;
     start: (task: ScheduledTask) => Effect.Effect<ThreadId, E | string, R>;
   },
@@ -67,11 +68,11 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
   const load = Effect.fn("Schedule.load")(function* (id: ScheduledTaskId) {
     return find(id) ?? (yield* Effect.fail("Scheduled task not found."));
   });
-  // An active turn already owns the alarm and calls this when it ends.
+  // Active projects wake their blocked schedules when they finish.
   const arm = Effect.promise(async () => {
-    if (turns.active()) return;
+    if (turns.pending()) return storage.setAlarm(DateTime.toEpochMillis(DateTime.nowUnsafe()));
     const next = list()
-      .flatMap((task) => task.nextRunAt ?? [])
+      .flatMap((task) => (turns.active(task.projectId) ? [] : (task.nextRunAt ?? [])))
       .toSorted()[0];
     await (next
       ? storage.setAlarm(DateTime.toEpochMillis(DateTime.makeUnsafe(next)))
@@ -107,6 +108,8 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     const id =
       input.id ?? ScheduledTaskId.make(prefix + (input.commandId ?? SecureRandom.uuidV4Unsafe()));
     const prior = find(id);
+    if (prior?.lastRunStatus === "running" && prior.projectId !== input.projectId)
+      return yield* Effect.fail("Wait for the active run before moving this task.");
     if (!prior && input.requireExisting) return yield* Effect.fail("Scheduled task not found.");
     const priorThread =
       input.unbindThread || prior?.projectId !== input.projectId ? null : prior.threadId;
@@ -174,6 +177,8 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
   });
 
   const remove = Effect.fn("Schedule.remove")(function* (id: ScheduledTaskId) {
+    if (find(id)?.lastRunStatus === "running")
+      return yield* Effect.fail("Wait for the active run before deleting this task.");
     storage.kv.delete(prefix + id);
     yield* rearm;
     return { id };
@@ -218,13 +223,14 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
 
   const runNow = Effect.fn("Schedule.runNow")(function* (id: ScheduledTaskId) {
     const task = yield* load(id);
-    if (turns.active()) return yield* Effect.fail("This environment already has an active turn.");
+    if (turns.active(task.projectId))
+      return yield* Effect.fail("This project already has an active turn.");
     const result = yield* run(task, yield* DateTime.now);
     yield* arm;
     return result;
   });
 
-  // Starts the oldest due task. The rest stay due until the turn ends.
+  // Start the oldest due task per free project.
   const tick = Effect.gen(function* () {
     const now = yield* DateTime.now;
     const at = DateTime.formatIso(now);
@@ -232,7 +238,7 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
       .filter((task) => task.nextRunAt && task.nextRunAt <= at)
       .toSorted((a, b) => (a.nextRunAt ?? "").localeCompare(b.nextRunAt ?? ""));
     for (const task of due) {
-      if (turns.active()) return;
+      if (turns.active(task.projectId)) continue;
       if (
         task.nextRunAt &&
         isMissedFixedTimeRun(task.schedule, DateTime.makeUnsafe(task.nextRunAt), now) &&

@@ -4,8 +4,8 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import type { Contracts } from "nanocode-ts";
 import type { FileSystem } from "nanocode-ts/bash";
 
-type File = { path: string; hash: string; data?: string };
-async function snapshot(fs: FileSystem.FileSystem, known: Set<string>) {
+export type File = { path: string; hash: string; data: string };
+async function snapshot(fs: FileSystem.FileSystem) {
   const files: File[] = [];
   let bytes = 0;
   const visit = async (dir: string) => {
@@ -27,7 +27,7 @@ async function snapshot(fs: FileSystem.FileSystem, known: Set<string>) {
       const hash = NodeBuffer.Buffer.from(await crypto.subtle.digest("SHA-256", data)).toString(
         "hex",
       );
-      files.push({ path, hash, ...(known.has(hash) ? {} : { data: data.toString("base64") }) });
+      files.push({ path, hash, data: data.toString("base64") });
     }
   };
   await visit("");
@@ -41,77 +41,90 @@ const failure = (stderr: string): Contracts.ShellOutput => ({
   truncated: false,
 });
 
-// A single authenticated outbound connection. A reconnect always starts with an empty cache.
-export class Machine {
-  private socket?: WebSocket;
-  private known = new Set<string>();
-  private busy = false;
+export function nativeTests(
+  host: Contracts.WorkspaceHost,
+  fs: FileSystem.FileSystem,
+  run: (command: string, files: File[]) => Promise<Contracts.ShellOutput>,
+): Contracts.WorkspaceHost {
+  return {
+    ...host,
+    instructions: [
+      host.instructions,
+      "At /workspace, run exactly cargo test or node --test as a standalone command for isolated, offline native tests. Only the test output returns. All other commands use the virtual shell.",
+    ].join("\n"),
+    run: async (request, signal) => {
+      const command = request.command.trim();
+      if (
+        request.cwd !== "/workspace" ||
+        !["cargo test", "node --test"].includes(command) ||
+        request.stdin
+      )
+        return host.run(request, signal);
+      try {
+        signal.throwIfAborted();
+        return await run(command, await snapshot(fs));
+      } catch (error) {
+        return failure(error instanceof Error ? error.message : "Native test failed.");
+      }
+    },
+  };
+}
+
+// Each outbound socket owns one test slot and a cache of the last accepted manifest.
+export class MachinePool {
+  private slots = new Map<WebSocket, { known: Set<string>; busy: boolean }>();
   attach(socket: WebSocket) {
-    this.socket?.close(1000, "Replaced");
-    this.socket = socket;
-    this.known.clear();
     socket.accept();
+    this.slots.set(socket, { known: new Set(), busy: false });
+    socket.addEventListener("close", () => this.slots.delete(socket));
   }
-  get connected() {
-    return this.socket?.readyState === 1;
+  get size() {
+    return this.slots.size;
   }
-  workspace(host: Contracts.WorkspaceHost, fs: FileSystem.FileSystem): Contracts.WorkspaceHost {
-    return {
-      ...host,
-      instructions: [
-        host.instructions,
-        "At /workspace, run exactly cargo test or node --test as a standalone command for isolated, offline native tests. Only the test output returns. All other commands use the virtual shell.",
-      ].join("\n"),
-      run: async (request, signal) => {
-        const command = request.command.trim();
-        if (
-          request.cwd !== "/workspace" ||
-          !["cargo test", "node --test"].includes(command) ||
-          request.stdin
-        )
-          return host.run(request, signal);
-        const socket = this.socket;
-        if (!socket || !this.connected) return failure("Native test machine offline.");
-        if (this.busy) return failure("Native test machine busy.");
-        this.busy = true;
+  async run(command: string, manifest: File[]) {
+    const available = Array.from(this.slots).find(
+      ([socket, slot]) => !slot.busy && socket.readyState === 1,
+    );
+    if (!available)
+      return failure(this.size ? "Native test machines busy." : "Native test machine offline.");
+    const [socket, slot] = available;
+    slot.busy = true;
+    const files = manifest.map((file) =>
+      slot.known.has(file.hash) ? { path: file.path, hash: file.hash } : file,
+    );
+    try {
+      const id = SecureRandom.uuidV4Unsafe();
+      let cleanup: () => void;
+      const result = await new Promise<Contracts.ShellOutput>((resolve, reject) => {
+        const stop = () => reject(new Error("Native test machine unavailable or timed out."));
+        // oxlint-disable-next-line effecttsgo/global-timers -- Bound a single WebSocket exchange inside the Nanocode callback.
+        const timer = setTimeout(stop, 45000);
+        const received = (event: { data: string | ArrayBuffer }) => {
+          if (typeof event.data !== "string") return;
+          const response = JSON.parse(event.data);
+          if (response.id === id) resolve(response.result);
+        };
+        cleanup = () => {
+          clearTimeout(timer);
+          socket.removeEventListener("message", received);
+          socket.removeEventListener("close", stop);
+        };
+        socket.addEventListener("message", received);
+        socket.addEventListener("close", stop);
+
         try {
-          const files = await snapshot(fs, this.known);
-          const id = SecureRandom.uuidV4Unsafe();
-          let cleanup: () => void;
-          const result = await new Promise<Contracts.ShellOutput>((resolve, reject) => {
-            const stop = () => reject(new Error("Native test machine unavailable or timed out."));
-            // oxlint-disable-next-line effecttsgo/global-timers -- Bound a single WebSocket exchange inside the Nanocode callback.
-            const timer = setTimeout(stop, 45000);
-            const received = (event: { data: string | ArrayBuffer }) => {
-              if (typeof event.data !== "string") return;
-              const response = JSON.parse(event.data);
-              if (response.id === id) resolve(response.result);
-            };
-            cleanup = () => {
-              clearTimeout(timer);
-              socket.removeEventListener("message", received);
-              socket.removeEventListener("close", stop);
-              signal.removeEventListener("abort", stop);
-            };
-            socket.addEventListener("message", received);
-            socket.addEventListener("close", stop);
-            signal.addEventListener("abort", stop);
-            try {
-              signal.throwIfAborted();
-              socket.send(JSON.stringify({ id, command, files }));
-            } catch {
-              stop();
-            }
-          }).finally(() => cleanup());
-          if (this.socket === socket) this.known = new Set(files.map((file) => file.hash));
-          return result;
-        } catch (error) {
-          this.known.clear();
-          return failure(error instanceof Error ? error.message : "Native test failed.");
-        } finally {
-          this.busy = false;
+          socket.send(JSON.stringify({ id, command, files }));
+        } catch {
+          stop();
         }
-      },
-    };
+      }).finally(() => cleanup());
+      slot.known = new Set(files.map((file) => file.hash));
+      return result;
+    } catch (error) {
+      slot.known.clear();
+      return failure(error instanceof Error ? error.message : "Native test failed.");
+    } finally {
+      slot.busy = false;
+    }
   }
 }

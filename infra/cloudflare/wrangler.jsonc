@@ -1,6 +1,7 @@
 {
   "name": "t3-environment",
   "main": "src/worker.ts",
+  "services": [{ "binding": "RUNNER", "service": "t3-environment", "entrypoint": "TurnRunner" }],
   "compatibility_date": "2026-10-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
@@ -10,11 +11,21 @@
     "node:sea": "./src/sea.ts",
     "@t3tools/shared/nodeSqliteClient": "./src/sqlite.ts",
   },
-  "durable_objects": { "bindings": [{ "name": "ENVIRONMENT", "class_name": "Environment" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Environment"] }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "ENVIRONMENT", "class_name": "Environment" },
+      { "name": "PROJECT", "class_name": "Project" },
+    ],
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Environment"] },
+    { "tag": "v2", "new_sqlite_classes": ["Project"] },
+  ],
   "env": {
     "hosted": {
       "name": "t3-nanocode",
+      "services": [{ "binding": "RUNNER", "service": "t3-nanocode", "entrypoint": "TurnRunner" }],
+      "limits": { "cpu_ms": 300000 },
       "worker_loaders": [{ "binding": "LOADER" }],
       "workers_dev": true,
       "preview_urls": false,
@@ -22,6 +33,7 @@
         "code_update_strategy": { "mode": "immediate" },
         "bindings": [
           { "name": "ENVIRONMENT", "class_name": "Environment" },
+          { "name": "PROJECT", "class_name": "Project" },
           {
             "name": "PLANS",
             "class_name": "PlanVault",
@@ -36,12 +48,20 @@
       },
     },
     "ui": {
+      "services": [
+        { "binding": "RUNNER", "service": "t3-environment-ui", "entrypoint": "TurnRunner" },
+      ],
       "assets": {
         "directory": "../../apps/web/dist",
         "not_found_handling": "single-page-application",
         "run_worker_first": ["/api/*", "/ws", "/.well-known/*"],
       },
-      "durable_objects": { "bindings": [{ "name": "ENVIRONMENT", "class_name": "Environment" }] },
+      "durable_objects": {
+        "bindings": [
+          { "name": "ENVIRONMENT", "class_name": "Environment" },
+          { "name": "PROJECT", "class_name": "Project" },
+        ],
+      },
     },
   },
 }

@@ -1,4 +1,8 @@
-import { Machine } from "./machine.ts";
+import { Releases } from "./releases.ts";
+import { MachinePool, type File } from "./machine.ts";
+import { DurableObject } from "cloudflare:workers";
+import { Project, TurnRunner, inference, type Answer, type Progress } from "./project.ts";
+export { Project, TurnRunner };
 import type {
   DurableObjectState,
   DurableObjectNamespace,
@@ -28,8 +32,8 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { Turns, turnsLayer } from "./turns.ts";
-import type { Inference } from "./agent.ts";
-import { hosted, codexSocket, type Hosted } from "./hosted.ts";
+
+import { hosted, type Hosted } from "./hosted.ts";
 import { browser, environment } from "./browser.ts";
 import { handlers, makeShellReader } from "./handlers.ts";
 
@@ -39,8 +43,10 @@ const parseThreadId = Schema.decodeEffect(ThreadId);
 const encodeThread = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot));
 const encodeShell = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ShellSnapshot));
 
-interface Env extends Partial<Hosted> {
-  ENVIRONMENT: DurableObjectNamespace;
+export interface Env extends Partial<Hosted> {
+  ENVIRONMENT: DurableObjectNamespace<Environment>;
+  RUNNER: import("@cloudflare/workers-types").Service<TurnRunner>;
+  PROJECT: DurableObjectNamespace<Project>;
   T3_MACHINE?: string;
   T3_TOKEN?: string;
   T3_BROWSER_PAIRING?: string;
@@ -49,20 +55,8 @@ interface Env extends Partial<Hosted> {
   CODEX_RELAY_TOKEN?: string;
 }
 
-const runtime = (storage: DurableObjectStorage, env: Env, machine: Machine) => {
-  const auth: Inference | undefined = env.T3_ADMIN
-    ? {
-        machine,
-        loader: (env as Hosted).LOADER,
-        connect: codexSocket(env as Hosted),
-        onRequest: (model, effort, persistent) =>
-          storage.kv.put("lastRequest", { model, effort, persistent }),
-      }
-    : env.CODEX_RELAY_PORT && env.CODEX_RELAY_TOKEN
-      ? { port: Number(env.CODEX_RELAY_PORT), token: env.CODEX_RELAY_TOKEN }
-      : env.OPENAI_API_KEY
-        ? { key: env.OPENAI_API_KEY }
-        : undefined;
+const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases) => {
+  const enabled = !!inference(env);
   storage.transactionSync(() => {
     if (
       storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'orchestration_events'").toArray()
@@ -78,31 +72,54 @@ const runtime = (storage: DurableObjectStorage, env: Env, machine: Machine) => {
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(!!auth, !!env.T3_ADMIN).pipe(
-      Layer.provideMerge(turnsLayer(storage, auth)),
+    handlers(enabled, !!env.T3_ADMIN).pipe(
+      Layer.provideMerge(turnsLayer(storage, env, enabled, releases)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
     ),
   );
 };
 
-export class Environment {
-  private readonly machine = new Machine();
+export class Environment extends DurableObject<Env> {
+  private readonly releases;
+  private readonly machine = new MachinePool();
   private readonly services;
   private readonly storage;
-  private readonly env;
+
   constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
     this.storage = ctx.storage;
-    this.env = env;
-    this.services = runtime(ctx.storage, env, this.machine);
+    this.releases = new Releases(ctx.storage);
+    this.services = runtime(ctx.storage, env, this.releases);
   }
-  alarm() {
+  async nativeTest(command: string, files: File[]) {
+    return this.machine.run(command, files);
+  }
+  async progress(threadId: string, runId: string, update: Progress) {
+    await this.services.runPromise(
+      Effect.flatMap(Turns, (t) => t.progress(threadId, runId, update)),
+    );
+  }
+  async finish(threadId: string, runId: string, result: Answer) {
+    await this.services.runPromise(Effect.flatMap(Turns, (t) => t.finish(threadId, runId, result)));
+  }
+  override alarm() {
     return this.services.runPromise(Effect.flatMap(Turns, (turns) => turns.alarm));
   }
 
-  async fetch(request: Request) {
+  override fetch(request: Request) {
+    return this.handle(request) as unknown as Promise<import("@cloudflare/workers-types").Response>;
+  }
+  private async handle(request: Request) {
     const path = new URL(request.url).pathname;
     if (this.env.T3_ADMIN) {
+      if (path === "/admin/update") {
+        if (request.headers.get("Authorization") !== "Bearer " + this.env.T3_ADMIN)
+          return new Response(null, { status: 401 });
+        return this.releases.handle(request, (thread, id, result) =>
+          this.finish(thread, id, result),
+        );
+      }
       if (path === "/machine") {
         if (
           !this.env.T3_MACHINE ||
@@ -115,12 +132,7 @@ export class Environment {
         const upgrade = { status: 101, webSocket: client };
         return new Response(null, upgrade);
       }
-      const response = await hosted(
-        request,
-        this.storage,
-        this.env as Hosted,
-        this.machine.connected,
-      );
+      const response = await hosted(request, this.storage, this.env as Hosted, this.machine.size);
       if (response) return response;
     } else if (
       !this.env.T3_TOKEN ||
