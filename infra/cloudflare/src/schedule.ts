@@ -37,13 +37,12 @@ import {
   verifyWebhookSignature,
 } from "../../../apps/server/src/scheduledTasks/webhookVerification.ts";
 import { reasoning } from "./models.ts";
+import { digest } from "./revisions.ts";
 
 const prefix = "scheduled-task:";
-const webhookTokenPrefix = "webhook-token:";
-const webhookSecretPrefix = "webhook-secret:";
-const activeBoardPrefix = "schedule-board:";
 const maxInterval = 366 * 24 * 60 * 60 * 1000;
 const leaseMs = 60 * 60 * 1000;
+const uuid = () => SecureRandom.uuidV4Unsafe().replace(/-/g, "");
 
 export const supported = (
   instances: readonly string[],
@@ -54,7 +53,6 @@ export const supported = (
   target.runtimeMode === "full-access" &&
   target.interactionMode === "default";
 
-// Workers run in UTC, so fixed times are UTC. Clients show the zone beside them.
 function nextRunAt(
   task: Pick<ScheduledTask, "enabled" | "schedule">,
   now: DateTime.Utc,
@@ -66,24 +64,6 @@ function nextRunAt(
     : null;
   return next && DateTime.formatIso(next);
 }
-
-function randomUrlToken(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(24));
-  return btoa(String.fromCharCode(...bytes))
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-}
-
-async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-export type WebhookHttpResult = {
-  readonly status: number;
-  readonly body: Record<string, unknown>;
-};
 
 // Callers hold the environment permit, so no turn starts or ends during these operations.
 export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { message: string }, R>(
@@ -97,7 +77,7 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     runGate: (
       projectId: string,
       script: string,
-    ) => Effect.Effect<{ ok: boolean; exitCode: number; output: string }>;
+    ) => Effect.Effect<{ ok: boolean; exitCode: number }>;
   },
 ) {
   const sql = yield* SqlClient.SqlClient;
@@ -118,34 +98,25 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
       return board;
     }));
 
-  const find = (id: ScheduledTaskId) => storage.kv.get<ScheduledTask>(prefix + id);
-  const put = (task: ScheduledTask) => {
-    storage.kv.put(prefix + task.id, task);
-    return task;
-  };
+  const kv = storage.kv;
+  const find = (id: ScheduledTaskId) => kv.get<ScheduledTask>(prefix + id);
+  const put = (task: ScheduledTask) => (kv.put(prefix + task.id, task), task);
   const list = () =>
-    Array.from(storage.kv.list<ScheduledTask>({ prefix }), ([, task]) => task).toSorted((a, b) =>
+    Array.from(kv.list<ScheduledTask>({ prefix }), ([, task]) => task).toSorted((a, b) =>
       b.createdAt.localeCompare(a.createdAt),
     );
   const load = Effect.fn("Schedule.load")(function* (id: ScheduledTaskId) {
     return find(id) ?? (yield* Effect.fail("Scheduled task not found."));
   });
 
-  const hasReadyWebhook = async () => {
-    const board = await openBoard();
-    const ready = await board.ready({ label: ["kind", "webhook"] });
-    return ready.some((entry) => {
-      const projectId = entry.labels.project_id;
-      return Boolean(projectId) && !turns.active(projectId!);
-    });
-  };
-
-  // Active projects wake their blocked schedules when they finish.
   const arm = Effect.promise(async () => {
-    if (turns.pending() || (await hasReadyWebhook())) {
-      await storage.setAlarm(DateTime.toEpochMillis(DateTime.nowUnsafe()));
-      return;
-    }
+    const readyWebhook =
+      !turns.pending() &&
+      (await (await openBoard()).ready({ label: ["kind", "webhook"] })).some(
+        (entry) => entry.labels.project_id && !turns.active(entry.labels.project_id),
+      );
+    if (turns.pending() || readyWebhook)
+      return storage.setAlarm(DateTime.toEpochMillis(DateTime.nowUnsafe()));
     const next = list()
       .flatMap((task) => (turns.active(task.projectId) ? [] : (task.nextRunAt ?? [])))
       .toSorted()[0];
@@ -185,107 +156,88 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     if (!prior && input.requireExisting) return yield* Effect.fail("Scheduled task not found.");
     const priorThread =
       input.unbindThread || prior?.projectId !== input.projectId ? null : prior.threadId;
-    const bound = input.threadId ?? priorThread;
     const stored = prior ? scheduledTaskThreadMode(prior) : "new_thread";
     const threadMode =
       input.threadMode ?? (stored === "new_thread" && input.threadId ? "continue" : stored);
-    const threadId = threadMode === "new_thread" ? null : bound;
+    const threadId = threadMode === "new_thread" ? null : (input.threadId ?? priorThread);
     if (threadId && (yield* projections.findThread(threadId))?.projectId !== input.projectId)
       return yield* Effect.fail("Choose a thread in this project.");
-    const { title, prompt, enabled, projectId, modelSelection, runtimeMode, interactionMode } =
-      input;
 
     let schedule: ScheduledTask["schedule"];
     let webhook: ScheduledTask["webhook"] | undefined;
     if (input.schedule.type === "webhook") {
-      const existingToken = storage.kv.get<string>(webhookTokenPrefix + id);
-      const token = existingToken ?? randomUrlToken();
-      if (!existingToken) storage.kv.put(webhookTokenPrefix + id, token);
-      const priorSecret = storage.kv.get<string>(webhookSecretPrefix + id);
-      const sigInput = input.schedule.signature;
-      let storedSignature: { header: string; prefix: string; encoding: "hex" | "base64" } | null =
-        null;
-      let hasSecret = false;
-      if (sigInput === null) {
-        storage.kv.delete(webhookSecretPrefix + id);
-      } else if (sigInput) {
-        const nextSecret = sigInput.secret ?? priorSecret;
-        if (!nextSecret)
-          return yield* Effect.fail("Webhook signature verification requires a secret.");
-        storage.kv.put(webhookSecretPrefix + id, nextSecret);
-        storedSignature = {
-          header: sigInput.header,
-          prefix: sigInput.prefix,
-          encoding: sigInput.encoding,
-        };
-        hasSecret = true;
-      } else if (prior?.schedule.type === "webhook" && prior.schedule.signature && priorSecret) {
-        storedSignature = prior.schedule.signature;
-        hasSecret = true;
-      }
+      const token = kv.get<string>("webhook-token:" + id) ?? uuid();
+      kv.put("webhook-token:" + id, token);
+      const sig = input.schedule.signature;
+      let signature =
+        sig === null
+          ? null
+          : sig
+            ? { header: sig.header, prefix: sig.prefix, encoding: sig.encoding }
+            : prior?.schedule.type === "webhook"
+              ? prior.schedule.signature
+              : null;
+      if (sig === null) kv.delete("webhook-secret:" + id);
+      else if (sig?.secret) kv.put("webhook-secret:" + id, sig.secret);
+      const hasSecret = Boolean(signature && kv.get<string>("webhook-secret:" + id));
+      if (sig && !hasSecret)
+        return yield* Effect.fail("Webhook signature verification requires a secret.");
+      if (!hasSecret) signature = null;
       schedule = {
         type: "webhook",
-        signature: storedSignature,
+        signature,
         ...(input.schedule.maxDeliveryAgeMinutes !== undefined
           ? { maxDeliveryAgeMinutes: input.schedule.maxDeliveryAgeMinutes }
           : {}),
         ...(input.schedule.dedupe !== undefined ? { dedupe: input.schedule.dedupe } : {}),
         ...(input.schedule.filters !== undefined ? { filters: input.schedule.filters } : {}),
       };
-      webhook = {
-        path: `/api/hooks/${encodeURIComponent(id)}/${token}`,
-        url: null,
-        hasSecret,
-      };
+      webhook = { path: `/api/hooks/${encodeURIComponent(id)}/${token}`, url: null, hasSecret };
     } else {
-      storage.kv.delete(webhookTokenPrefix + id);
-      storage.kv.delete(webhookSecretPrefix + id);
+      kv.delete("webhook-token:" + id);
+      kv.delete("webhook-secret:" + id);
       schedule =
         input.schedule.type === "once"
-          ? {
-              type: "once" as const,
-              runAt: DateTime.formatIso(DateTime.makeUnsafe(input.schedule.runAt)),
-            }
+          ? { type: "once", runAt: DateTime.formatIso(DateTime.makeUnsafe(input.schedule.runAt)) }
           : input.schedule;
     }
 
     const gateScript =
       input.gateScript === null ? undefined : (input.gateScript ?? prior?.gateScript);
-
-    // Editing a title or prompt must not postpone or repeat a run.
     const kept =
-      prior?.enabled === enabled && isSameSchedule(prior.schedule, schedule) ? prior : undefined;
-    if (!kept) yield* requireFuture({ enabled, schedule }, now);
-    const baseTask: ScheduledTask = {
+      prior?.enabled === input.enabled && isSameSchedule(prior.schedule, schedule)
+        ? prior
+        : undefined;
+    if (!kept) yield* requireFuture({ enabled: input.enabled, schedule }, now);
+
+    const { gateScript: _g, webhook: _w, ...rest } = prior ?? ({} as Partial<ScheduledTask>);
+    const task = put({
       lastRunAt: null,
       lastRunStatus: "never",
       lastRunError: null,
       runCount: 0,
       createdAt: at,
       createdBy: input.createdBy ?? "user",
-      ...prior,
+      ...rest,
       id,
-      title,
-      prompt,
-      enabled,
+      title: input.title,
+      prompt: input.prompt,
+      enabled: input.enabled,
       schedule,
-      projectId,
+      projectId: input.projectId,
       threadId,
       threadMode,
       sendMode: "queue",
       workspaceStrategy: { type: "root" },
-      modelSelection,
-      runtimeMode,
-      interactionMode,
+      modelSelection: input.modelSelection,
+      runtimeMode: input.runtimeMode,
+      interactionMode: input.interactionMode,
       creationSource: input.creationSource ?? "web",
       updatedAt: at,
-      nextRunAt: kept ? kept.nextRunAt : nextRunAt({ enabled, schedule }, now),
+      nextRunAt: kept ? kept.nextRunAt : nextRunAt({ enabled: input.enabled, schedule }, now),
       ...(gateScript ? { gateScript } : {}),
       ...(webhook ? { webhook } : {}),
-    };
-    if (!gateScript) delete (baseTask as { gateScript?: string }).gateScript;
-    if (!webhook) delete (baseTask as { webhook?: unknown }).webhook;
-    const task = put(baseTask);
+    });
     yield* rearm;
     return { task };
   });
@@ -307,21 +259,25 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
   const remove = Effect.fn("Schedule.remove")(function* (id: ScheduledTaskId) {
     if (find(id)?.lastRunStatus === "running")
       return yield* Effect.fail("Wait for the active run before deleting this task.");
-    storage.kv.delete(prefix + id);
-    storage.kv.delete(webhookTokenPrefix + id);
-    storage.kv.delete(webhookSecretPrefix + id);
-    storage.kv.delete(activeBoardPrefix + id);
+    for (const p of [prefix, "webhook-token:", "webhook-secret:", "schedule-board:"])
+      kv.delete(p + id);
     yield* rearm;
     return { id };
   });
 
+  const finishBoard = (boardTaskId: string, claim: string | undefined, outcome: Board.Outcome) =>
+    claim
+      ? Effect.promise(() =>
+          openBoard()
+            .then((board) => board.finish(boardTaskId, claim, outcome))
+            .catch(() => {}),
+        )
+      : Effect.void;
+
   const run = Effect.fn("Schedule.run")(function* (
     task: ScheduledTask,
     now: DateTime.Utc,
-    options?: {
-      readonly promptOverride?: string | undefined;
-      readonly existingBoardTaskId?: string | undefined;
-    },
+    override?: { readonly prompt?: string; readonly boardTaskId?: string },
   ) {
     const at = DateTime.formatIso(now);
     const attempt = {
@@ -334,22 +290,16 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
           ? nextRunAt(task, now, task.nextRunAt)
           : task.nextRunAt,
     };
-
     const boardTaskId =
-      options?.existingBoardTaskId ??
-      `${task.id}:${DateTime.toEpochMillis(now)}:${attempt.runCount}`;
+      override?.boardTaskId ?? `${task.id}:${DateTime.toEpochMillis(now)}:${attempt.runCount}`;
     const claim = yield* Effect.promise(async () => {
       const board = await openBoard();
-      if (!options?.existingBoardTaskId) {
+      if (!override?.boardTaskId) {
         await board.post(
           {
             id: boardTaskId,
-            spec: options?.promptOverride ?? task.prompt,
-            labels: {
-              task_id: task.id,
-              project_id: task.projectId,
-              kind: task.schedule.type,
-            },
+            spec: override?.prompt ?? task.prompt,
+            labels: { task_id: task.id, project_id: task.projectId, kind: task.schedule.type },
           },
           { key: boardTaskId },
         );
@@ -361,28 +311,15 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     if (task.gateScript) {
       const gate = yield* turns.runGate(task.projectId, task.gateScript);
       if (!gate.ok) {
-        if (claim) {
-          yield* Effect.promise(async () => {
-            const board = await openBoard();
-            await board.finish(boardTaskId, claim, {
-              done: `gate-skipped (exit ${gate.exitCode})`,
-            });
-          });
-        }
-        const saved = put({
-          ...attempt,
-          lastRunStatus: "succeeded",
-          lastRunError: null,
-        });
+        yield* finishBoard(boardTaskId, claim, { done: `gate-skipped (exit ${gate.exitCode})` });
+        const saved = put({ ...attempt, lastRunStatus: "succeeded", lastRunError: null });
         yield* turns.changed;
         return { task: saved };
       }
     }
 
-    if (claim) storage.kv.put(activeBoardPrefix + task.id, { boardTaskId, claim });
-
-    // One commit holds the run and the advanced schedule, so a crash cannot repeat a slot.
-    const saved = yield* turns.start(task, options?.promptOverride).pipe(
+    if (claim) kv.put("schedule-board:" + task.id, { boardTaskId, claim });
+    const saved = yield* turns.start(task, override?.prompt).pipe(
       Effect.map((threadId) =>
         put({
           ...attempt,
@@ -395,18 +332,9 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
       Effect.catch((cause) =>
         Effect.gen(function* () {
           const message = typeof cause === "string" ? cause : cause.message;
-          storage.kv.delete(activeBoardPrefix + task.id);
-          if (claim) {
-            yield* Effect.promise(async () => {
-              const board = await openBoard();
-              await board.finish(boardTaskId, claim, { failed: message });
-            });
-          }
-          return put({
-            ...attempt,
-            lastRunStatus: "failed",
-            lastRunError: message,
-          });
+          kv.delete("schedule-board:" + task.id);
+          yield* finishBoard(boardTaskId, claim, { failed: message });
+          return put({ ...attempt, lastRunStatus: "failed", lastRunError: message });
         }),
       ),
     );
@@ -431,125 +359,81 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
   ) {
     const id = ScheduledTaskId.make(rawTaskId);
     const task = find(id);
-    const expectedToken = storage.kv.get<string>(webhookTokenPrefix + id);
-    if (!task || task.schedule.type !== "webhook" || !expectedToken) {
-      return { status: 404, body: { error: "Unknown webhook." } } satisfies WebhookHttpResult;
-    }
-    const tokenOk = yield* constantTimeEquals(token, expectedToken).pipe(
-      Effect.provideService(Digest.Digest, digestService),
-    );
-    if (!tokenOk) {
-      return { status: 401, body: { error: "Invalid webhook token." } } satisfies WebhookHttpResult;
-    }
-    if (!task.enabled) {
-      return {
-        status: 409,
-        body: { error: "Webhook task is disabled." },
-      } satisfies WebhookHttpResult;
-    }
+    const expected = kv.get<string>("webhook-token:" + id);
+    if (!task || task.schedule.type !== "webhook" || !expected)
+      return { status: 404, body: { error: "Unknown webhook." } };
+    if (
+      !(yield* constantTimeEquals(token, expected).pipe(
+        Effect.provideService(Digest.Digest, digestService),
+      ))
+    )
+      return { status: 401, body: { error: "Invalid webhook token." } };
+    if (!task.enabled) return { status: 409, body: { error: "Webhook task is disabled." } };
     if (task.schedule.signature) {
-      const secret = storage.kv.get<string>(webhookSecretPrefix + id);
-      if (!secret) {
-        return {
-          status: 401,
-          body: { error: "Webhook secret unavailable." },
-        } satisfies WebhookHttpResult;
-      }
-      const verified = yield* verifyWebhookSignature({
-        signature: task.schedule.signature,
-        secret,
-        headers: request.headers,
-        body: rawBody,
-      }).pipe(Effect.provideService(Mac.Mac, macService));
-      if (!verified) {
-        return {
-          status: 401,
-          body: { error: "Invalid webhook signature." },
-        } satisfies WebhookHttpResult;
-      }
+      const secret = kv.get<string>("webhook-secret:" + id);
+      const ok =
+        Boolean(secret) &&
+        (yield* verifyWebhookSignature({
+          signature: task.schedule.signature,
+          secret: secret!,
+          headers: request.headers,
+          body: rawBody,
+        }).pipe(Effect.provideService(Mac.Mac, macService)));
+      if (!ok) return { status: 401, body: { error: "Invalid webhook signature." } };
     }
-    if (task.schedule.filters?.length) {
-      const failed = findFailedWebhookFilter(task.schedule.filters, request);
-      if (failed) {
-        return {
-          status: 202,
-          body: { status: "filtered", reason: describeFailedWebhookFilter(failed) },
-        } satisfies WebhookHttpResult;
-      }
-    }
-    const rendered = renderWebhookPrompt(task.prompt, request, randomUrlToken().slice(0, 12));
-    const deliveryId = `webhook:${id}:${SecureRandom.uuidV4Unsafe()}`;
-    let postKey = deliveryId;
-    if (task.schedule.dedupe?.replayKey) {
-      const keyRendered = renderWebhookPrompt(task.schedule.dedupe.replayKey, request, "", true);
-      if (keyRendered.missing.length === 0 && keyRendered.prompt !== "") {
-        const hash = yield* Effect.promise(() => sha256Hex(keyRendered.prompt));
-        postKey = `replay:${id}:${hash}`;
-      }
-    }
-    const posted = yield* Effect.promise(async () => {
-      const board = await openBoard();
-      return board.post(
+    const failed = task.schedule.filters?.length
+      ? findFailedWebhookFilter(task.schedule.filters, request)
+      : null;
+    if (failed)
+      return {
+        status: 202,
+        body: { status: "filtered", reason: describeFailedWebhookFilter(failed) },
+      };
+
+    const rendered = renderWebhookPrompt(task.prompt, request, uuid().slice(0, 12));
+    const deliveryId = `webhook:${id}:${uuid()}`;
+    const replayRendered = task.schedule.dedupe?.replayKey
+      ? renderWebhookPrompt(task.schedule.dedupe.replayKey, request, "", true)
+      : undefined;
+    const key =
+      replayRendered && !replayRendered.missing.length && replayRendered.prompt
+        ? `replay:${id}:${yield* Effect.promise(() => digest(new TextEncoder().encode(replayRendered.prompt)))}`
+        : deliveryId;
+    const posted = yield* Effect.promise(async () =>
+      (await openBoard()).post(
         {
           id: deliveryId,
           spec: rendered.prompt,
           labels: { task_id: id, project_id: task.projectId, kind: "webhook" },
         },
-        { key: postKey },
-      );
-    });
-    if (!posted.ok) {
-      if (posted.rejection.kind === "Exists") {
-        return {
-          status: 202,
-          body: { status: "duplicate" },
-        } satisfies WebhookHttpResult;
-      }
-      return {
-        status: 500,
-        body: { error: `Board rejected webhook: ${posted.rejection.kind}` },
-      } satisfies WebhookHttpResult;
-    }
-    if (posted.found) {
-      return {
-        status: 202,
-        body: { status: "duplicate" },
-      } satisfies WebhookHttpResult;
-    }
+        { key },
+      ),
+    );
+    if (!posted.ok)
+      return posted.rejection.kind === "Exists"
+        ? { status: 202, body: { status: "duplicate" } }
+        : { status: 500, body: { error: `Board rejected webhook: ${posted.rejection.kind}` } };
+    if (posted.found) return { status: 202, body: { status: "duplicate" } };
     yield* arm;
-    return {
-      status: 202,
-      body: { status: "accepted", deliveryId },
-    } satisfies WebhookHttpResult;
+    return { status: 202, body: { status: "accepted", deliveryId } };
   });
 
-  // Start the oldest due task or queued webhook per free project.
   const tick = Effect.gen(function* () {
     const now = yield* DateTime.now;
     const at = DateTime.formatIso(now);
-
-    const readyWebhooks = yield* Effect.promise(async () => {
-      const board = await openBoard();
-      return board.ready({ label: ["kind", "webhook"] });
-    });
-    for (const entry of readyWebhooks) {
-      const taskId = entry.labels.task_id;
-      const projectId = entry.labels.project_id;
+    const webhooks = yield* Effect.promise(async () =>
+      (await openBoard()).ready({ label: ["kind", "webhook"] }),
+    );
+    for (const entry of webhooks) {
+      const { task_id: taskId, project_id: projectId } = entry.labels;
       if (!taskId || !projectId || turns.active(projectId)) continue;
       const task = find(ScheduledTaskId.make(taskId));
-      if (!task || !task.enabled) {
-        yield* Effect.promise(async () => {
-          const board = await openBoard();
-          await board.cancel(entry.id, "task-disabled-or-deleted");
-        });
+      if (!task?.enabled) {
+        yield* Effect.promise(async () => (await openBoard()).cancel(entry.id, "task-disabled"));
         continue;
       }
-      yield* run(task, now, {
-        promptOverride: entry.spec,
-        existingBoardTaskId: entry.id,
-      });
+      yield* run(task, now, { prompt: entry.spec, boardTaskId: entry.id });
     }
-
     const due = list()
       .filter((task) => task.nextRunAt && task.nextRunAt <= at)
       .toSorted((a, b) => (a.nextRunAt ?? "").localeCompare(b.nextRunAt ?? ""));
@@ -573,16 +457,14 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
   });
 
   const finish = (id: ScheduledTaskId, error: string | null) => {
-    const activeBoard = storage.kv.get<{ boardTaskId: string; claim: string }>(
-      activeBoardPrefix + id,
-    );
-    if (activeBoard) {
-      storage.kv.delete(activeBoardPrefix + id);
+    const active = kv.get<{ boardTaskId: string; claim: string }>("schedule-board:" + id);
+    if (active) {
+      kv.delete("schedule-board:" + id);
       void openBoard()
         .then((board) =>
           board.finish(
-            activeBoard.boardTaskId,
-            activeBoard.claim,
+            active.boardTaskId,
+            active.claim,
             error ? { failed: error } : { done: "completed" },
           ),
         )
@@ -596,50 +478,9 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
       task.lastRunAt &&
       task.lastRunAt >= task.schedule.runAt
     )
-      storage.kv.delete(prefix + id);
+      kv.delete(prefix + id);
     else put({ ...task, lastRunStatus: error ? "failed" : "succeeded", lastRunError: error });
   };
 
-  const boardTasks = (projectId?: string) =>
-    Effect.promise(async () => {
-      const board = await openBoard();
-      const tasks = await board.tasks();
-      return projectId ? tasks.filter((task) => task.labels.project_id === projectId) : tasks;
-    });
-
-  const steer = (boardTaskId: string, body: string) =>
-    Effect.promise(async () => {
-      const board = await openBoard();
-      return board.steer(boardTaskId, body);
-    });
-
-  const steers = (boardTaskId: string) =>
-    Effect.promise(async () => {
-      const board = await openBoard();
-      return board.steers(boardTaskId);
-    });
-
-  const heed = (boardTaskId: string, upto: number) =>
-    Effect.promise(async () => {
-      const board = await openBoard();
-      const task = await board.task(boardTaskId);
-      if (!task?.claim) return { ok: false as const, error: "Task is not claimed." };
-      return board.heed(boardTaskId, task.claim, upto);
-    });
-
-  return {
-    list,
-    upsert,
-    setEnabled,
-    remove,
-    runNow,
-    handleWebhook,
-    tick,
-    arm,
-    finish,
-    boardTasks,
-    steer,
-    steers,
-    heed,
-  };
+  return { list, upsert, setEnabled, remove, runNow, handleWebhook, tick, arm, finish };
 });

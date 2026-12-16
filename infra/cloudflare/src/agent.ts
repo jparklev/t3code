@@ -3,7 +3,7 @@ import type { ModelSelection } from "@t3tools/contracts";
 import type { Progress } from "./project.ts";
 import { timeline } from "./timeline.ts";
 import { reasoning } from "./models.ts";
-import type { AttachedHands } from "./hands.ts";
+import type { AttachedHands } from "./machine.ts";
 import * as Effect from "effect/Effect";
 import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
 import { AgentRuntime, HostCells, type Contracts } from "nanocode-ts";
@@ -64,11 +64,13 @@ export function summarize(socket: Contracts.MessageSocket): Contracts.MessageSoc
 }
 
 function transport(auth: Inference): Contracts.RuntimeOptions {
-  if ("claudePlan" in auth)
+  if ("claudePlan" in auth || "neonPlan" in auth) {
+    const [prefix, dispatch] =
+      "claudePlan" in auth ? [anthropic, auth.claudePlan] : [antigravityApi, auth.neonPlan];
     return {
       dispatch(request, signal) {
-        if (!request.endpoint.startsWith(anthropic)) throw new Error("Unexpected model endpoint");
-        return auth.claudePlan(
+        if (!request.endpoint.startsWith(prefix)) throw new Error("Unexpected model endpoint");
+        return dispatch(
           {
             endpoint: request.endpoint,
             headers: request.headers,
@@ -78,21 +80,7 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
         );
       },
     };
-  if ("neonPlan" in auth)
-    return {
-      dispatch(request, signal) {
-        if (!request.endpoint.startsWith(antigravityApi))
-          throw new Error("Unexpected model endpoint");
-        return auth.neonPlan(
-          {
-            endpoint: request.endpoint,
-            headers: request.headers,
-            body: request.body as Uint8Array,
-          },
-          auth.signal ? AbortSignal.any([auth.signal, signal]) : signal,
-        );
-      },
-    };
+  }
   if ("neon" in auth)
     return {
       dispatch(request, signal) {

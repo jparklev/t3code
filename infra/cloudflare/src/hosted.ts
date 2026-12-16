@@ -124,36 +124,26 @@ export async function hosted(
     return ok(status.state === "pending" ? status : { state: status.state });
   }
   if (admin && path === "/admin/home") {
-    const summary = () => {
-      const home = readHome(storage);
-      const skills = discoverHomeSkills(home);
-      return ok({
-        agentsMdBytes: home.agentsMd ? new TextEncoder().encode(home.agentsMd).length : 0,
-        fileCount: Object.keys(home.skills).length,
-        skills: skills.map(({ name, description, path }) => ({ name, description, path })),
-      });
-    };
-    if (request.method === "DELETE") {
-      writeHome(storage, { skills: {} });
-      return summary();
-    }
-    if (request.method === "PUT") {
-      let body: unknown;
+    if (request.method === "DELETE") writeHome(storage, { skills: {} });
+    else if (request.method === "PUT") {
       try {
-        body = await request.json();
-      } catch {
-        return new Response("Invalid JSON body.", { status: 400 });
-      }
-      try {
-        writeHome(storage, parseHomeBundle(body));
+        writeHome(storage, parseHomeBundle(await request.json()));
       } catch (error) {
         return new Response(error instanceof Error ? error.message : "Invalid home bundle.", {
           status: 400,
         });
       }
-      return summary();
     }
-    return summary();
+    const home = readHome(storage);
+    return ok({
+      agentsMdBytes: home.agentsMd ? new TextEncoder().encode(home.agentsMd).length : 0,
+      fileCount: Object.keys(home.skills).length,
+      skills: discoverHomeSkills(home).map(({ name, description, path }) => ({
+        name,
+        description,
+        path,
+      })),
+    });
   }
   if (admin && path === "/admin/status") {
     const status = await plans(env, account).status();

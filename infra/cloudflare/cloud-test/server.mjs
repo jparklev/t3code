@@ -8,12 +8,16 @@ import * as NodePath from "node:path";
 
 const PORT = Number(process.env.PORT || "8080") || 8080;
 const MAX_OUTPUT_BYTES = 128_000;
-const KILL_GRACE_MS = 2_000;
-const NOBODY_UID = 65534;
-const NOBODY_GID = 65534;
-
+const NOBODY = 65534;
 const dropPrivileges = typeof process.getuid === "function" && process.getuid() === 0;
 let busy = false;
+
+const fail = (stderr, exit_code = 1, truncated = false) => ({
+  stdout: "",
+  stderr,
+  exit_code,
+  truncated,
+});
 
 function json(res, status, body) {
   const payload = JSON.stringify(body);
@@ -25,137 +29,81 @@ function json(res, status, body) {
   res.end(payload);
 }
 
-function failure(stderr, exitCode = 1, truncated = false) {
-  return { stdout: "", stderr, exit_code: exitCode, truncated };
+async function readBody(req) {
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of req) {
+    bytes += chunk.length;
+    if (bytes > downloadBytes)
+      throw Object.assign(new Error("Checkout too large."), { status: 413 });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
 }
 
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const contentLength = Number(req.headers["content-length"] ?? "0");
-    if (Number.isFinite(contentLength) && contentLength > downloadBytes) {
-      reject(Object.assign(new Error("Checkout too large."), { status: 413 }));
-      req.resume();
-      return;
-    }
-    const chunks = [];
-    let bytes = 0;
-    let done = false;
-    req.on("data", (chunk) => {
-      if (done) return;
-      bytes += chunk.length;
-      if (bytes > downloadBytes) {
-        done = true;
-        reject(Object.assign(new Error("Checkout too large."), { status: 413 }));
-        req.resume();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      if (done) return;
-      done = true;
-      resolve(Buffer.concat(chunks));
-    });
-    req.on("error", (error) => {
-      if (done) return;
-      done = true;
-      reject(error);
-    });
-  });
-}
-
-function chownTree(targetPath, uid, gid) {
-  const stat = NodeFS.lstatSync(targetPath);
+function chownTree(target) {
+  const stat = NodeFS.lstatSync(target);
   if (stat.isSymbolicLink()) return;
-  NodeFS.chownSync(targetPath, uid, gid);
-  if (stat.isDirectory()) {
-    for (const name of NodeFS.readdirSync(targetPath)) {
-      chownTree(NodePath.join(targetPath, name), uid, gid);
-    }
-  }
-}
-
-function killProcessGroup(pid, signal) {
-  if (!pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    // Process group already exited.
-  }
+  NodeFS.chownSync(target, NOBODY, NOBODY);
+  if (stat.isDirectory())
+    for (const name of NodeFS.readdirSync(target)) chownTree(NodePath.join(target, name));
 }
 
 function runShellJob(command, files, abortSignal, seconds) {
   const runDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cloud-run-"));
-  const workDir = NodePath.join(runDir, "work");
-  const homeDir = NodePath.join(runDir, "home");
-  const tmpDir = NodePath.join(runDir, "tmp");
-  const cargoHomeDir = NodePath.join(runDir, "cargo");
-  const targetDir = NodePath.join(runDir, "target");
-  const uvCacheDir = NodePath.join(runDir, "uv-cache");
-
+  const dir = (name) => NodePath.join(runDir, name);
+  const workDir = dir("work");
   try {
-    for (const dir of [workDir, homeDir, tmpDir, cargoHomeDir, targetDir, uvCacheDir]) {
-      NodeFS.mkdirSync(dir, { mode: 0o700 });
-    }
-    const workPrefix = workDir + NodePath.sep;
+    for (const name of ["work", "home", "tmp", "cargo", "target", "uv-cache"])
+      NodeFS.mkdirSync(dir(name), { mode: 0o700 });
     for (const { path, bytes, mode } of files) {
       const dest = NodePath.resolve(workDir, path);
-      if (!dest.startsWith(workPrefix)) {
+      if (!dest.startsWith(workDir + NodePath.sep))
         throw Object.assign(new Error("Path escapes workspace."), { status: 400 });
-      }
       NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true, mode: 0o700 });
       NodeFS.writeFileSync(dest, bytes, { flag: "wx", mode: mode & 0o111 ? 0o700 : 0o600 });
     }
     if (dropPrivileges) {
       NodeFS.chmodSync(runDir, 0o700);
-      chownTree(runDir, NOBODY_UID, NOBODY_GID);
+      chownTree(runDir);
     }
-
     return new Promise((resolve) => {
-      const stdoutChunks = [];
-      const stderrChunks = [];
-      let totalOutput = 0;
+      const out = [];
+      const err = [];
+      let total = 0;
       let truncated = false;
       let timedOut = false;
-      let settled = false;
-
+      let done = false;
       const child = NodeChildProcess.spawn("bash", ["-lc", command], {
         cwd: workDir,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
-        ...(dropPrivileges ? { uid: NOBODY_UID, gid: NOBODY_GID } : {}),
+        ...(dropPrivileges ? { uid: NOBODY, gid: NOBODY } : {}),
         env: {
           PATH: "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-          HOME: homeDir,
-          TMPDIR: tmpDir,
-          CARGO_HOME: cargoHomeDir,
-          CARGO_TARGET_DIR: targetDir,
-          UV_CACHE_DIR: uvCacheDir,
-          UV_PYTHON_INSTALL_DIR: NodePath.join(homeDir, ".local/share/uv/python"),
-          NPM_CONFIG_CACHE: NodePath.join(homeDir, ".npm"),
-          COREPACK_HOME: NodePath.join(homeDir, ".corepack"),
+          HOME: dir("home"),
+          TMPDIR: dir("tmp"),
+          CARGO_HOME: dir("cargo"),
+          CARGO_TARGET_DIR: dir("target"),
+          UV_CACHE_DIR: dir("uv-cache"),
+          UV_PYTHON_INSTALL_DIR: NodePath.join(dir("home"), ".local/share/uv/python"),
+          NPM_CONFIG_CACHE: NodePath.join(dir("home"), ".npm"),
+          COREPACK_HOME: NodePath.join(dir("home"), ".corepack"),
           TERM: "dumb",
         },
       });
-
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeoutTimer);
-        if (killTimer) clearTimeout(killTimer);
-        abortSignal.removeEventListener("abort", onAbort);
-        NodeFS.rmSync(runDir, { recursive: true, force: true });
-        resolve(result);
+      const killGroup = (sig) => {
+        try {
+          if (child.pid) process.kill(-child.pid, sig);
+        } catch {}
       };
-
       let killTimer;
       const stop = () => {
-        killProcessGroup(child.pid, "SIGTERM");
-        killTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), KILL_GRACE_MS);
+        killGroup("SIGTERM");
+        killTimer = setTimeout(() => killGroup("SIGKILL"), 2_000);
       };
-      const timeoutTimer = setTimeout(() => {
-        timedOut = true;
-        truncated = true;
+      const timer = setTimeout(() => {
+        timedOut = truncated = true;
         stop();
       }, seconds * 1000);
       const onAbort = () => {
@@ -163,34 +111,30 @@ function runShellJob(command, files, abortSignal, seconds) {
         stop();
       };
       abortSignal.addEventListener("abort", onAbort, { once: true });
-
-      const append = (chunks, chunk) => {
-        if (totalOutput >= MAX_OUTPUT_BYTES) {
-          truncated = true;
-          return;
-        }
-        const room = MAX_OUTPUT_BYTES - totalOutput;
-        if (chunk.length > room) {
-          chunks.push(chunk.subarray(0, room));
-          totalOutput = MAX_OUTPUT_BYTES;
-          truncated = true;
-          return;
-        }
-        chunks.push(chunk);
-        totalOutput += chunk.length;
+      const finish = (result) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        clearTimeout(killTimer);
+        abortSignal.removeEventListener("abort", onAbort);
+        NodeFS.rmSync(runDir, { recursive: true, force: true });
+        resolve(result);
       };
-
-      child.stdout.on("data", (chunk) => append(stdoutChunks, chunk));
-      child.stderr.on("data", (chunk) => append(stderrChunks, chunk));
-      child.on("error", (error) => finish(failure(error.message)));
-      child.on("close", (code, signal) => {
-        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-        let stderr = Buffer.concat(stderrChunks).toString("utf8");
-        if (timedOut) {
-          stderr = `${stderr}${stderr ? "\n" : ""}Command timed out after ${seconds}s.`;
-        } else if (signal) {
-          stderr = `${stderr}${stderr ? "\n" : ""}Command terminated by signal ${signal}.`;
-        }
+      const collect = (chunks) => (chunk) => {
+        const room = MAX_OUTPUT_BYTES - total;
+        if (room <= 0) return (truncated = true);
+        chunks.push(chunk.length > room ? chunk.subarray(0, room) : chunk);
+        total += Math.min(chunk.length, room);
+        if (chunk.length > room) truncated = true;
+      };
+      child.stdout.on("data", collect(out));
+      child.stderr.on("data", collect(err));
+      child.on("error", (e) => finish(fail(e.message)));
+      child.on("close", (code, sig) => {
+        const stdout = Buffer.concat(out).toString("utf8");
+        let stderr = Buffer.concat(err).toString("utf8");
+        if (timedOut) stderr = `${stderr}${stderr ? "\n" : ""}Command timed out after ${seconds}s.`;
+        else if (sig) stderr = `${stderr}${stderr ? "\n" : ""}Command terminated by signal ${sig}.`;
         finish({ stdout, stderr, exit_code: code ?? 1, truncated });
       });
     });
@@ -200,43 +144,24 @@ function runShellJob(command, files, abortSignal, seconds) {
   }
 }
 
-const server = NodeHttp.createServer(async (req, res) => {
-  if (req.method === "GET" && req.url === "/health") {
-    json(res, 200, { ok: true });
-    return;
-  }
-  if (req.method !== "POST" || req.url !== "/run") {
-    json(res, 404, failure("Not found."));
-    return;
-  }
-  if (busy) {
-    json(res, 409, failure("Container busy."));
-    return;
-  }
+NodeHttp.createServer(async (req, res) => {
+  if (req.method === "GET" && req.url === "/health") return json(res, 200, { ok: true });
+  if (req.method !== "POST" || req.url !== "/run") return json(res, 404, fail("Not found."));
+  if (busy) return json(res, 409, fail("Container busy."));
   const command = typeof req.headers["x-command"] === "string" ? req.headers["x-command"] : "";
   const seconds = Number(req.headers["x-timeout"] ?? "0");
-  if (!validCommand(command) || !validTimeout(seconds)) {
-    json(res, 400, failure("Invalid command or timeout."));
-    return;
-  }
+  if (!validCommand(command) || !validTimeout(seconds))
+    return json(res, 400, fail("Invalid command or timeout."));
   busy = true;
   const controller = new AbortController();
-  req.on("close", () => {
-    if (!res.writableEnded) controller.abort();
-  });
+  req.on("close", () => !res.writableEnded && controller.abort());
   try {
-    const body = await readBody(req);
-    const { files } = await unpack(body);
-    const output = await runShellJob(command, files, controller.signal, seconds);
-    json(res, 200, output);
+    const { files } = await unpack(await readBody(req));
+    json(res, 200, await runShellJob(command, files, controller.signal, seconds));
   } catch (error) {
     const status = typeof error?.status === "number" ? error.status : 400;
-    json(res, status, failure(error instanceof Error ? error.message : "Container run failed."));
+    json(res, status, fail(error instanceof Error ? error.message : "Container run failed."));
   } finally {
     busy = false;
   }
-});
-
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Cloud container runner listening on ${PORT}`);
-});
+}).listen(PORT, "0.0.0.0", () => console.log(`Cloud container runner listening on ${PORT}`));

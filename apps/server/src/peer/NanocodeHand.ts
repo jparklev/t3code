@@ -10,7 +10,7 @@ import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 
-export const NanocodeHandConfigSchema = Schema.Struct({
+const Config = Schema.Struct({
   enabled: Schema.Boolean,
   url: Schema.String,
   name: Schema.optionalKey(Schema.String),
@@ -20,9 +20,7 @@ export const NanocodeHandConfigSchema = Schema.Struct({
   runtimeMode: Schema.optionalKey(Schema.Literals(["read-only", "full-access"])),
   handScript: Schema.optionalKey(Schema.String),
 });
-export type NanocodeHandConfig = typeof NanocodeHandConfigSchema.Type;
-
-const decodeConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(NanocodeHandConfigSchema));
+const decodeConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(Config));
 
 export interface ResolvedHandLaunch {
   readonly url: string;
@@ -33,143 +31,104 @@ export interface ResolvedHandLaunch {
   readonly handScript: string;
 }
 
-const readTrimmedFile = Effect.fn("NanocodeHand.readTrimmedFile")(function* (filePath: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const text = yield* fs.readFileString(filePath).pipe(Effect.orElseSucceed(() => ""));
-  const trimmed = text.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-});
-
-export const resolveHandScript = Effect.fn("NanocodeHand.resolveHandScript")(function* (
-  explicit?: string,
-  envScript?: string,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const candidates = [
-    explicit,
-    envScript,
-    path.resolve(import.meta.dirname, "../../../../infra/cloudflare/hand.mjs"),
-    path.join(NodeOS.homedir(), ".local/share/t3-cloudflare/hand.mjs"),
-  ].filter((candidate): candidate is string => Boolean(candidate));
-  for (const candidate of candidates) {
-    if (yield* fs.exists(candidate).pipe(Effect.orElseSucceed(() => false))) return candidate;
-  }
-  return undefined;
-});
-
 export const resolveHandLaunch = Effect.fn("NanocodeHand.resolveHandLaunch")(function* (options: {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly configPath?: string;
   readonly projectRoots: readonly string[];
 }): Effect.fn.Return<ResolvedHandLaunch | null, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const env = options.env ?? process.env;
-  const configDir = path.join(NodeOS.homedir(), ".config/t3-cloudflare");
-  const configPath = options.configPath ?? path.join(configDir, "hand.json");
-
-  const raw = yield* readTrimmedFile(configPath);
-  const fileConfig = raw
+  const readTrim = (file: string) =>
+    fs.readFileString(file).pipe(
+      Effect.map((text) => text.trim() || undefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+  const dir = path.join(NodeOS.homedir(), ".config/t3-cloudflare");
+  const raw = yield* readTrim(options.configPath ?? path.join(dir, "hand.json"));
+  const cfg = raw
     ? yield* decodeConfig(raw).pipe(Effect.orElseSucceed(() => undefined))
     : undefined;
-
-  const envUrl = env.T3CODE_HAND_URL?.trim();
-  const enabled = Boolean(envUrl) || fileConfig?.enabled === true;
-  if (!enabled) return null;
-
-  const url = envUrl || fileConfig?.url?.trim();
-  if (!url) return null;
-
+  const url = env.T3CODE_HAND_URL?.trim() || (cfg?.enabled ? cfg.url.trim() : "");
   const token =
     env.T3CODE_HAND_TOKEN?.trim() ||
-    fileConfig?.token?.trim() ||
-    (yield* readTrimmedFile(fileConfig?.tokenFile ?? path.join(configDir, "machine")));
-  if (!token) return null;
+    cfg?.token?.trim() ||
+    (yield* readTrim(cfg?.tokenFile ?? path.join(dir, "machine")));
+  if (!url || !token) return null;
 
-  const handScript = yield* resolveHandScript(fileConfig?.handScript, env.T3CODE_HAND_SCRIPT);
-  if (!handScript) return null;
-
+  let handScript: string | undefined;
+  for (const candidate of [
+    cfg?.handScript,
+    env.T3CODE_HAND_SCRIPT,
+    path.resolve(import.meta.dirname, "../../../../infra/cloudflare/hand.mjs"),
+    path.join(NodeOS.homedir(), ".local/share/t3-cloudflare/hand.mjs"),
+  ]) {
+    if (candidate && (yield* fs.exists(candidate).pipe(Effect.orElseSucceed(() => false)))) {
+      handScript = candidate;
+      break;
+    }
+  }
   const envRoots = (env.T3CODE_HAND_ROOTS ?? "")
     .split(",")
-    .map((entry) => entry.trim())
+    .map((s) => s.trim())
     .filter(Boolean);
-  const roots = envRoots.length
-    ? envRoots
-    : fileConfig?.allowedRoots?.length
-      ? fileConfig.allowedRoots
-      : options.projectRoots;
-  const normalizedRoots = Array.from(new Set(roots.map((root) => path.resolve(root))));
-  if (normalizedRoots.length === 0) return null;
-
-  const runtimeMode: "read-only" | "full-access" =
-    env.T3CODE_HAND_MODE === "read-only" || fileConfig?.runtimeMode === "read-only"
-      ? "read-only"
-      : "full-access";
+  const rawRoots = envRoots.length ? envRoots : (cfg?.allowedRoots ?? options.projectRoots);
+  const allowedRoots = Array.from(new Set(rawRoots.map((root) => path.resolve(root))));
+  if (!handScript || !allowedRoots.length) return null;
 
   return {
     url,
-    name: env.T3CODE_HAND_NAME?.trim() || fileConfig?.name?.trim() || NodeOS.hostname(),
+    name: env.T3CODE_HAND_NAME?.trim() || cfg?.name?.trim() || NodeOS.hostname(),
     token,
-    allowedRoots: normalizedRoots,
-    runtimeMode,
+    allowedRoots,
+    runtimeMode:
+      env.T3CODE_HAND_MODE === "read-only" || cfg?.runtimeMode === "read-only"
+        ? "read-only"
+        : "full-access",
     handScript,
   };
 });
 
-const runHandOnce = Effect.fn("NanocodeHand.runOnce")(function* (launch: ResolvedHandLaunch) {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const handle = yield* spawner.spawn(
-    ChildProcess.make(process.execPath, [launch.handScript, launch.url, launch.name], {
-      env: {
-        ...process.env,
-        T3CODE_HAND_URL: launch.url,
-        T3CODE_HAND_NAME: launch.name,
-        T3CODE_HAND_TOKEN: launch.token,
-        T3CODE_HAND_ROOTS: launch.allowedRoots.join(","),
-        T3CODE_HAND_CWD: launch.allowedRoots[0]!,
-        T3CODE_HAND_MODE: launch.runtimeMode,
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    }),
-  );
-  return yield* handle.exitCode;
-}, Effect.scoped);
-
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
-    const projectStore = yield* ProjectStoreV2;
-    const shells = yield* projectStore.listShells().pipe(Effect.orElseSucceed(() => []));
-    const launch = yield* resolveHandLaunch({
-      projectRoots: shells.map((project) => project.workspaceRoot),
-    });
+    const shells = yield* (yield* ProjectStoreV2).listShells().pipe(Effect.orElseSucceed(() => []));
+    const launch = yield* resolveHandLaunch({ projectRoots: shells.map((p) => p.workspaceRoot) });
     if (!launch) return;
-
-    yield* Effect.logInfo("Starting embedded Nanocode Hand", {
-      name: launch.name,
-      url: launch.url,
-      runtimeMode: launch.runtimeMode,
-      roots: launch.allowedRoots.length,
-    });
-
-    const supervisor = Effect.gen(function* () {
-      let delayMs = 2_000;
-      for (;;) {
-        const startedAt = yield* Clock.currentTimeMillis;
-        const code = yield* runHandOnce(launch).pipe(Effect.orElseSucceed(() => 1));
-        const elapsed = (yield* Clock.currentTimeMillis) - startedAt;
-        if (elapsed > 30_000) delayMs = 2_000;
-        yield* Effect.logWarning("Embedded Nanocode Hand exited; reconnecting", {
-          name: launch.name,
-          code,
-          retryInMs: delayMs,
-        });
-        yield* Effect.sleep(Duration.millis(delayMs));
-        delayMs = Math.min(delayMs * 2, 30_000);
-      }
-    });
-
-    const fiber = yield* Effect.forkDetach(supervisor);
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const fiber = yield* Effect.forkDetach(
+      Effect.gen(function* () {
+        let delayMs = 2_000;
+        for (;;) {
+          const startedAt = yield* Clock.currentTimeMillis;
+          const code = yield* spawner
+            .spawn(
+              ChildProcess.make(process.execPath, [launch.handScript, launch.url, launch.name], {
+                env: {
+                  ...process.env,
+                  T3CODE_HAND_TOKEN: launch.token,
+                  T3CODE_HAND_ROOTS: launch.allowedRoots.join(","),
+                  T3CODE_HAND_CWD: launch.allowedRoots[0]!,
+                  T3CODE_HAND_MODE: launch.runtimeMode,
+                },
+                stdout: "pipe",
+                stderr: "pipe",
+              }),
+            )
+            .pipe(
+              Effect.flatMap((handle) => handle.exitCode),
+              Effect.scoped,
+              Effect.orElseSucceed(() => 1),
+            );
+          if ((yield* Clock.currentTimeMillis) - startedAt > 30_000) delayMs = 2_000;
+          yield* Effect.logWarning("Embedded Nanocode Hand exited; reconnecting", {
+            name: launch.name,
+            code,
+          });
+          yield* Effect.sleep(Duration.millis(delayMs));
+          delayMs = Math.min(delayMs * 2, 30_000);
+        }
+      }),
+    );
     yield* Effect.addFinalizer(() => Fiber.interrupt(fiber));
   }),
 );

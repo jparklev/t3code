@@ -238,38 +238,6 @@ export class Environment extends DurableObject<Env> {
       targets: await Effect.runPromise(targets),
     };
   }
-  async boardTool(projectId: string, name: string, input: unknown): Promise<unknown> {
-    return this.services.runPromise(
-      Effect.flatMap(Turns, ({ serial, schedule }) =>
-        serial(
-          Effect.gen(function* () {
-            if (name === "board_status") {
-              const tasks = yield* schedule.boardTasks(projectId);
-              return {
-                tasks: tasks.map((task) => ({
-                  id: task.id,
-                  stage: task.stage,
-                  phase: task.phase,
-                  labels: task.labels,
-                  attempts: task.attempts,
-                  outcome: task.outcome,
-                })),
-              };
-            }
-            const { taskId, message } = (input ?? {}) as { taskId?: unknown; message?: unknown };
-            if (typeof taskId !== "string" || typeof message !== "string" || !message.trim()) {
-              return { error: "Expected taskId and non-empty message." };
-            }
-            const tasks = yield* schedule.boardTasks(projectId);
-            if (!tasks.some((task) => task.id === taskId)) {
-              return { error: "Unknown board task for this project." };
-            }
-            return yield* schedule.steer(taskId, message.trim());
-          }),
-        ),
-      ),
-    );
-  }
   async onlineHands() {
     return this.machine.onlineNames();
   }

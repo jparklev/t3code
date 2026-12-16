@@ -20,7 +20,7 @@ import psh from "nanocode-ts/psh.wasm";
 import { runAgent, type Inference } from "./agent.ts";
 import { codexSocket, planModel, type Hosted } from "./hosted.ts";
 import { execution } from "./execution.ts";
-import { connectHands } from "./hands.ts";
+import { connectHands } from "./machine.ts";
 import { discoverProjectSkills, resolveInstructions } from "./instructions.ts";
 import { createShell } from "./shell.ts";
 import type { Row } from "./timeline.ts";
@@ -652,35 +652,11 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       ? await host.connectors(projectId)
       : [];
     const conversations = threadTools(targets);
-    const boardTools: Contracts.HostTool[] = [
-      {
-        name: "board_status",
-        effect: "idempotent",
-        description:
-          "List tasks on this project's Nanocode Board (scheduled runs, queued webhooks, and active work).",
-        parameters: { type: "object", properties: {}, additionalProperties: false },
-      },
-      {
-        name: "board_steer",
-        effect: "idempotent",
-        description: "Send a mandatory mid-run steering note to a task on the Nanocode Board.",
-        parameters: {
-          type: "object",
-          properties: {
-            taskId: { type: "string" },
-            message: { type: "string" },
-          },
-          required: ["taskId", "message"],
-          additionalProperties: false,
-        },
-      },
-    ];
     const tools = [
       ...conversations,
       ...(native?.tools ?? []),
       ...(delegate ? [delegate.tool] : []),
       ...projectTools,
-      ...boardTools,
       ...remote,
     ];
     const actions: NonNullable<Contracts.RuntimeOptions["tools"]> = {
@@ -693,8 +669,6 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           return host.conversation(job.threadId, job.requestId, name, input);
         if (name === "project_history") return project.listHistory(job.requestId);
         if (name === "project_memory") return project.memory(job.requestId, input);
-        if (name === "board_status" || name === "board_steer")
-          return host.boardTool(projectId, name, input);
         if (remote.some((t) => t.name === name)) return host.callConnector(projectId, name, input);
         return { error: "Unknown tool." };
       },

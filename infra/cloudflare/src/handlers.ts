@@ -40,13 +40,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
 import { auth, environment } from "./browser.ts";
-import {
-  discoverHomeSkills,
-  mergeSkills,
-  readHome,
-  toAgentToolsSkills,
-  toProviderSkills,
-} from "./instructions.ts";
+import { discoverHomeSkills, mergeSkills, readHome, toAgentToolsSkills } from "./instructions.ts";
 import { releaseTask } from "./releases.ts";
 import { selectionEvents, threadCreated, Turns } from "./turns.ts";
 import { provider, reasoning } from "./models.ts";
@@ -530,7 +524,7 @@ export const handlers = (
         settings: DEFAULT_SERVER_SETTINGS,
       };
       const currentConfig = () => {
-        const homeSkills = toProviderSkills(discoverHomeSkills(readHome(storage)));
+        const homeSkills = discoverHomeSkills(readHome(storage));
         const task = remote && schedule.list().find((t) => t.id === releaseTask && t.enabled);
         const withSkills = {
           ...config,
