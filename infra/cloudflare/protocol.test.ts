@@ -1,3 +1,5 @@
+import { SqlFileSystem } from "nanocode-ts/bash";
+import { applyEdits, changes, overlay, readTree } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
 import { coordinate } from "./src/delegate.ts";
 import * as NodeAssert from "node:assert/strict";
@@ -578,16 +580,21 @@ it.live(
         status: "completed",
         content: [{ type: "output_text", text: "hello", annotations: [] }],
       };
-      const respond = (socket: WebSocket) => {
+      const respond = (socket: WebSocket, deltas: object[] = [], output: object[] = [item]) => {
         for (const event of [
           { type: "response.created", response: { id: "resp_1" } },
-          { type: "response.output_item.done", output_index: 0, item },
+          ...deltas,
+          ...output.map((done, output_index) => ({
+            type: "response.output_item.done",
+            output_index,
+            item: done,
+          })),
           {
             type: "response.completed",
             response: {
               id: "resp_1",
               status: "completed",
-              output: [item],
+              output,
               usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
             },
           },
@@ -648,8 +655,48 @@ it.live(
       NodeAssert.match(frame, /"model":"gpt-6.3-astra"/);
       NodeAssert.match(frame, /<persistent_mode>/);
       NodeAssert.match(frame, /hello/);
-      respond(socket);
+      NodeAssert.equal(JSON.parse(frame).reasoning.summary, "auto");
+      const thought = { item_id: "rs_1", output_index: 0 };
+      const summary = { ...thought, type: "response.reasoning_summary_text.delta" };
+      const commentary = {
+        ...item,
+        id: "msg_2",
+        phase: "commentary",
+        content: [{ type: "output_text", text: "Checking.", annotations: [] }],
+      };
+      const tool = {
+        type: "function_call",
+        id: "fc_1",
+        call_id: "call_1",
+        name: "exec_command",
+        status: "completed",
+        arguments: JSON.stringify({ cmd: "echo out; exit 3" }),
+      };
+      respond(
+        socket,
+        [
+          { ...summary, summary_index: 0, delta: "**One**" },
+          { ...thought, type: "response.reasoning_summary_part.added", summary_index: 1 },
+          { ...summary, summary_index: 1, delta: "**Two**" },
+          { ...thought, type: "response.reasoning_text.delta", content_index: 0, delta: "private" },
+        ],
+        [commentary, tool],
+      );
+      respond((yield* Queue.take(requests)).socket);
       NodeAssert.equal(yield* answer(client, thread.id, 2), "hello");
+      const { turnItems } = yield* client["orchestration.getThreadProjection"]({
+        threadId: thread.id,
+      });
+      const row = { status: "completed" };
+      NodeAssert.partialDeepStrictEqual(
+        turnItems.filter((t) => t.runId === turnItems.at(-1)?.runId && t.type !== "user_message"),
+        [
+          { ...row, type: "reasoning", text: "**One**\n\n**Two**" },
+          { ...row, type: "assistant_message", text: "Checking.", phase: "commentary" },
+          { status: "failed", type: "command_execution", input: "echo out; exit 3", exitCode: 3 },
+          { ...row, type: "assistant_message", text: "hello", phase: "final_answer" },
+        ],
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -664,11 +711,12 @@ it("coordinates linked children once, reuses outcomes and blocks dependents on f
       task: "hello",
       needs: [],
     };
-    const plan = { tasks: [task, task, { ...task, needs: [0, 1] }] };
+    const plan = { workspace: "project", tasks: [task, task, { ...task, needs: [0, 1] }] };
     const launched: string[] = [];
-    const launch = async (id: string, input: { task: string }) => {
+    const launch = async (id: string, input: { task: string }, needs: string[] | null) => {
       launched.push(id);
       if (id.endsWith(":2")) {
+        NodeAssert.deepEqual(needs, ["ok:0", "ok:1"]);
         NodeAssert.match(input.task, /left/);
         NodeAssert.match(input.task, /right/);
       }
@@ -682,10 +730,50 @@ it("coordinates linked children once, reuses outcomes and blocks dependents on f
     await coordinate(board, "fail", plan, launch);
     NodeAssert.equal(launched.length, 5);
     NodeAssert.ok(!launched.includes("fail:2"));
-    await coordinate(board, "cycle", { tasks: [{ ...task, needs: [0] }] }, launch);
+    await coordinate(
+      board,
+      "cycle",
+      { workspace: "empty", tasks: [{ ...task, needs: [0] }] },
+      launch,
+    );
     NodeAssert.equal(launched.length, 5);
   } finally {
     await board.close();
     sql.close();
+  }
+});
+
+it("isolates sibling proposals, composes prerequisites and checks all preimages before writing", async () => {
+  const db = Sql.open(":memory:");
+  try {
+    const fs = SqlFileSystem.create(db, { scope: "test" });
+    await fs.mkdir("/workspace");
+    const write = (name: string, value: string) =>
+      fs.write("/workspace/" + name, new TextEncoder().encode(value));
+    await write("a", "seed");
+    await write(".env.local", "excluded");
+    const base = await readTree(fs);
+    NodeAssert.deepEqual(base, [{ path: "a", text: "seed" }]);
+    const left = changes(base, [{ path: "a", text: "new" }]);
+    const right = changes(base, [{ path: "dir/b", text: "extra" }]);
+    NodeAssert.deepEqual(overlay(base, [left, right]), [
+      { path: "a", text: "new" },
+      { path: "dir/b", text: "extra" },
+    ]);
+    NodeAssert.throws(
+      () => overlay(base, [left, changes(base, [{ path: "a", text: null }])]),
+      /Conflicting/,
+    );
+    NodeAssert.deepEqual(await readTree(fs), base);
+    for (const path of ["../outside", "a/b", ".git/config", "p/.ENV", "/absolute", "A", "\\root"])
+      NodeAssert.throws(() => changes(base, [{ path, text: "bad" }]));
+    await write("a", "changed");
+    await NodeAssert.rejects(applyEdits(fs, [...right, ...left]), /Parent changed/);
+    NodeAssert.deepEqual(await readTree(fs), [{ path: "a", text: "changed" }]);
+    await applyEdits(fs, right);
+    await applyEdits(fs, changes(await readTree(fs), [{ path: "a", text: null }]));
+    NodeAssert.deepEqual(await readTree(fs), [{ path: "dir/b", text: "extra" }]);
+  } finally {
+    db.close();
   }
 });

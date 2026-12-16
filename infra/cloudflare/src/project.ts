@@ -1,3 +1,5 @@
+import { applyEdits, changes, overlay, proposalKey, readTree, type Edit } from "./proposal.ts";
+import type { Files, Replacements } from "./peerRpc.ts";
 import boardModule from "nanocode-ts/nanocode_board.wasm";
 import { delegation as makeDelegation } from "./delegate.ts";
 import type { Contracts } from "nanocode-ts";
@@ -11,6 +13,7 @@ import psh from "nanocode-ts/psh.wasm";
 import { runAgent, type Inference } from "./agent.ts";
 import { codexSocket, type Hosted } from "./hosted.ts";
 import { nativeTests } from "./machine.ts";
+import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
 
 export type Job = {
@@ -107,6 +110,55 @@ export class Project extends DurableObject<Env> {
   async writeFile(path: string, contents: string) {
     await (await this.shell()).writeFile(path, contents);
   }
+  // All children of a call share one immutable base. Store only changed paths per child.
+  async checkout(run: string, id: string, needs: string[]): Promise<Files> {
+    const { kv } = this.ctx.storage;
+    if (kv.get<Job>("job")?.requestId !== run) throw new Error("Inactive parent.");
+    const key = "base:" + id.slice(0, id.lastIndexOf(":"));
+    let base = kv.get<Files>(key);
+    if (!base) {
+      base = await this.ctx.blockConcurrencyWhile(async () => {
+        try {
+          const snapshot = await readTree((await this.shell()).fs);
+          kv.put(key, snapshot);
+          return snapshot;
+        } catch {
+          return undefined;
+        }
+      });
+      if (!base) throw new Error("Could not read project snapshot.");
+    }
+    return overlay(
+      base,
+      needs.map((need) => kv.get<Edit[]>(proposalKey(need)) ?? []),
+    );
+  }
+  async propose(run: string, id: string, needs: string[], files: Replacements) {
+    const key = proposalKey(id);
+    const { kv } = this.ctx.storage;
+    const saved = kv.get<Edit[]>(key);
+    if (saved) return saved;
+    const edits = changes(await this.checkout(run, id, needs), files);
+    if (edits.length) kv.put(key, edits);
+    return edits;
+  }
+  async decide(key: string, accept: boolean) {
+    if (!key.startsWith("proposal:")) return "Unknown proposal.";
+    const storage = this.ctx.storage;
+    try {
+      return await storage.transaction(async (txn) => {
+        const saved = await txn.get<Edit[] | boolean>(key);
+        if (typeof saved === "boolean")
+          return saved === accept ? null : "Proposal already resolved.";
+        if (!Array.isArray(saved) || !saved.length) return "Unknown proposal.";
+        if (accept) await applyEdits((await this.shell()).fs, saved);
+        await txn.put(key, accept);
+        return null;
+      });
+    } catch (error) {
+      return error instanceof Error ? error.message : "Could not apply this proposal.";
+    }
+  }
   private driving = false;
   transaction(
     id: string,
@@ -150,6 +202,8 @@ export class Project extends DurableObject<Env> {
         : await this.env.RUNNER.run(projectId, job);
     if (!result) return;
     await this.env.ENVIRONMENT.getByName("default").finish(job.threadId, job.requestId, result);
+    for (const [key] of storage.kv.list({ prefix: "base:delegate:" + job.requestId + ":" }))
+      storage.kv.delete(key);
     storage.kv.delete("attempts");
     if (storage.kv.get<Job>("job")?.requestId === job.requestId) {
       storage.kv.delete("job");
@@ -160,10 +214,7 @@ export class Project extends DurableObject<Env> {
   }
 }
 
-export type Progress =
-  | { type: "ready" }
-  | { type: "text"; text: string }
-  | { type: "command"; index: number; command: string; started: number; exit?: number };
+export type Progress = { type: "ready" } | { type: "rows"; rows: Row[] };
 
 // A service binding keeps inference off the scheduler and out of project alarm handlers.
 // Only an active run can access its project's Nanocode journal and workspace.
@@ -194,28 +245,14 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
             host.nativeTest(command, files),
           )
         : shell.workspace();
-    const run = workspace.run;
-    let index = 0;
-    workspace.run = async (request, signal) => {
-      const event = {
-        type: "command" as const,
-        index: ++index,
-        command: request.command.slice(0, 2048),
-        started: now(),
-      };
-      await progress(event);
-      let exit = 1;
-      try {
-        const result = await run(request, signal);
-        exit = result.exit_code;
-        return result;
-      } finally {
-        await progress({ ...event, exit });
-      }
-    };
     const targets = this.env.T3_PEER ? await host.targets() : [];
-    const delegation = makeDelegation(boardModule, sql, targets, job.requestId, (id, input) =>
-      host.delegate(job.threadId, job.requestId, id, input),
+    const delegation = makeDelegation(
+      boardModule,
+      sql,
+      targets,
+      job.requestId,
+      (id, input, dependencies) =>
+        host.delegate(job.threadId, job.requestId, id, input, dependencies),
     );
     try {
       const text = await runAgent({

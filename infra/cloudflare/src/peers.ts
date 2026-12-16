@@ -18,7 +18,14 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import { RpcClient, RpcSerialization, type RpcClientError } from "effect/rpc";
 import { Socket } from "effect/socket";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import { PeerRpc, type Target, type Delegation, type Outcome } from "./peerRpc.ts";
+import {
+  PeerRpc,
+  type Target,
+  type Files,
+  type Replacements,
+  type Delegation,
+  type Outcome,
+} from "./peerRpc.ts";
 import { environment } from "./browser.ts";
 
 type Client = RpcClient.FromGroup<typeof PeerRpc, RpcClientError.RpcClientError>;
@@ -120,7 +127,11 @@ export class Peers {
     callId: string,
     input: Delegation,
     previous: OrchestrationV2Subagent | undefined,
-    record: (task: OrchestrationV2Subagent) => Effect.Effect<void, E>,
+    files: Files | undefined,
+    record: (
+      task: OrchestrationV2Subagent,
+      files?: Replacements,
+    ) => Effect.Effect<string | undefined, E>,
   ) {
     const routes = this.routes;
     const route = routes.get(input.machine);
@@ -129,11 +140,13 @@ export class Peers {
     return Effect.gen(function* () {
       if (previous?.completedAt) return { status: previous.status, result: previous.result };
       if (!target || !route) return { error: "This machine or model is unavailable." };
+      if (files && !target.projectFiles)
+        return { error: "This machine does not accept project snapshots." };
       const parent = { environmentId: environment.environmentId, threadId: run.threadId, title };
       const child =
         previous?.remoteChild ??
         (yield* route.client
-          .launch({ input, requestId: callId, parent })
+          .launch({ input, requestId: callId, parent, ...(files ? { files } : {}) })
           .pipe(Effect.timeout("45 seconds")));
       const ref = {
         environmentId: input.machine,
@@ -179,7 +192,9 @@ export class Peers {
         const outcome: Outcome = yield* Effect.suspend(() => {
           const current = routes.get(ref.environmentId);
           return current
-            ? current.client.follow(ref).pipe(Effect.mapError(() => unavailable()))
+            ? current.client
+                .follow({ ...ref, projectFiles: !!files })
+                .pipe(Effect.mapError(() => unavailable()))
             : Effect.fail(unavailable());
         }).pipe(
           Effect.timeout("35 seconds"),
@@ -192,10 +207,15 @@ export class Peers {
         const done = outcome.status !== "running" && outcome.status !== "waiting";
         if (done || status !== outcome.status) {
           const at = yield* DateTime.now;
-          yield* record({ ...task, ...outcome, updatedAt: at, completedAt: done ? at : null });
+          const { replacements: output, ...summary } = outcome;
+          const result = yield* record(
+            { ...task, ...summary, updatedAt: at, completedAt: done ? at : null },
+            output,
+          );
+          if (done) return { ...summary, result: result ?? summary.result, machine: target.label };
           status = outcome.status;
         }
-        if (done) return { ...outcome, machine: target.label };
+
         if (status === "waiting") yield* Effect.sleep("2 seconds");
       }
     }).pipe(

@@ -1,3 +1,4 @@
+import { proposalEvents } from "./proposal.ts";
 import { childEvents, type Peers } from "./peers.ts";
 import type { Delegation } from "./peerRpc.ts";
 import { releaseTask, type Releases } from "./releases.ts";
@@ -15,6 +16,7 @@ import {
   TurnItemId,
   type OrchestrationV2Command,
   type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
   type OrchestrationV2DomainEvent,
   type ScheduledTask,
   withMessageSenderNote,
@@ -29,6 +31,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Contracts } from "nanocode-ts";
 import { openProject, type Progress, type Answer } from "./project.ts";
+import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
@@ -145,10 +148,18 @@ function messageEvents(
   text: string,
   at: DateTime.Utc,
   input?: Dispatch,
-  streaming = false,
+  reply: {
+    messageId?: MessageId;
+    startedAt?: DateTime.Utc | null;
+    phase?: Extract<OrchestrationV2TurnItem, { type: "assistant_message" }>["phase"];
+    status?: OrchestrationV2TurnItem["status"];
+  } = {},
 ): OrchestrationV2DomainEvent[] {
   const { threadId, id: runId } = run;
-  const messageId = input?.messageId ?? MessageId.make("answer:" + runId);
+  const messageId = input?.messageId ?? reply.messageId ?? MessageId.make("answer:" + runId);
+  const { phase, status = "completed" } = reply;
+  const startedAt = reply.startedAt ?? at;
+  const streaming = status === "running";
   const author = input
     ? {
         createdBy: input.createdBy,
@@ -170,7 +181,7 @@ function messageEvents(
         role: input ? "user" : "assistant",
         attachments: [],
         streaming,
-        createdAt: at,
+        createdAt: startedAt,
       },
     },
     {
@@ -186,9 +197,9 @@ function messageEvents(
         nativeItemRef: null,
         parentItemId: null,
         ordinal: 0, // T3 assigns the position when the event is committed.
-        status: streaming ? "running" : "completed",
+        status,
         title: null,
-        startedAt: at,
+        startedAt,
         completedAt: streaming ? null : at,
         ...(input
           ? {
@@ -197,8 +208,70 @@ function messageEvents(
               attachments: [],
               ...author,
             }
-          : { type: "assistant_message" as const, streaming }),
+          : { type: "assistant_message" as const, streaming, ...(phase ? { phase } : {}) }),
       },
+    },
+  ];
+}
+
+function rowEvents(
+  run: OrchestrationV2Run,
+  row: Row,
+  now: DateTime.Utc,
+): OrchestrationV2DomainEvent[] {
+  const { status } = row;
+  const id = run.id + ":" + row.id;
+  const startedAt = DateTime.makeUnsafe(row.started);
+  if (row.type === "text")
+    return messageEvents(run, row.text, now, undefined, {
+      messageId: MessageId.make(id),
+      startedAt,
+      phase: row.phase,
+      status,
+    });
+  const base = {
+    id: TurnItemId.make(id),
+    runId: run.id,
+    threadId: run.threadId,
+    nodeId: null,
+    providerThreadId: ProviderThreadId.make(run.threadId),
+    providerTurnId: ProviderTurnId.make(run.id),
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 0,
+    title: null,
+    status,
+    startedAt,
+    completedAt: row.ended === undefined ? null : DateTime.makeUnsafe(row.ended),
+    updatedAt: now,
+  };
+  const output = row.type === "reasoning" || row.output === undefined ? {} : { output: row.output };
+  const payload: OrchestrationV2TurnItem =
+    row.type === "reasoning"
+      ? { ...base, type: "reasoning", text: row.text, streaming: status === "running" }
+      : row.type === "command"
+        ? {
+            ...base,
+            ...output,
+            type: "command_execution",
+            input: row.input,
+            ...(row.exit === undefined ? {} : { exitCode: row.exit }),
+          }
+        : {
+            ...base,
+            ...output,
+            type: "dynamic_tool",
+            toolName: row.name,
+            title: row.title || null,
+            input: row.name === "js" ? { code: row.input } : { input: row.input },
+          };
+  return [
+    {
+      id: EventId.make(uuid()),
+      type: "turn-item.updated",
+      threadId: run.threadId,
+      occurredAt: now,
+      payload,
     },
   ];
 }
@@ -431,39 +504,7 @@ const make = Effect.fn("Turns.make")(function* (
         const events: OrchestrationV2DomainEvent[] =
           update.type === "ready"
             ? providerEvents(run, now, "running")
-            : update.type === "text"
-              ? messageEvents(run, update.text, now, undefined, true)
-              : [
-                  {
-                    type: "turn-item.updated",
-                    id: EventId.make(uuid()),
-                    threadId,
-                    occurredAt: now,
-                    payload: {
-                      type: "command_execution",
-                      input: update.command,
-                      id: TurnItemId.make(runId + ":command:" + update.index),
-                      runId,
-                      threadId,
-                      nodeId: null,
-                      providerThreadId: ProviderThreadId.make(threadId),
-                      providerTurnId: ProviderTurnId.make(runId),
-                      nativeItemRef: null,
-                      parentItemId: null,
-                      ordinal: 0,
-                      title: null,
-                      startedAt: DateTime.makeUnsafe(update.started),
-                      completedAt: update.exit === undefined ? null : now,
-                      updatedAt: now,
-                      ...(update.exit === undefined
-                        ? { status: "running" }
-                        : {
-                            status: update.exit === 0 ? "completed" : "failed",
-                            exitCode: update.exit,
-                          }),
-                    },
-                  },
-                ];
+            : update.rows.flatMap((row) => rowEvents(run, row, now));
         yield* sink.write({ events });
         yield* SubscriptionRef.set(details, { threadId });
       }),
@@ -477,13 +518,55 @@ const make = Effect.fn("Turns.make")(function* (
         if (run?.status !== "running") return;
         const message = yield* projections.getRunMessage(threadId, runId);
         const now = yield* DateTime.now;
+        const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
+          runIds: [runId],
+        });
+        // The answer usually finished streaming already. Complete that message instead of repeating it.
+        const last = turnItems
+          .filter((item) => item.type === "assistant_message")
+          .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+        const streamed = answer.ok && last && answer.text.startsWith(last.text) ? last : undefined;
+        const messageId = streamed?.messageId ?? MessageId.make("answer:" + runId);
         yield* sink
           .write({
-            // Text can start streaming before the first child or command appears.
-            moveTurnItemToEnd: TurnItemId.make("item:answer:" + runId),
+            moveTurnItemToEnd: TurnItemId.make("item:" + messageId),
             events: [
               ...providerEvents(run, now, answer.ok ? "completed" : "failed"),
-              ...messageEvents(run, answer.text, now),
+              // A retried model call or a lost runner can leave rows open.
+              ...turnItems.flatMap((item): OrchestrationV2DomainEvent[] => {
+                if (item.status !== "running" || item.id === streamed?.id) return [];
+                if (item.type === "assistant_message")
+                  return messageEvents(run, item.text, now, undefined, {
+                    ...item,
+                    status: "interrupted",
+                  });
+                if (
+                  item.type !== "reasoning" &&
+                  item.type !== "command_execution" &&
+                  item.type !== "dynamic_tool"
+                )
+                  return [];
+                return [
+                  {
+                    id: EventId.make(uuid()),
+                    type: "turn-item.updated",
+                    threadId,
+                    occurredAt: now,
+                    payload: {
+                      ...item,
+                      ...(item.type === "reasoning" ? { streaming: false } : {}),
+                      status: "interrupted",
+                      completedAt: now,
+                      updatedAt: now,
+                    },
+                  },
+                ];
+              }),
+              ...messageEvents(run, answer.text, now, undefined, {
+                messageId,
+                ...(streamed ? { startedAt: streamed.startedAt } : {}),
+                phase: "final_answer",
+              }),
               {
                 id: EventId.make(uuid()),
                 threadId,
@@ -512,6 +595,7 @@ const make = Effect.fn("Turns.make")(function* (
     requestId: string,
     callId: string,
     input: Delegation,
+    dependencies: string[] | null,
   ) {
     const threadId = ThreadId.make(id);
     const run = yield* serial(projections.getRun(threadId, RunId.make(requestId)));
@@ -528,13 +612,55 @@ const make = Effect.fn("Turns.make")(function* (
         previous.model !== input.model)
     )
       return { error: "Delegation ID reused." };
-    return yield* peers.delegate(run, thread.title, callId, input, previous, (task) =>
-      serial(
-        Effect.gen(function* () {
-          yield* sink.write({ events: childEvents(task) });
-          yield* changed;
-        }),
-      ),
+    const project = env.PROJECT.getByName(thread.projectId);
+    const files =
+      dependencies && !previous?.completedAt
+        ? yield* Effect.promise(async () =>
+            project.checkout(requestId, callId, dependencies).catch(() => null),
+          )
+        : undefined;
+    if (files === null)
+      return {
+        error: "Could not snapshot this project. Check text, size, and prerequisite conflicts.",
+      };
+    return yield* peers.delegate(
+      run,
+      thread.title,
+      callId,
+      input,
+      previous,
+      files,
+      (task, output) =>
+        serial(
+          Effect.gen(function* () {
+            const edits =
+              dependencies && output
+                ? yield* Effect.promise(async () =>
+                    project.propose(requestId, callId, dependencies, output).catch(() => null),
+                  )
+                : [];
+            if (edits === null || (files && task.status === "completed" && !output)) {
+              const result =
+                "Could not record a safe proposal. Inspect the linked child before retrying.";
+              yield* sink.write({ events: childEvents({ ...task, status: "failed", result }) });
+              yield* changed;
+              return yield* Effect.fail(result);
+            }
+            const result = edits.length
+              ? (task.result ?? "") +
+                "\n\nProposed for review: " +
+                edits.map((edit) => edit.path).join(", ")
+              : undefined;
+            yield* sink.write({
+              events: [
+                ...childEvents(result ? { ...task, result } : task),
+                ...proposalEvents(task, edits),
+              ],
+            });
+            yield* changed;
+            return result;
+          }),
+        ),
     );
   });
   return {

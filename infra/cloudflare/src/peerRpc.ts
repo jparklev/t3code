@@ -16,6 +16,7 @@ export const Target = Schema.Struct({
   environmentId: EnvironmentId,
   label: Schema.String,
   driver: ProviderDriverKind,
+  projectFiles: Schema.optional(Schema.Boolean),
   modelSelection: ModelSelection,
 });
 export type Target = typeof Target.Type;
@@ -26,6 +27,15 @@ export const Delegation = Schema.Struct({
   task: Schema.Trimmed.check(Schema.isMinLength(1), Schema.isMaxLength(16000)),
 });
 export type Delegation = typeof Delegation.Type;
+const Files = Schema.Array(Schema.Struct({ path: Schema.String, text: Schema.String })).check(
+  Schema.isMaxLength(1024),
+);
+export type Files = typeof Files.Type;
+export const Replacements = Schema.Array(
+  Schema.Struct({ path: Schema.String, text: Schema.NullOr(Schema.String) }),
+).check(Schema.isMaxLength(32));
+export type Replacements = typeof Replacements.Type;
+export const Submission = Schema.Struct({ answer: Schema.String, changes: Replacements });
 export const Child = Schema.Struct({ threadId: ThreadId, runId: Schema.NullOr(RunId) });
 export const Outcome = Schema.Struct({
   status: Schema.Literals([
@@ -37,6 +47,7 @@ export const Outcome = Schema.Struct({
     "cancelled",
   ]),
   result: Schema.NullOr(Schema.String),
+  replacements: Schema.optional(Replacements),
 });
 export type Outcome = typeof Outcome.Type;
 const ref = Schema.Struct({ environmentId: EnvironmentId, ...Child.fields });
@@ -45,10 +56,19 @@ export const PeerRpc = RpcGroup.make(
     success: Schema.Struct({ links: Schema.Array(PeerLinkSummary), targets: Schema.Array(Target) }),
   }),
   Rpc.make("launch", {
-    payload: { input: Delegation, requestId: Schema.String, parent: OrchestrationV2DelegatedFrom },
+    payload: {
+      input: Delegation,
+      requestId: Schema.String,
+      parent: OrchestrationV2DelegatedFrom,
+      files: Schema.optional(Files),
+    },
     success: Child,
     error: Schema.String,
   }),
-  Rpc.make("follow", { payload: ref, success: Outcome, error: Schema.String }),
+  Rpc.make("follow", {
+    payload: { ...ref.fields, projectFiles: Schema.optional(Schema.Boolean) },
+    success: Outcome,
+    error: Schema.String,
+  }),
   Rpc.make("stop", { payload: ref, success: Schema.Void, error: Schema.String }),
 ).merge(CloudflarePeerReads);

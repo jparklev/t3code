@@ -1,6 +1,6 @@
 import type { ModelSelection } from "@t3tools/contracts";
 import type { Progress } from "./project.ts";
-import { LiveEvent } from "nanocode-ts/client";
+import { timeline } from "./timeline.ts";
 import { reasoning } from "./models.ts";
 import * as Effect from "effect/Effect";
 import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
@@ -16,6 +16,38 @@ export type Inference =
     }
   | { key: string }
   | { port: number; token: string };
+
+// Ask for public reasoning summaries, as T3's Codex adapter does. Nanocode reports raw reasoning
+// text as a summary, so drop it before it reaches the runtime.
+export function summarize(socket: Contracts.MessageSocket): Contracts.MessageSocket {
+  return {
+    close: socket.close.bind(socket),
+    addEventListener(type, listener) {
+      socket.addEventListener(type, (event) => {
+        if (type !== "message" || typeof event.data !== "string") return listener(event);
+        if (!event.data.includes('"response.reasoning_')) return listener(event);
+        const frame = JSON.parse(event.data);
+        if (frame.type.startsWith("response.reasoning_text.")) return;
+        if (frame.type !== "response.reasoning_summary_part.added" || !frame.summary_index)
+          return listener(event);
+        // Nanocode joins summary parts without a break.
+        const delta = { ...frame, type: "response.reasoning_summary_text.delta", delta: "\n\n" };
+        listener({ data: JSON.stringify(delta) });
+      });
+    },
+    send(message) {
+      if (typeof message === "string") {
+        const frame = JSON.parse(message);
+        if (frame.type === "response.create") {
+          frame.parallel_tool_calls = false;
+          if (frame.reasoning) frame.reasoning.summary = "auto";
+          message = JSON.stringify(frame);
+        }
+      }
+      socket.send(message);
+    },
+  };
+}
 
 function transport(auth: Inference): Contracts.RuntimeOptions {
   if ("key" in auth)
@@ -58,23 +90,7 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
         return {
           status: response.status,
           headers: response.headers,
-          socket:
-            "connect" in auth
-              ? {
-                  addEventListener: socket.addEventListener.bind(socket),
-                  close: socket.close.bind(socket),
-                  send(message) {
-                    if (typeof message === "string") {
-                      const frame = JSON.parse(message);
-                      if (frame.type === "response.create") {
-                        frame.parallel_tool_calls = false;
-                        message = JSON.stringify(frame);
-                      }
-                    }
-                    socket.send(message);
-                  },
-                }
-              : socket,
+          socket: summarize(socket),
           text: () => response.text(),
         };
       },
@@ -104,37 +120,13 @@ export async function runAgent(input: {
           },
         })
       : undefined;
-  let writing: Promise<void> | undefined;
-  let item: unknown;
-  let text = "";
-  // Send the tail of each burst even when the next event is a long-running tool.
-  const flush = async () => {
-    let sent: string;
-    do {
-      await Effect.runPromise(Effect.sleep("350 millis"));
-      sent = text;
-      if (sent) await input.progress({ type: "text", text: sent });
-    } while (sent !== text);
-  };
-  const publish = (events: Contracts.LoggedEvent[]) => {
-    for (const event of events) {
-      if (event.request_id && event.request_id !== input.requestId) continue;
-      const update = LiveEvent.fromLogged(event);
-      if (update?.type !== "text" || typeof update.delta !== "string") continue;
-      if (item !== update.item) {
-        item = update.item;
-        text = "";
-      }
-      const offset = typeof update.offset === "number" ? update.offset : text.length;
-      text = text.slice(0, offset) + update.delta;
-      if (!text || writing) continue;
-      writing = flush()
-        .catch(() => undefined)
-        .finally(() => {
-          writing = undefined;
-        });
-    }
-  };
+  const { publish, flush } = timeline(input.requestId, (rows) =>
+    input.progress({
+      type: "rows",
+      // Only the socket drops raw reasoning.
+      rows: subscription ? rows : rows.filter((row) => row.type !== "reasoning"),
+    }),
+  );
   const runtime = await AgentRuntime.instantiate(codex, input.sql, {
     live: publish,
     published: publish,
@@ -193,6 +185,6 @@ export async function runAgent(input: {
     return ok.message;
   } finally {
     await runtime.dispose();
-    await writing;
+    await flush();
   }
 }

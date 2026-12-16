@@ -37,7 +37,11 @@ Use **Current checkout**, **Full access**, and default interaction mode.
 Luna remains the project default. GPT-6.3 Astra offers Persistent under
 Reasoning. Changing model or reasoning starts a new Nanocode session in
 the same T3 thread with up to 32,000 characters of recent completed dialogue.
-The entire transcript and checkout stay in the Durable Object.
+The Durable Object keeps the transcript and checkout. New turns stream
+commentary, commands, Code Mode cells, tool output and the final reply into
+the T3 timeline. Codex subscription turns request public reasoning summaries.
+Some turns have none. API-key turns omit reasoning. Tool input and output
+are each clipped to 16,000 characters.
 
 ### Scheduled tasks
 
@@ -113,11 +117,38 @@ pnpm run peer https://YOUR-WORKER.workers.dev
 
 The bridge dials out to the Worker. It uses T3's own peer links, limits and
 thread relay. Only Opus 5.5 and Neon High appear, subject to availability.
-Restart the bridge after changing the link inventory. Ask the parent to
-delegate up to four tasks, with dependencies if needed. Nanocode Board records
-claims and outcomes in the project. Each child gets its own native T3 thread
-and empty scratch directory on its selected machine. Include the needed context
-in the task. There is no implicit copy or merge of the parent's files.
+Restart the bridge after changing the link inventory. With just the URL,
+each child starts with an empty scratch folder and the task description.
+
+To share project snapshots, run a bridge on the same host as the target T3
+server. Pass its environment ID and the absolute path to its scratch root
+(default `~/.config/t3-cloudflare/runner/scratch`). Only the named target on
+that bridge receives files. Use a separate link store per bridge.
+
+```sh
+pnpm run peer https://YOUR-WORKER.workers.dev ENVIRONMENT_ID /absolute/path/to/scratch
+```
+
+Try asking the Cloudflare parent to “Delegate two independent proposals for
+the parser in this project. Have a third child review both proposals together.”
+A batch can have up to ten children. Nanocode Board tracks dependencies.
+Project children start from the same snapshot, including uncommitted files.
+A dependent child sees its prerequisites’ proposed edits. Conflicting inputs
+stop that child. No repository clone or build container is needed.
+
+The bridge populates a private T3 scratch folder before sending the prompt.
+It requests a structured answer and replacement files via T3’s
+`t3_submit_output`. A null replacement deletes a file. Direct edits on the
+machine stay there. T3 shows proposed diffs in the parent timeline. Once
+the turn ends, choose **Apply changes** or **Discard** for each child. Apply
+prerequisites first. If any touched file has changed, the whole proposal
+stays pending. Discard it and request a fresh one. Applying does not commit.
+
+Use trusted machines. Scratch copies remain there with the child thread.
+The snapshot includes up to 1,024 UTF-8 files and 512 KiB of JSON, excluding
+`.git`, `.env*`, `node_modules` and `target`. Keep other secrets out of the
+project. Symlinks, ambiguous names and binary files block a snapshot.
+Each proposal is limited to 32 files and 128 KiB including original text.
 
 Open children from the parent timeline. T3 can read a linked child while the
 bridge and its machine are online. A disconnected machine can keep working.

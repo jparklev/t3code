@@ -1,3 +1,4 @@
+import { proposalKey } from "./proposal.ts";
 import {
   CloudflareWsRpcGroup as group,
   DEFAULT_SERVER_SETTINGS,
@@ -166,6 +167,7 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
           cmd.type !== "thread.model-selection.set" &&
           cmd.type !== "thread.settle" &&
           cmd.type !== "thread.unsettle" &&
+          cmd.type !== "runtime-request.respond" &&
           cmd.type !== "thread.visit"
         )
           return yield* Effect.fail("Unsupported command.");
@@ -188,7 +190,49 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
             occurredAt: now,
           };
           let update: OrchestrationV2DomainEvent;
-          if (cmd.type === "thread.settle") {
+          const extra: OrchestrationV2DomainEvent[] = [];
+          if (cmd.type === "runtime-request.respond") {
+            const { decision, requestId } = cmd;
+            const { runtimeRequests, turnItems } = yield* projections.getThreadRecords(threadId, [
+              "runtimeRequests",
+              "turnItems",
+            ]);
+            const request = runtimeRequests.find((r) => r.id === requestId);
+            const item = turnItems.find(
+              (i) => i.type === "approval_request" && i.requestId === requestId,
+            );
+            if (
+              !request ||
+              !item ||
+              request.status !== "pending" ||
+              request.kind !== "file-change" ||
+              requestId !== proposalKey(request.nodeId)
+            )
+              return yield* Effect.fail("Unknown or resolved proposal.");
+            if (decision !== "accept" && decision !== "decline" && decision !== "cancel")
+              return yield* Effect.fail("Apply or discard this proposal.");
+            if (turns.active(thread.projectId))
+              return yield* Effect.fail(
+                "Wait for this project’s turn to finish before reviewing changes.",
+              );
+            const error = yield* Effect.tryPromise({
+              try: async () =>
+                (await turns.open(thread.projectId)).decide(requestId, decision === "accept"),
+              catch: () => "Could not resolve this proposal.",
+            });
+            if (error) return yield* Effect.fail(error);
+            update = {
+              ...event,
+              type: "runtime-request.updated",
+              payload: { ...request, status: "resolved", decision, resolvedAt: now },
+            };
+            extra.push({
+              ...event,
+              id: EventId.make(SecureRandom.uuidV4Unsafe()),
+              type: "turn-item.updated",
+              payload: { ...item, status: "completed", updatedAt: now, completedAt: now },
+            });
+          } else if (cmd.type === "thread.settle") {
             const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
             if (
               cmd.expectedLatestRunId !== undefined &&
@@ -261,7 +305,7 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
             commandType: cmd.type,
             acceptedAt: now,
             effects: [],
-            events: [update],
+            events: [update, ...extra],
           });
           yield* changed;
           return { sequence: receipt.resultSequence };
@@ -651,6 +695,19 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
                   commandId: cmd.commandId,
                   commandType: cmd.type,
                   message: typeof e === "string" ? e : e.message,
+                }),
+            ),
+          ),
+        "orchestration.getTurnItem": ({ threadId, itemId }) =>
+          projections.getTurnItem({ threadId, itemId }).pipe(
+            serial,
+            Effect.map((item) => ({ item })),
+            Effect.mapError(
+              (cause) =>
+                new OrchestrationV2GetThreadProjectionError({
+                  cause,
+                  threadId,
+                  message: "Could not load item.",
                 }),
             ),
           ),

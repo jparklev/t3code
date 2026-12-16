@@ -8,8 +8,11 @@ import { Remote, type Contracts } from "nanocode-ts";
 import type { FileSystem } from "nanocode-ts/bash";
 
 export type File = { path: string; hash: string; data: string };
-async function snapshot(fs: FileSystem.FileSystem) {
-  const files: File[] = [];
+export async function checkout<T>(
+  fs: FileSystem.FileSystem,
+  encode: (path: string, data: Uint8Array) => Promise<T> | T,
+) {
+  const files: T[] = [];
   let bytes = 0;
   const visit = async (dir: string) => {
     for (const name of await fs.list("/workspace/" + dir)) {
@@ -19,22 +22,28 @@ async function snapshot(fs: FileSystem.FileSystem) {
         throw new Error("Too many files or path too long.");
       const absolute = "/workspace/" + path;
       const stat = await fs.lstat?.(absolute);
-      if (!stat || stat.kind === "symlink") throw new Error("Native tests require regular files.");
+      if (!stat || stat.kind === "symlink") throw new Error("Checkouts require regular files.");
       if (stat.kind === "directory") {
         await visit(path + "/");
         continue;
       }
       bytes += stat.size;
-      if (bytes > 2 * 1024 * 1024) throw new Error("Native test checkout exceeds 2 MiB.");
-      const data = NodeBuffer.Buffer.from(await fs.read(absolute));
-      const hash = NodeBuffer.Buffer.from(await crypto.subtle.digest("SHA-256", data)).toString(
-        "hex",
-      );
-      files.push({ path, hash, data: data.toString("base64") });
+      if (bytes > 2 * 1024 * 1024) throw new Error("Checkout exceeds 2 MiB.");
+      files.push(await encode(path, await fs.read(absolute)));
     }
   };
   await visit("");
   return files;
+}
+
+function snapshot(fs: FileSystem.FileSystem) {
+  return checkout(fs, async (path, bytes) => {
+    const data = NodeBuffer.Buffer.from(bytes);
+    const hash = NodeBuffer.Buffer.from(await crypto.subtle.digest("SHA-256", data)).toString(
+      "hex",
+    );
+    return { path, hash, data: data.toString("base64") };
+  });
 }
 
 // "lost" means the connection dropped or timed out after dispatch. Tests change nothing outside

@@ -106,9 +106,15 @@ export class Environment extends DurableObject<Env> {
   async targets() {
     return this.peers.targets();
   }
-  async delegate(threadId: string, runId: string, callId: string, input: Delegation) {
+  async delegate(
+    threadId: string,
+    runId: string,
+    callId: string,
+    input: Delegation,
+    dependencies: string[] | null,
+  ) {
     return this.services.runPromise(
-      Effect.flatMap(Turns, (t) => t.delegate(threadId, runId, callId, input)),
+      Effect.flatMap(Turns, (t) => t.delegate(threadId, runId, callId, input, dependencies)),
     );
   }
   async nativeTest(command: string, files: File[]) {

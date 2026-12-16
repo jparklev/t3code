@@ -3,17 +3,19 @@ import { Board, type Contracts } from "nanocode-ts";
 import { Delegation, type Target } from "./peerRpc.ts";
 
 const Plan = Schema.Struct({
+  workspace: Schema.Literals(["project", "empty"]),
   tasks: Schema.Array(
     Schema.Struct({
       ...Delegation.fields,
       needs: Schema.Array(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
     }),
-  ).check(Schema.isMinLength(1), Schema.isMaxLength(4)),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(10)),
 });
 const isPlan = Schema.is(Plan);
 type Launch = (
   id: string,
   input: Delegation,
+  dependencies: string[] | null,
 ) => Promise<{ status: string; result: string | null } | { error: string }>;
 
 // One board per project. A retry reuses both the Board claim and T3's client request ID.
@@ -26,7 +28,7 @@ export async function coordinate(
   if (!isPlan(input))
     return {
       error:
-        "Expected {tasks:[{machine,model,title,task,needs}]}. Send 1–4 tasks. Copy the exact machine ID and model ID from a target. Use nonempty trimmed strings for title and task, and an array of integers for needs.",
+        'Expected {workspace:"project" or "empty",tasks:[{machine,model,title,task,needs}]}. Send 1–10 tasks. Copy the exact machine ID and model ID from a target. Use nonempty trimmed strings for title and task, and an array of integers for needs.',
     };
   if (
     input.tasks.some(
@@ -51,6 +53,8 @@ export async function coordinate(
     if (!posted.ok) throw new Error("Could not record delegation: " + posted.rejection.kind);
   }
   const jobs: Promise<Board.Outcome>[] = [];
+  const ancestors = (i: number): number[] =>
+    input.tasks[i]!.needs.flatMap((n) => [...ancestors(n), n]);
   const work = async (i: number): Promise<Board.Outcome> => {
     const { needs, ...task } = input.tasks[i]!;
     const dependencies = await Promise.all(needs.map((n) => jobs[n]!));
@@ -70,7 +74,11 @@ export async function coordinate(
     const reply =
       prompt.length > 16000
         ? { error: "Task and prerequisite results exceed 16,000 characters." }
-        : await launch(id(i), { ...task, task: prompt });
+        : await launch(
+            id(i),
+            { ...task, task: prompt },
+            input.workspace === "project" ? Array.from(new Set(ancestors(i)), id) : null,
+          );
     const outcome =
       "error" in reply
         ? { failed: reply.error }
@@ -96,9 +104,11 @@ export function delegation(
   const inventory = targets.map((t) => ({
     machine: t.environmentId,
     label: t.label,
+    projectFiles: !!t.projectFiles,
     model: t.modelSelection.model,
   }));
   const example = {
+    workspace: inventory[0]!.projectFiles ? "project" : "empty",
     tasks: [
       {
         machine: inventory[0]!.machine,
@@ -113,19 +123,23 @@ export function delegation(
     name: "delegate_task",
     effect: "idempotent",
     description:
-      "When requested, delegate one to four tasks to linked T3 machines and wait for the results. Each child gets an isolated empty scratch project. No secrets. Set needs to earlier zero-based task indices or [] for parallel work. Targets: " +
+      "When requested, delegate one to ten tasks to linked T3 machines and wait for the results. Use workspace project for work on this project, only on targets with projectFiles. Each child gets a private text snapshot including uncommitted files and prerequisite edits. Ask children to propose changes via structured output, never to write files. The user can apply or discard each proposal in T3. Do not apply them yourself. Use empty for tasks needing no files. No secrets. Set needs to earlier zero-based task indices or [] for parallel work. Targets: " +
       JSON.stringify(inventory) +
       ". Copy the exact machine and model IDs. Example input: " +
       JSON.stringify(example),
     parameters: {
       type: "object",
       additionalProperties: false,
-      required: ["tasks"],
+      required: ["workspace", "tasks"],
       properties: {
+        workspace: {
+          type: "string",
+          enum: inventory.some((t) => t.projectFiles) ? ["project", "empty"] : ["empty"],
+        },
         tasks: {
           type: "array",
           minItems: 1,
-          maxItems: 4,
+          maxItems: 10,
           items: {
             type: "object",
             additionalProperties: false,
