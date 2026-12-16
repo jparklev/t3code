@@ -33,15 +33,13 @@ if (process.argv[3] === "--codex") {
   console.log("Codex is signed in.");
   process.exit(0);
 }
-const { token } = await admin("/admin/pair");
+const app = process.argv[3] ?? "T3 Code (Nightly)";
+const query = app === "T3 Code (Nightly)" ? "" : "?app=" + encodeURIComponent(app);
+const { token } = await admin("/admin/pair" + query);
 if (!token) throw new Error("Missing pairing token");
 const result = NodeChildProcess.spawnSync(
   "open",
-  [
-    "-a",
-    process.argv[3] ?? "T3 Code (Nightly)",
-    buildPairingAppLink(base.origin + "/#token=" + token),
-  ],
+  ["-a", app, buildPairingAppLink(base.origin + "/#token=" + token)],
   { stdio: "ignore" },
 );
 if (result.status !== 0) throw new Error("Could not open T3 Code.");

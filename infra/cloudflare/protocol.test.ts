@@ -15,6 +15,9 @@ import { codexRelay } from "./codex.ts";
 import { generate } from "./schema.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthAccessTokenType,
+  AuthEnvironmentBootstrapTokenType,
+  AuthTokenExchangeGrantType,
   CommandId,
   EnvironmentId,
   MessageId,
@@ -141,6 +144,56 @@ const answer = Effect.fn("test.answer")(function* (
     return messages.at(-1)?.text ?? "";
   }
 });
+
+it.live(
+  "re-pairing a named desktop preserves Nightly and revokes only the replaced grant and tickets",
+  () =>
+    Effect.gen(function* () {
+      const admin = SecureRandom.uuidV4Unsafe();
+      const { start } = yield* prepare({ T3_ADMIN: admin });
+      const worker = yield* start;
+      const post = (path: string, token: string) =>
+        worker.fetch(path, { method: "POST", headers: { Authorization: "Bearer " + token } });
+      const pair = (suffix: string) =>
+        Effect.promise(async () => {
+          const { token } = (await (await post("/admin/pair" + suffix, admin)).json()) as {
+            token: string;
+          };
+          const body = new URLSearchParams({
+            subject_token: token,
+            subject_token_type: AuthEnvironmentBootstrapTokenType,
+            grant_type: AuthTokenExchangeGrantType,
+            requested_token_type: AuthAccessTokenType,
+          }).toString();
+          const exchange = () => worker.fetch("/oauth/token", { method: "POST", body });
+          const result = await exchange();
+          NodeAssert.equal(result.status, 200);
+          NodeAssert.equal((await exchange()).status, 401);
+          return ((await result.json()) as { access_token: string }).access_token;
+        });
+      const ticket = (token: string) =>
+        Effect.promise(
+          async () =>
+            ((await (await post("/api/auth/websocket-ticket", token)).json()) as { ticket: string })
+              .ticket,
+        );
+      const nightly = yield* pair("");
+      const fork = yield* pair("?app=Fork");
+      const kept = yield* ticket(nightly);
+      const revoked = yield* ticket(fork);
+      const replacement = yield* pair("?app=Fork");
+      yield* connect(worker.port, nightly);
+      yield* connect(worker.port, replacement);
+      NodeAssert.equal(
+        (yield* Effect.promise(() => post("/api/auth/websocket-ticket", fork))).status,
+        401,
+      );
+      // A request without an upgrade reaches the WebSocket handler only after authentication.
+      const check = (value: string) => Effect.promise(() => worker.fetch("/ws?wsTicket=" + value));
+      NodeAssert.equal((yield* check(revoked)).status, 401);
+      NodeAssert.equal((yield* check(kept)).status, 426);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.live(
   live

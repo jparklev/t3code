@@ -49,8 +49,9 @@ the native test image. Both container builds require Docker. The scheduled
 updater replaces only the main Worker.
 
 Pairing opens T3 Code (Nightly) on macOS. Pass a different app name as the
-second argument if needed. Confirm within two minutes. A new pairing replaces
-the previous desktop grant for future connections. Pair again after 30 days.
+second argument if needed. Confirm within two minutes. Pairing again replaces only
+that app’s grant for future connections. Nightly and the fork can stay paired
+at the same time. Pair again after 30 days.
 Use **Cloudflare** when creating a project. The
 desktop and native test process reconnect after the Worker restarts.
 
@@ -410,6 +411,32 @@ It imports working files without Git history. For example, from the checkout:
 ```sh
 git ls-files -z | node /path/to/infra/cloudflare/seed.mjs HTTPS_ORIGIN PROJECT_UUID
 ```
+
+### Keep a Mac adapter running
+
+To start an adapter at login and restart it after a crash, enroll it with
+launchd. Each role is optional and separate. First set up its credential as
+above and stop any copy you started by hand.
+
+```sh
+node launch-agent.mjs install machine https://YOUR-WORKER.workers.dev my-mac
+node launch-agent.mjs install peer https://YOUR-WORKER.workers.dev ENVIRONMENT_ID /absolute/path/to/scratch
+```
+
+The arguments match `pnpm run machine` and `pnpm run peer`. Run install again
+to change them, or after you move the checkout or change Node or Docker. The
+adapter runs from this checkout, so keep it in place. Logs go to
+`~/Library/Logs/t3-cloudflare`. The agent definition holds no credentials.
+
+```sh
+launchctl print gui/$(id -u)/com.t3-cloudflare.machine
+launchctl kickstart -k gui/$(id -u)/com.t3-cloudflare.machine
+node launch-agent.mjs uninstall machine
+```
+
+These show, restart and remove one role. Use `peer` for the bridge. Restarting
+drops a running job. Uninstall keeps credentials, links and logs. The agents run
+only while you are signed in. Docker and the linked T3 server must start on their own.
 
 ## Run the local T3 web app
 

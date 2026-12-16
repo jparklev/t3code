@@ -56,7 +56,7 @@ const digest = async (s: string) => {
 type Grant = { hash: string; expires: number };
 const uuid = SecureRandom.uuidV4Unsafe;
 
-// This private environment has one desktop. Pairing another replaces the grant.
+// The default slot retains existing Nightly pairings. Each named client can re-pair independently.
 export async function hosted(
   request: WorkerRequest,
   storage: DurableObjectStorage,
@@ -72,6 +72,7 @@ export async function hosted(
   const deny = () => new Response(null, { status: 401 });
   const hash = (value: string) => digest(env.T3_ADMIN + ":" + value);
   const kv = storage.kv;
+  const desktops = () => kv.list<Grant>({ prefix: "desktop" });
   if (admin && path === "/admin/codex") {
     const vault = plans(env, account);
     let { codex } = await vault.status();
@@ -83,17 +84,19 @@ export async function hosted(
     return ok(codex.state === "pending" ? codex : { state: codex.state });
   }
   if (admin && path === "/admin/status") {
-    const grant = kv.get<Grant>("desktop");
     return ok({
       machines,
       codex: (await plans(env, account).status()).codex.state === "authenticated",
-      paired: !!grant && grant.expires > now,
+      paired: Array.from(desktops()).some(([, grant]) => grant.expires > now),
       connectedAt: kv.get("connectedAt"),
     });
   }
   if (admin && path === "/admin/pair" && request.method === "POST") {
     const token = uuid();
-    kv.put("pair", { hash: await hash(token), expires: now + 120000 });
+    const app = url.searchParams.get("app");
+    if (app && app.length > 128) return deny();
+    const slot = app ? "desktop:" + app : "desktop";
+    kv.put("pair", { hash: await hash(token), expires: now + 120000, slot });
     return ok({ token });
   }
   if (path === "/oauth/token" && request.method === "POST") {
@@ -109,12 +112,14 @@ export async function hosted(
     const expires = 30 * 86400;
     const grant = { hash: await hash(token), expires: now + expires * 1000 };
     const candidate = await hash(form.get("subject_token") ?? "");
-    const pair = kv.get<Grant>("pair");
+    const pair = kv.get<Grant & { slot?: string }>("pair");
     if (!pair || pair.expires <= now || pair.hash !== candidate) return deny();
     kv.delete("pair");
-    for (const [key] of kv.list({ prefix: "ticket:" })) kv.delete(key);
-    kv.delete("connectedAt");
-    kv.put("desktop", grant);
+    const slot = pair.slot ?? "desktop";
+    for (const [key, ticket] of kv.list<{ slot?: string }>({ prefix: "ticket:" })) {
+      if ((ticket.slot ?? "desktop") === slot) kv.delete(key);
+    }
+    kv.put(slot, grant);
     return ok({
       access_token: token,
       issued_token_type: AuthAccessTokenType,
@@ -128,7 +133,9 @@ export async function hosted(
   const token = ticket || (authorization?.startsWith("Bearer ") && authorization.slice(7));
   if (!token) return deny();
   const candidate = await hash(token);
-  const grant = kv.get<Grant>(ticket ? "ticket:" + candidate : "desktop");
+  const [slot, grant] = ticket
+    ? [undefined, kv.get<Grant>("ticket:" + candidate)]
+    : (Array.from(desktops()).find(([, value]) => value.hash === candidate) ?? []);
   if (!grant || grant.expires <= now || grant.hash !== candidate) return deny();
   if (path === "/api/auth/session")
     return ok({
@@ -145,10 +152,10 @@ export async function hosted(
     const ticket = uuid();
     const expires = Math.min(now + 30000, grant.expires);
     const key = await hash(ticket);
-    if (kv.get<Grant>("desktop")?.hash !== grant.hash) return deny();
+    if (!slot || kv.get<Grant>(slot)?.hash !== grant.hash) return deny();
     for (const [key, grant] of kv.list<Grant>({ prefix: "ticket:" }))
       if (grant.expires <= now) kv.delete(key);
-    kv.put("ticket:" + key, { hash: key, expires });
+    kv.put("ticket:" + key, { hash: key, expires, slot });
     return ok({ ticket, expiresAt: DateTime.formatIso(DateTime.makeUnsafe(expires)) });
   }
   if (path === "/ws" && request.headers.get("upgrade")?.toLowerCase() === "websocket") {
