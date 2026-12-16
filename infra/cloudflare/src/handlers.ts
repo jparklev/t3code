@@ -1,3 +1,4 @@
+import { projectServers } from "./connectors.ts";
 import { proposalKey } from "./proposal.ts";
 import {
   CloudflareWsRpcGroup as group,
@@ -82,7 +83,12 @@ export const makeShellReader = Effect.gen(function* () {
   });
 });
 
-export const handlers = (instances: readonly string[], remote: boolean, linked: boolean) =>
+export const handlers = (
+  instances: readonly string[],
+  remote: boolean,
+  linked: boolean,
+  connectorConfig?: string,
+) =>
   group.toLayer(
     Effect.gen(function* () {
       const sink = yield* EventSinkV2;
@@ -511,6 +517,12 @@ export const handlers = (instances: readonly string[], remote: boolean, linked: 
       };
       return group.of({
         ...turns.peers.reads,
+        "tools.list": Effect.fn("CloudProject.tools")(function* ({ threadId, projectId }) {
+          const thread = threadId ? yield* projections.findThread(threadId) : null;
+          if (threadId && (!thread || thread.lineage.relationshipToParent === "subagent"))
+            return { skills: [], mcpServers: [] };
+          return yield* projectServers(thread?.projectId ?? projectId ?? "", connectorConfig);
+        }, Effect.orDie),
         "orchestration.getArchivedShellSnapshot": () =>
           shell("archive").pipe(
             Effect.map(({ snapshot }) => ({ ...snapshot, threads: snapshot.archivedThreads })),

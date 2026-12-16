@@ -1,3 +1,6 @@
+import { History } from "./history.ts";
+import { fork, merge, type Update } from "./fork.ts";
+import { projectTools, memory } from "./memory.ts";
 import { execute, interrupted, type Assignment, type ChildResult } from "./child.ts";
 import { openRevision, publish } from "./revisions.ts";
 import { applyEdits, changes, proposalKey, validate, type Edit } from "./proposal.ts";
@@ -19,13 +22,14 @@ import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
 
 export type Job = {
+  projectId: string;
   threadId: string;
   requestId: string;
   session: string;
   prompt: string;
   selection: ModelSelection;
 };
-export type Answer = { ok: boolean; text: string };
+export type Answer = { ok: boolean; text: string; conflict?: Edit[] };
 
 // Inference by T3 provider instance. Each configured credential enables one.
 export function inference(env: Env): Record<string, Inference> {
@@ -38,7 +42,14 @@ export function inference(env: Env): Record<string, Inference> {
         : undefined;
   return {
     ...(codex ? { codex } : {}),
-    ...(env.T3_OPUS ? { [cloud.modelSelection.instanceId]: { opus: env.T3_OPUS } } : {}),
+    ...(env.T3_OPUS
+      ? {
+          [cloud.modelSelection.instanceId]: {
+            opus: env.T3_OPUS,
+            ...(env.LOADER ? { loader: env.LOADER } : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -70,8 +81,22 @@ export async function openProject(storage: DurableObjectStorage, env: Env, id: s
   return project;
 }
 
+type Snapshot = { revision: string; git: string; version: number };
+type Running = { threadId: string; base: Snapshot };
+function revisionStore(env: Env, project: string) {
+  const bucket = env.REVISIONS;
+  return Cas.r2(
+    {
+      get: (key) => bucket.get(key),
+      put: (key, data) => bucket.put(key, data, { onlyIf: { etagDoesNotMatch: "*" } }),
+    },
+    { prefix: "v1/" + encodeURIComponent(project) + "/" },
+  );
+}
+export const threadObject = (env: Env, id: string) => env.PROJECT.getByName("thread:" + id);
 const batchKey = (id: string) => "base:" + id.slice(0, id.lastIndexOf(":"));
-// One writer per checkout. The T3 run ID is also Nanocode's durable request ID.
+// One namespace, disjoint IDs. Project UUIDs own checkouts, thread: IDs own
+// their journals and alarms, and child: IDs own one delegated assignment.
 export class Project extends DurableObject<Env> {
   private readonly sql = Sql.create(this.ctx.storage, {
     observe: ({ operation, rows_written }) => {
@@ -82,16 +107,26 @@ export class Project extends DurableObject<Env> {
     },
   });
   private store(project = this.ctx.storage.kv.get<string>("projectId")!) {
-    const bucket = this.env.REVISIONS;
-    return Cas.r2(
-      {
-        get: (key) => bucket.get(key),
-        put: (key, data) => bucket.put(key, data, { onlyIf: { etagDoesNotMatch: "*" } }),
-      },
-      { prefix: "v1/" + encodeURIComponent(project) + "/" },
-    );
+    return revisionStore(this.env, project);
   }
-
+  // Git includes historical and excluded content. It stays in project SQLite.
+  private gitStore(): SqlFileSystem.BlobStore {
+    const fs = SqlFileSystem.create(this.sql, { scope: "git-packs" });
+    return {
+      get: async (key) => fs.read("/" + key.replace("/", "-")),
+      put: async (key, data) => {
+        const path = "/" + key.replace("/", "-");
+        if (!(await fs.stat(path))) await fs.write(path, data);
+      },
+    };
+  }
+  async gitObject(key: string) {
+    return this.gitStore().get(key);
+  }
+  async memory(run: string, input: unknown) {
+    this.assertActive(run);
+    return memory(this.ctx.storage, input);
+  }
   private filesystem() {
     const scope = this.ctx.storage.kv.get<string>("projectId");
     if (!scope) throw new Error("Missing project");
@@ -158,6 +193,11 @@ export class Project extends DurableObject<Env> {
       .then((result) => {
         if (this.controller.signal.aborted) return interrupted;
         kv.put("result", result);
+        if (
+          this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name='t3_overlay'").toArray()
+            .length
+        )
+          this.ctx.storage.sql.exec("DELETE FROM t3_overlay WHERE scope=?", input.threadId);
         return result;
       })
       .finally(() => {
@@ -170,29 +210,138 @@ export class Project extends DurableObject<Env> {
     this.controller.abort();
   }
   private assertActive(run: string) {
-    if (this.ctx.storage.kv.get<Job>("job")?.requestId !== run) throw new Error("Inactive parent.");
+    const running = this.ctx.storage.kv.get<Running>("active:" + run);
+    if (!running) throw new Error("Inactive parent.");
+    return running;
   }
-  // Publish before launching any children. Reuse the same pin on Board recovery.
-  private async pin(run: string, batch: string) {
+  private history() {
+    return new History(
+      this.ctx.storage,
+      this.env.REVISIONS,
+      this.ctx.storage.kv.get<string>("projectId")!,
+      this.store(),
+    );
+  }
+  private idle() {
+    return !Array.from(this.ctx.storage.kv.list({ prefix: "active:" })).length;
+  }
+  // Serialize publication, restore and GC without holding a DO input gate across R2.
+  // The environment already serializes desktop edits and excludes them during turns.
+  private maintenance: Promise<unknown> = Promise.resolve();
+  private exclusive<T>(work: () => Promise<T>) {
+    const next = this.maintenance.then(work);
+    this.maintenance = next.catch(() => {});
+    return next;
+  }
+  async listHistory(run: string) {
+    const { base } = this.assertActive(run);
+    return { base: base.revision, revisions: this.history().list().slice(0, 100) };
+  }
+  async revisions(restore?: { revision: string; expected: string }) {
+    if (!this.ctx.storage.kv.get("initialized")) throw new Error("Unknown project.");
+    return this.exclusive(async () => {
+      try {
+        const history = this.history();
+        if (restore && !this.idle()) return { error: "Wait for active turns to finish." };
+        const current = await this.snapshot();
+        if (restore) {
+          if (current.revision !== restore.expected)
+            return { error: "Project changed. Refresh the revision list." };
+          await history.restore(this.filesystem(), restore.revision);
+          this.ctx.storage.kv.delete("head");
+        }
+        return { current: restore?.revision ?? current.revision, revisions: history.list() };
+      } catch {
+        return { error: "Unable to read or restore this project revision." };
+      }
+    });
+  }
+  // Git cache entries are private to active roots. Only the current pin survives idle time.
+  private async pruneGit() {
+    const head = this.ctx.storage.kv.get<Snapshot>("head");
+    if (!head?.git) return;
+    const index = await this.gitStore().get("revision/" + head.git);
+    if (!index) return;
+    const { packs } = JSON.parse(new TextDecoder().decode(index)) as { packs: { hash: string }[] };
+    const keep = new Set(["revision-" + head.git, ...packs.map((p) => "pack-" + p.hash)]);
+    const fs = SqlFileSystem.create(this.sql, { scope: "git-packs" });
+    for (const name of await fs.list("/")) if (!keep.has(name)) await fs.remove("/" + name);
+  }
+  private async snapshot() {
     const { kv } = this.ctx.storage;
-    const key = "base:" + batch;
-    if (kv.get(key)) return;
     const version = kv.get<number>("revision") ?? 0;
-    const head = kv.get<{ version: number; revision: string }>("head");
-    const revision =
-      head?.version === version ? head.revision : await publish(this.store(), this.filesystem());
+    const head = kv.get<Snapshot>("head");
+    if (head?.version === version && head.git) return head;
+    const fs = this.filesystem();
+    const revision = await publish(this.store(), fs);
+    const git = await publish(this.gitStore(), fs, true);
+    const next = { revision, git, version: kv.get<number>("revision") ?? 0 };
+    this.history().record(revision);
+    if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(now() + 86400000);
+    kv.put("head", next);
+    return next;
+  }
+  async begin(run: string, threadId: string) {
+    return this.exclusive(async () => {
+      const { kv } = this.ctx.storage;
+      const key = "active:" + run;
+      const current = kv.get<Running>(key);
+      if (current) return current.base;
+      const base = await this.snapshot();
+      kv.put(key, { threadId, base });
+      return base;
+    });
+  }
+  async conflict(run: string, edits: Edit[]) {
     this.assertActive(run);
-    if ((kv.get<number>("revision") ?? 0) !== version)
-      throw new Error("Project changed during snapshot.");
-    kv.put("head", { version, revision });
-    kv.put(key, revision);
+    const fs = this.filesystem();
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const rebased: Edit[] = [];
+    for (const { path, after } of edits) {
+      const full = "/workspace/" + path;
+      let dir = "/workspace";
+      for (const part of path.split("/").slice(0, -1)) {
+        dir += "/" + part;
+        const st = await fs.lstat(dir);
+        if (st && st.kind !== "directory") return [];
+      }
+      const stat = await fs.lstat(full);
+      if (stat && stat.kind !== "file") return [];
+      const before = stat ? decoder.decode(await fs.read(full)) : null;
+      if (before !== after) rebased.push({ path, before, after });
+    }
+    if (new TextEncoder().encode(JSON.stringify(rebased)).length > 128 * 1024) return [];
+    await this.saveChildEdits(run, run, rebased);
+    return rebased;
+  }
+  async commit(run: string, updates: Update[]) {
+    this.assertActive(run);
+    const storage = this.ctx.storage;
+    if (!updates.length || storage.kv.get("merged:" + run)) return;
+    await this.exclusive(() =>
+      storage.transaction(async (txn) => {
+        if (await txn.get("merged:" + run)) return;
+        await merge(this.filesystem(), updates);
+        await txn.put("merged:" + run, true);
+      }),
+    );
+  }
+  async release(run: string) {
+    const { kv } = this.ctx.storage;
+    for (const [key] of kv.list({ prefix: "base:delegate:" + run + ":" })) kv.delete(key);
+    kv.delete("batch:" + run);
+    kv.delete("active:" + run);
+    kv.delete("merged:" + run);
   }
   async source(run: string, id: string, needs: string[]) {
-    this.assertActive(run);
+    const { base } = this.assertActive(run);
     const { kv } = this.ctx.storage;
-    const revision = kv.get<string>(batchKey(id));
-    if (!revision) throw new Error("Missing project revision.");
-    return { revision, edits: needs.map((need) => kv.get<Edit[]>(proposalKey(need)) ?? []) };
+    const parent = kv.get<Edit[]>(batchKey(id));
+    if (!parent) throw new Error("Missing project revision.");
+    return {
+      revision: base.revision,
+      edits: [parent, ...needs.map((need) => kv.get<Edit[]>(proposalKey(need)) ?? [])],
+    };
   }
   async saveChildEdits(run: string, id: string, edits: Edit[]) {
     this.assertActive(run);
@@ -242,17 +391,20 @@ export class Project extends DurableObject<Env> {
   }
   // A restarted model can generate a fresh tool ID and reword the whole plan.
   // Finish the outstanding Board batch before accepting another one for this run.
-  private coordinating = false;
-  async delegate(run: string, call: string, input: unknown) {
-    this.assertActive(run);
-    if (this.coordinating)
+  private readonly coordinating = new Set<string>();
+  async delegate(run: string, call: string, input: unknown, edits: Edit[]) {
+    if (this.coordinating.has(run))
       return { error: "A delegation is already running. Group parallel tasks in one call." };
     const { kv } = this.ctx.storage;
-    const { threadId } = kv.get<Job>("job")!;
+    const { threadId } = this.assertActive(run);
     const key = "batch:" + run;
-    const pending = kv.get<{ call: string; input: unknown }>(key) ?? { call, input };
+    const pending = kv.get<{ call: string; input: unknown; edits: Edit[] }>(key) ?? {
+      call,
+      input,
+      edits,
+    };
     kv.put(key, pending);
-    this.coordinating = true;
+    this.coordinating.add(run);
     try {
       const board = await Board.open({
         module: boardModule,
@@ -268,7 +420,9 @@ export class Project extends DurableObject<Env> {
           batch,
           pending.input,
           async (id, task, needs) => host.delegate(threadId, run, id, task, needs),
-          () => this.pin(run, batch),
+          async () => {
+            if (!kv.get("base:" + batch)) kv.put("base:" + batch, pending.edits);
+          },
         );
         kv.delete(key);
         return pending.call === call
@@ -281,8 +435,14 @@ export class Project extends DurableObject<Env> {
         await board.close();
       }
     } finally {
-      this.coordinating = false;
+      this.coordinating.delete(run);
     }
+  }
+  async recover(run: string) {
+    const pending = this.ctx.storage.kv.get<{ call: string; input: unknown; edits: Edit[] }>(
+      "batch:" + run,
+    );
+    if (pending) await this.delegate(run, pending.call, pending.input, pending.edits);
   }
   private driving = false;
   transaction(
@@ -314,24 +474,35 @@ export class Project extends DurableObject<Env> {
   }
   override async alarm() {
     const job = this.ctx.storage.kv.get<Job>("job");
-    if (job) await this.resume(job);
+    if (job) return this.resume(job);
+    if (this.ctx.storage.kv.get("initialized")) {
+      await this.ctx.storage.setAlarm(now() + 86400000);
+      await this.exclusive(async () => {
+        if (this.idle()) {
+          await this.pruneGit();
+          await this.history().collect();
+        }
+      });
+    }
   }
   private async drive(job: Job) {
     const { storage } = this.ctx;
-    const projectId = storage.kv.get<string>("projectId")!;
+    const project = this.env.PROJECT.getByName(job.projectId);
     const attempts = storage.kv.get<number>("attempts") ?? 0;
     storage.kv.put("attempts", attempts + 1);
     const result =
-      attempts >= 4
+      storage.kv.get<Answer>("answer:" + job.requestId) ??
+      (attempts >= 4
         ? { ok: false, text: "Nanocode could not recover this turn after four attempts." }
-        : await this.env.RUNNER.run(projectId, job);
+        : await this.env.RUNNER.run(job));
     if (!result) return;
-    const pending = storage.kv.get<{ call: string; input: unknown }>("batch:" + job.requestId);
-    if (pending && attempts < 4) await this.delegate(job.requestId, pending.call, pending.input);
-    storage.kv.delete("batch:" + job.requestId);
+    storage.kv.put("answer:" + job.requestId, result);
+    if (attempts < 4) await project.recover(job.requestId);
     await this.env.ENVIRONMENT.getByName("default").finish(job.threadId, job.requestId, result);
-    for (const [key] of storage.kv.list({ prefix: "base:delegate:" + job.requestId + ":" }))
-      storage.kv.delete(key);
+    await project.release(job.requestId);
+    storage.kv.delete("answer:" + job.requestId);
+    if (storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name='t3_overlay'").toArray().length)
+      storage.sql.exec("DELETE FROM t3_overlay WHERE scope=?", job.requestId);
     storage.kv.delete("attempts");
     if (storage.kv.get<Job>("job")?.requestId === job.requestId) {
       storage.kv.delete("job");
@@ -347,20 +518,33 @@ export type Progress = { type: "ready" } | { type: "rows"; rows: Row[] };
 // A service binding keeps inference off the scheduler and out of project alarm handlers.
 // Only an active run can access its project's Nanocode journal and workspace.
 export class TurnRunner extends WorkerEntrypoint<Env> {
-  async run(projectId: string, job: Job): Promise<Answer | null> {
+  async run(job: Job): Promise<Answer | null> {
+    const { projectId } = job;
+    const thread = threadObject(this.env, job.threadId);
     const project = this.env.PROJECT.getByName(projectId);
     const sql: Contracts.SqlHost = {
       sole_writer: true,
       value_limit: Sql.valueLimitBytes,
       // Nanocode distinguishes a native Promise from the Workers RPC thenable.
       transaction: async (kind, operation, statements, access) =>
-        project.transaction(job.requestId, kind, operation, statements, access),
+        thread.transaction(job.requestId, kind, operation, statements, access),
     };
-    const shell = await Bash.create({
-      fs: SqlFileSystem.create(sql, { scope: projectId }),
-      cwd: "/workspace",
-      psh,
-    });
+    const base = await project.begin(job.requestId, job.threadId);
+    const snapshot = await openRevision(revisionStore(this.env, projectId), base.revision, []);
+    const git = await openRevision(
+      {
+        get: async (key) => project.gitObject(key),
+        async put() {
+          throw new Error("Read only");
+        },
+      },
+      base.git,
+      [],
+    );
+    const branch = await fork(sql, job.requestId, [...snapshot.files, ...git.files], (path) =>
+      path.startsWith(".git/") ? git.read(path) : snapshot.read(path),
+    );
+    const shell = await Bash.create({ fs: branch.fs, cwd: "/workspace", psh });
     const host = this.env.ENVIRONMENT.getByName("default");
     const auth = inference(this.env)[job.selection.instanceId];
     if (!auth) throw new Error("Missing inference credentials");
@@ -373,9 +557,32 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         )
       : shell.workspace();
     const targets = this.env.T3_PEER || this.env.T3_OPUS ? await host.targets() : [];
-    const delegation = makeDelegation(targets, async (call, input) =>
-      project.delegate(job.requestId, call, input),
-    );
+    const delegate = makeDelegation(targets, async (call, input) => {
+      try {
+        const changes =
+          (input as { workspace?: string })?.workspace === "project" ? await branch.changes() : [];
+        return await project.delegate(job.requestId, call, input, changes);
+      } catch {
+        return {
+          error: "Cannot delegate this snapshot. Check parent edits and the project limits.",
+        };
+      }
+    });
+    const remote: Contracts.HostTool[] = this.env.T3_CONNECTORS
+      ? await host.connectors(projectId)
+      : [];
+    const tools = [...(delegate ? [delegate.tool] : []), ...projectTools, ...remote];
+    const actions: NonNullable<Contracts.RuntimeOptions["tools"]> = {
+      async call(name, input, signal, context) {
+        signal.throwIfAborted();
+        if (context.subagent) return { error: "Root tools only." };
+        if (name === delegate?.tool.name) return delegate.host.call(name, input, signal, context);
+        if (name === "project_history") return project.listHistory(job.requestId);
+        if (name === "project_memory") return project.memory(job.requestId, input);
+        if (remote.some((t) => t.name === name)) return host.callConnector(projectId, name, input);
+        return { error: "Unknown tool." };
+      },
+    };
     try {
       const text = await runAgent({
         ...job,
@@ -383,9 +590,28 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         workspace,
         inference: auth,
         progress,
-        ...(delegation ? { delegation } : {}),
+        delegation: { tools, host: actions },
       });
-      return text === null ? null : { ok: true, text };
+      if (text === null) return null;
+      try {
+        await project.commit(job.requestId, await branch.updates());
+      } catch (error) {
+        const conflict = await branch
+          .changes()
+          .then((edits) => project.conflict(job.requestId, edits))
+          .catch(() => []);
+        return {
+          ok: false,
+          conflict,
+          text:
+            "No files were merged. " +
+            (error instanceof Error ? error.message : "Could not merge into the project.") +
+            (conflict.length
+              ? " Review the proposed text replacements against the latest files. Git metadata is excluded."
+              : ""),
+        };
+      }
+      return { ok: true, text };
     } catch (error) {
       const cause = error instanceof Error ? error.name : "Unknown";
       return {

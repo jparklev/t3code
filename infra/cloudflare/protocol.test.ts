@@ -1,5 +1,5 @@
 import { openRevision, publish } from "./src/revisions.ts";
-import { fork } from "./src/fork.ts";
+import { fork, merge } from "./src/fork.ts";
 import { SqlFileSystem } from "nanocode-ts/bash";
 import { applyEdits, changes, overlay, readTree } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
@@ -605,6 +605,38 @@ it.live(
         ])
           socket.send(JSON.stringify(event));
       };
+      // A second thread in this same project runs independently while the first awaits inference.
+      const sibling = ThreadId.make(SecureRandom.uuidV4Unsafe());
+      yield* client["orchestration.launchThread"]({
+        threadId: sibling,
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        projectId: once.projectId,
+        title: "Sibling",
+        creationSource: "web",
+        modelSelection: once.modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        initialMessage: send(sibling, "Say hello."),
+      });
+      const parallel = yield* Queue.take(requests);
+      NodeAssert.notEqual(parallel.socket, resumed);
+      NodeAssert.ok(
+        yield* Effect.isFailure(
+          client["orchestration.dispatchCommand"](send(sibling, "Already busy")),
+        ),
+      );
+      const writeFrom = (id: string, cmd: string) => ({
+        type: "function_call",
+        id: "fc_" + id,
+        call_id: "call_" + id,
+        name: "exec_command",
+        status: "completed",
+        arguments: JSON.stringify({ cmd }),
+      });
+      respond(parallel.socket, [], [writeFrom("sibling", "echo sister > sibling.txt")]);
+      respond((yield* Queue.take(requests)).socket);
+      NodeAssert.equal(yield* answer(client, sibling, 1), "hello");
       // A project with an outstanding model request must not block another project's alarm.
       const second = yield* taskInput(client, {
         title: "Other project",
@@ -620,13 +652,28 @@ it.live(
         tasks.some((t) => t.id === other.id && t.lastRunStatus === "succeeded"),
       );
       yield* client["scheduledTasks.delete"]({ id: other.id });
-      respond(resumed);
+      respond(
+        resumed,
+        [],
+        [writeFrom("primary", "cat sibling.txt || echo isolated > primary.txt")],
+      );
+      respond((yield* Queue.take(requests)).socket);
       // A one-time task leaves the list once its turn succeeds.
       yield* tasksWhen(client, (tasks) => tasks.length === 0);
       const all = yield* threads(client);
-      const thread = all.find((row) => row.projectId === once.projectId);
+      const thread = all.find((row) => row.projectId === once.projectId && row.id !== sibling);
       NodeAssert.ok(thread);
-      NodeAssert.equal(all.length, 2);
+      NodeAssert.equal(all.length, 3);
+      for (const [relativePath, expected] of [
+        ["sibling.txt", "sister"],
+        ["primary.txt", "isolated"],
+      ] as const) {
+        const read = yield* client["projects.readFile"]({
+          cwd: "/projects/" + once.projectId,
+          relativePath,
+        });
+        NodeAssert.equal(read.contents.trim(), expected);
+      }
       const { runs, messages } = yield* client["orchestration.getThreadProjection"]({
         threadId: thread.id,
       });
@@ -862,11 +909,22 @@ it("forks a large workspace lazily and resumes the same proposal after reopening
     NodeAssert.deepEqual(await child.fs.read("/workspace/dependency"), bytes("from sibling"));
     NodeAssert.deepEqual(reads, ["revision/" + base]);
     await child.fs.write("/workspace/file1099", bytes("mine"));
-    const resumed = await fork(db, "child", [], read);
+    const resumed = await fork(db, "child", files, read);
+    NodeAssert.deepEqual(await resumed.fs.read("/workspace/dependency"), bytes("from sibling"));
+    NodeAssert.deepEqual(
+      await db.transaction("store", "test", [["SELECT count(*) FROM t3_overlay"]], "read"),
+      [[[1]]],
+    );
     NodeAssert.deepEqual(await resumed.changes(), [
       { path: "file1099", before: "x".repeat(1024), after: "mine" },
     ]);
     NodeAssert.equal(reads.length, 2);
+    const sibling = await fork(db, "sibling", files, read);
+    await sibling.fs.write("/workspace/another", bytes("separate"));
+    await merge(fs, await sibling.updates());
+    await NodeAssert.rejects(async () => merge(fs, await resumed.updates()), /Another turn/);
+    NodeAssert.deepEqual(await fs.read("/workspace/another"), bytes("separate"));
+    NodeAssert.deepEqual(await fs.read("/workspace/file1099"), bytes("z".repeat(1024)));
     const latest = await openRevision(store, next, []);
     NodeAssert.deepEqual(await latest.read("file1099"), bytes("z".repeat(1024)));
     await NodeAssert.rejects(() => latest.read(".env"));

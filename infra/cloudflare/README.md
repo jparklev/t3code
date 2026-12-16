@@ -1,9 +1,18 @@
 # T3 and Nanocode on Cloudflare
 
 One environment Durable Object owns T3's event log, projections, schedules and
-desktop connections. Every project has a SQLite Durable Object for its virtual
-Git checkout, files and Nanocode sessions. Each thread has its own conversation.
-Independent projects can run at the same time. One writer owns a checkout at a time.
+desktop connections. Every project owns a SQLite checkout, virtual Git, shared notes,
+and a Nanocode Board. Each root thread gets a separate Durable Object on its first
+turn. It owns its Nanocode journal, alarm and private changes. Different threads
+can work on the same project concurrently. A thread runs one turn at a time.
+
+Each turn starts from a pinned revision. Successful turns merge into the project
+automatically after checking the bytes, modes and parent directories of all touched
+files. Independent edits compose. A stale write fails the whole merge. When the
+text fits the proposal limits, T3 offers a review against the latest files.
+Accepting replaces those files. Failed merges do not transfer Git metadata.
+Root merges are limited to 32 MiB of old and new bytes together. Empty directories,
+timestamps, links, and changes outside the eligible tree and Git are not preserved.
 
 A Worker service runs the agent loop and accesses project storage by RPC. Ordinary
 shell commands and Git stay virtual. Choose Codex or Claude Opus 5.5 for the
@@ -39,8 +48,8 @@ desktop and native test process reconnect after the Worker restarts.
 Use **Current checkout**, **Full access**, and default interaction mode.
 Luna remains the project default. GPT-6.3 Astra offers Persistent under
 Reasoning. With `T3_OPUS` configured, choose **Nanocode · Claude** for
-Opus 5.5, including scheduled work. Opus calls tools directly. Hosted Codex
-can also use JavaScript Code Mode cells. Changing model or reasoning starts
+Opus 5.5, including scheduled work. Hosted Codex and Opus roots use JavaScript
+Code Mode. Children and local environments without Worker Loader call tools directly. Changing model or reasoning starts
 a new Nanocode session in the same T3 thread with up to 32,000 characters
 of recent completed dialogue.
 The Durable Object keeps the transcript and checkout. New turns stream
@@ -50,10 +59,37 @@ Some turns have none. API-key turns omit reasoning. Tool input and output
 are each clipped to 16,000 characters. Older threads may need one more turn
 on their existing provider before the client enables provider switching.
 
-Desktop MCP settings and account credentials stay with their T3 environment.
-The Worker has no general-purpose MCP client. The peer bridge can start and
-follow tasks on authorized machines. Those agents use their own tools and
-permissions. Check those permissions before delegating sensitive work.
+### Project memory and MCP
+
+Ask a root to use `project_memory` to save, read, list or forget a shared note.
+Each project can hold 100 notes of up to 4,096 characters. Edits check the note
+version. A saved note is visible immediately to other roots and scheduled turns,
+even if the writer's later file merge fails. Do not put secrets in notes.
+Children receive only context the root passes to them.
+
+The optional `T3_CONNECTORS` Worker secret is a JSON map of project IDs to grants.
+Use `pnpm exec wrangler secret put T3_CONNECTORS -e hosted` to configure it.
+A grant names either an HTTPS MCP endpoint (optional static `headers`) or a linked
+machine's T3 environment ID. For example,
+
+```json
+{
+  "PROJECT_UUID": {
+    "docs": { "url": "https://example.org/mcp", "tools": ["search"] },
+    "mac": { "t3": "ENVIRONMENT_ID", "tools": ["t3_thread_read"] }
+  }
+}
+```
+
+For linked tools also set `~/.config/t3-cloudflare/tools.json` on the bridge host,
+for example `{"ENVIRONMENT_ID":["t3_thread_read"]}`. Restart older bridges after
+upgrading. The file is reread on each call. This grants access to the named
+tool across the scope of that machine link. Grant it only if that scope is appropriate.
+The Worker checks the project grant and the server's `readOnlyHint` before calling
+any tool. The hint is self-reported. Use trusted servers that keep secrets out of
+results. T3's `tools.list` shows configured grants. Roots see available tools as
+`docs__search`, etc. Removing a grant takes effect without an agent restart.
+There is no automatic import of desktop MCP settings, stdio servers or OAuth tokens.
 
 ### Scheduled tasks
 
@@ -109,7 +145,7 @@ the `t3-cloudflare` Actions environment to that branch. Provision a dedicated
 updater and Wrangler configuration) and `T3_SCHEMA_SHA256` (SHA-256 of the
 deployed schema.json). Stop the laptop poller before enabling this workflow.
 
-The project alarm still owns the schedule. Actions checks for a pending job
+The environment alarm still owns the schedule. Actions checks for a pending job
 hourly at minute 17 UTC or on manual dispatch. GitHub can delay scheduled
 workflows. A failed push, including one that needs permission to change a
 workflow, stops the release before deployment. A failed check is recorded
@@ -138,32 +174,55 @@ No linked machine is required. Remove the secret to disable both uses.
 Keep the secret out of the checkout and deployment logs.
 
 Each child has a separate Durable Object in the project namespace, a Nanocode
-session and a private SQL filesystem. T3 displays its thread and tool activity.
+session and a private copy-on-write filesystem. T3 displays its thread and tool activity.
 The child can edit its virtual files directly. Only proposed text changes
 return. Send follow-ups to the parent. Children cannot delegate again.
 
 #### Shared project revisions
 
-The first project delegation after a checkout change publishes a revision to
-the private `REVISIONS` R2 bucket. The live checkout and virtual Git stay in
-project SQLite. Ordinary chat and empty-workspace delegations skip publication.
+The first root turn or history request after a checkout change publishes a revision
+to the private `REVISIONS` R2 bucket. The live checkout and virtual Git stay in
+project SQLite. Git packs are available only to roots.
 Local Wrangler uses its own emulated bucket.
 
 A revision is the SHA-256 digest of a sorted index of paths, modes, sizes and
 content hashes. The Worker groups adjacent files into packs of up to
 1 MiB or 1,024 files. A larger file gets its own pack. Nanocode’s R2 store writes packs
 before the index, verifies hashes on read, and reuses existing objects within
-each project. Each Board batch pins one revision. Cloud children read packs
-on demand and keep their own changes in SQLite. Linked machines receive a
-bounded text copy from the same revision.
+each project. Nanocode's MemoryFileSystem loads directories and file contents on
+demand. The thread stores a SQL mutation log for recovery, then discards it on
+completion. Each Board batch layers the parent's pending text changes and any
+prerequisite edits over the pinned revision. Each layer must fit the proposal
+limits. Linked machines receive a bounded text copy of the same snapshot.
 
 The listing is limited to 50,000 files and 6 MiB of JSON. Cloud snapshots
 skip symlinks, `.git`, `.env*`, `node_modules` and `target`. Keep secrets out
-of all other files too. Uncommitted files are included. Published revisions
-persist in R2, including after file deletion. There is no automatic garbage
-collection or restore UI. The first publication reads the whole eligible
-tree. Very large trees can exhaust Worker memory or subrequest limits.
+of all other files too. Uncommitted files are included. A new publication reads the eligible tree.
+Very large trees can exhaust Worker memory or subrequest limits.
 Native tests have their own checkout limits.
+
+#### History and restore
+
+Ask the root for `project_history` to see its base and recent revisions. Use the
+owner CLI for a fresh checkpoint or restore. Supply the project UUID from the
+workspace path. The current digest is marked with an asterisk.
+
+```sh
+pnpm run history https://YOUR-WORKER.workers.dev PROJECT_UUID
+pnpm run history https://YOUR-WORKER.workers.dev PROJECT_UUID RESTORE_SHA CURRENT_SHA
+```
+
+Restore requires an idle project and the exact current digest. It checkpoints
+the current files first, verifies all target packs, and atomically replaces
+eligible files, including removing files absent from the target. It refuses more
+than 32 MiB of changed file contents. Use the previous digest to undo. Git, links,
+excluded files, conversations, and notes stay in place. This is file history,
+not a Git reset. A checkpoint can contain uncommitted work.
+
+A daily project alarm runs cleanup when there are no active turns. It retains
+the latest 20 distinct revisions and everything recorded in the last 30 days.
+It protects shared packs and untracked revisions, including those created before
+history tracking. Interrupted uploads and old untracked objects can persist.
 
 #### Linked T3 agents
 
@@ -306,7 +365,7 @@ environment, including model usage. Keep this prototype on loopback.
    running state and command receipt through T3's event sink. The alarm reads the
    persisted run independently of the client socket.
 3. [Nanocode](src/agent.ts) uses the T3 run ID as the request ID and a persistent
-   session per thread. A [project alarm](src/project.ts) retries interrupted turns.
+   session per thread. A [thread alarm](src/project.ts) retries interrupted turns.
    The runner reports provider start, shell commands and partial text. The
    environment records the final answer and terminal run status.
    Subscribers receive updated snapshots. Replaying a command ID returns its receipt.
@@ -319,5 +378,6 @@ Other schema changes need an explicit migration.
 
 Workspace RPCs lock during a turn in that project. Git status omits line counts.
 Some stock controls remain visible for unsupported features, including native
-terminals, worktrees, remote Git and cancellation. Peer connections do not hibernate. Open connections keep the environment
-active. An interrupted tool with external effects may run more than once.
+terminals, worktrees, remote Git and cancellation. Desktop and peer connections keep the environment
+active. The Hand relay supports WebSocket hibernation. The hosted subscription
+relay is shared with Nanocode and used only for Codex inference. An interrupted tool with external effects may run more than once.

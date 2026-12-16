@@ -14,6 +14,7 @@
     "deploy:build": "wrangler deploy -c wrangler.build.jsonc",
     "deploy:hosted": "node schema.ts && wrangler deploy -e hosted --secrets-file \"$HOME/.config/t3-cloudflare/admin.json\"",
     "pair": "node pair.mjs",
+    "history": "node history.mjs",
     "machine": "node machine.mjs",
     "peer": "node peer.ts",
     "updater": "node update.mjs"

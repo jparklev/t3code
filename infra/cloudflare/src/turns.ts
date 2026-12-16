@@ -31,7 +31,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Contracts } from "nanocode-ts";
-import { openProject, type Progress, type Answer } from "./project.ts";
+import { openProject, threadObject, type Progress, type Answer } from "./project.ts";
 import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
@@ -374,7 +374,7 @@ const make = Effect.fn("Turns.make")(function* (
   const changed = SubscriptionRef.update(revision, (n) => n + 1);
   const serial = (yield* Semaphore.make(1)).withPermit;
   const open = (id: string) => openProject(storage, env, id);
-  // The T3 log owns ordering. Each project can have one active writer.
+  // The T3 log owns ordering. Only one active turn per thread. Project merges check touched files.
   const running = () =>
     storage.sql
       .exec<{ thread_id: string; run_id: string; project_id: string }>(
@@ -407,8 +407,8 @@ const make = Effect.fn("Turns.make")(function* (
     const selection = cmd.modelSelection ?? thread.modelSelection;
     if (!supported(instances, { ...thread, modelSelection: selection }))
       return yield* Effect.fail("Select an available model in full-access, default mode.");
-    if (active(thread.projectId))
-      return yield* Effect.fail("This project already has an active turn.");
+    if (running().some((r) => r.thread_id === threadId))
+      return yield* Effect.fail("This thread already has an active turn.");
     if (
       storage.sql
         .exec(
@@ -497,6 +497,7 @@ const make = Effect.fn("Turns.make")(function* (
       );
       if (task.threadMode === "fresh_session") {
         storage.kv.delete("session:" + threadId);
+        storage.kv.delete("thread-session:" + threadId);
         storage.kv.delete("project-session:" + threadId);
       }
       return threadId;
@@ -516,13 +517,15 @@ const make = Effect.fn("Turns.make")(function* (
       yield* changed;
       return;
     }
-    const slot = "project-session:" + threadId;
+    const slot = "thread-session:" + threadId;
     // Nanocode binds the model and effort when creating a session. Keep the T3
     // thread and checkout on a switch, carrying recent dialogue across the boundary.
     const key = run.modelSelection.model + "/" + reasoning(run.modelSelection);
     type Session = { id: string; key: string; since: number; handoff?: string };
     const current = storage.kv.get<Session>(slot);
-    const legacy = storage.kv.get<{ since?: number }>("session:" + threadId);
+    const legacy =
+      storage.kv.get<{ since?: number }>("project-session:" + threadId) ??
+      storage.kv.get<{ since?: number }>("session:" + threadId);
     const session: Session =
       current?.key === key
         ? current
@@ -556,8 +559,9 @@ const make = Effect.fn("Turns.make")(function* (
           prompt;
     }
     yield* Effect.promise(async () => {
-      const project = await open(thread.projectId);
-      await project.start({
+      await open(thread.projectId);
+      await threadObject(env, threadId).start({
+        projectId: thread.projectId,
         threadId,
         requestId: runId,
         session: session.id,
@@ -618,6 +622,16 @@ const make = Effect.fn("Turns.make")(function* (
             moveTurnItemToEnd: TurnItemId.make("item:" + messageId),
             events: [
               ...extra,
+              ...proposalEvents(
+                {
+                  id: NodeId.make(runId),
+                  threadId,
+                  runId,
+                  updatedAt: now,
+                  title: "Unmerged thread changes",
+                },
+                answer.conflict ?? [],
+              ),
               ...providerEvents(run, now, answer.ok ? "completed" : "failed"),
               // A retried model call or a lost runner can leave rows open.
               ...turnItems.flatMap((item): OrchestrationV2DomainEvent[] => {

@@ -3,6 +3,7 @@ import {
   TurnItemId,
   EventId,
   PeerLinkThreadReadError,
+  type EnvironmentId,
   type PeerLinkSummary,
   type PeerLinkThreadInput,
   type OrchestrationV2Subagent,
@@ -85,6 +86,22 @@ export class Peers {
   }
   targets() {
     return Array.from(this.routes.values()).flatMap((r) => r.targets);
+  }
+  private machine(environmentId: EnvironmentId): Effect.Effect<Client, PeerLinkThreadReadError> {
+    const route = this.routes.get(environmentId);
+    return route ? Effect.succeed(route.client) : Effect.fail(unavailable());
+  }
+  tools(environmentId: EnvironmentId, names: readonly string[]) {
+    return this.machine(environmentId).pipe(
+      Effect.flatMap((client) => client.tools({ environmentId, names })),
+      Effect.mapError(() => "The linked T3 machine is unavailable."),
+    );
+  }
+  callTool(environmentId: EnvironmentId, name: string, input: Readonly<Record<string, unknown>>) {
+    return this.machine(environmentId).pipe(
+      Effect.flatMap((client) => client.callTool({ environmentId, name, input })),
+      Effect.mapError(() => "The linked T3 machine could not run the tool."),
+    );
   }
   private read(ref: PeerLinkThreadInput): Effect.Effect<Client, PeerLinkThreadReadError> {
     const route = this.routes.get(ref.environmentId);

@@ -44,14 +44,12 @@ export async function execute(
   const sql = Sql.create(storage);
   let workspace;
   if (task.needs) {
-    // Once seeded, both prerequisite edits and local changes live in child SQLite.
-    const base = kv.get<string>("baseRevision");
-    const { revision, edits } = base
-      ? { revision: base, edits: [] }
-      : await env.PROJECT.getByName(task.projectId).source(task.parentRun, task.id, task.needs);
-    const { files, read } = await openRevision(store, revision, edits);
+    const source =
+      kv.get<{ revision: string; edits: Edit[][] }>("source") ??
+      (await env.PROJECT.getByName(task.projectId).source(task.parentRun, task.id, task.needs));
+    if (!kv.get("source")) kv.put("source", source);
+    const { files, read } = await openRevision(store, source.revision, source.edits);
     workspace = await fork(sql, task.threadId, files, read);
-    if (!base) kv.put("baseRevision", revision);
   }
   const fs = workspace?.fs ?? SqlFileSystem.create(sql, { scope: task.threadId });
   const shell = await Bash.create({ fs, cwd: "/workspace", psh });

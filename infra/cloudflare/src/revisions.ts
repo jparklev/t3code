@@ -19,11 +19,15 @@ async function get(store: Store, kind: "pack" | "revision", hash: string) {
 
 // Group adjacent files so a checkout of many tiny files doesn't require one R2 request per file.
 // The index is the commit point. An interrupted upload can leave only unreferenced packs.
-export async function publish(store: Store, fs: SqlFileSystem.SqlFileSystem) {
+export async function publish(store: Store, fs: SqlFileSystem.SqlFileSystem, gitOnly = false) {
   const index: Index = { links: false, packs: [] };
-  const files = await listing(fs, () => {
-    index.links = true;
-  });
+  const files = await listing(
+    fs,
+    () => {
+      index.links = true;
+    },
+    gitOnly,
+  );
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const stored = new Set<string>();
   for (let i = 0; i < files.length;) {

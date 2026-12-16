@@ -58,6 +58,17 @@ export const Outcome = Schema.Struct({
   replacements: Schema.optional(Replacements),
 });
 export type Outcome = typeof Outcome.Type;
+export const ToolInfo = Schema.Struct({
+  name: Schema.String,
+  description: Schema.String,
+  parameters: Schema.Record(Schema.String, Schema.Unknown),
+});
+export type ToolInfo = typeof ToolInfo.Type;
+export const ToolOutput = Schema.Struct({
+  result: Schema.optionalKey(Schema.String),
+  error: Schema.optionalKey(Schema.String),
+});
+export type ToolOutput = typeof ToolOutput.Type;
 const ref = Schema.Struct({ environmentId: EnvironmentId, ...Child.fields });
 export const PeerRpc = RpcGroup.make(
   Rpc.make("discover", {
@@ -79,4 +90,18 @@ export const PeerRpc = RpcGroup.make(
     error: Schema.String,
   }),
   Rpc.make("stop", { payload: ref, success: Schema.Void, error: Schema.String }),
+  Rpc.make("tools", {
+    payload: { environmentId: EnvironmentId, names: Schema.Array(Schema.String) },
+    success: Schema.Array(ToolInfo),
+    error: Schema.String,
+  }),
+  Rpc.make("callTool", {
+    payload: {
+      environmentId: EnvironmentId,
+      name: Schema.String,
+      input: Schema.Record(Schema.String, Schema.Unknown),
+    },
+    success: ToolOutput,
+    error: Schema.String,
+  }),
 ).merge(CloudflarePeerReads);

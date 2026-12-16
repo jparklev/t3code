@@ -1,7 +1,7 @@
 import * as NodeBuffer from "node:buffer";
-import * as DateTime from "effect/DateTime";
+
 import type { Contracts } from "nanocode-ts";
-import { SqlFileSystem, type FileSystem } from "nanocode-ts/bash";
+import { MemoryFileSystem, FileSystem } from "nanocode-ts/bash";
 import { validate, type Edit } from "./proposal.ts";
 
 // Metadata only. `text` holds a prerequisite's result, which the parent has not applied.
@@ -34,9 +34,13 @@ function checkEdits(edits: Edit[]) {
 }
 
 // One listing per level. SqlFileSystem answers the lstat calls from that listing.
-export async function listing(fs: FileSystem.FileSystem, onLink: (path: string) => void) {
+export async function listing(
+  fs: FileSystem.FileSystem,
+  onLink: (path: string) => void,
+  gitOnly = false,
+) {
   const files: Manifest = [];
-  let dirs = [""];
+  let dirs = [gitOnly ? ".git/" : ""];
   while (dirs.length) {
     const paths = dirs.map((dir) => (root + "/" + dir).slice(0, -1));
     const lists = fs.listMany
@@ -103,124 +107,257 @@ export async function withEdits(
   return result;
 }
 
-// Nanocode stores a file as a source reference until its first write. `scope` is the child's
-// checkout, and `scope:base` stays as seeded, so a retry ignores the manifest it passes.
+// R2 holds the immutable tree. Nanocode faults directories and bytes into memory on
+// demand. Persist only successful mutations so a new isolate can reconstruct the overlay.
 export async function fork(
   sql: Contracts.SqlHost,
   scope: string,
   manifest: Manifest,
   read: (path: string) => Promise<Uint8Array>,
-): Promise<{ fs: FileSystem.FileSystem; changes: () => Promise<Edit[]> }> {
-  const sources = {
-    prime() {},
-    async read(path: string, size: number) {
-      const data = await read(path);
-      if (data.length !== size) throw new Error("Unexpected snapshot size at " + path);
-      return data;
-    },
-  };
-  const baseScope = scope + ":base";
-  const fs = SqlFileSystem.create(sql, {
-    scope,
-    sources,
-    cache: true,
-    cacheMaxBytes: 4 * 1024 * 1024,
-  });
-  const base = SqlFileSystem.create(sql, { scope: baseScope, sources });
-
-  if (!(await base.stat(root))) {
-    const mtime = DateTime.toEpochMillis(DateTime.nowUnsafe());
-    // This plain INSERT fails if another attempt seeded first, which rolls back the whole seed.
-    const seed: Contracts.Statement[] = [
-      [
-        "INSERT INTO nanocode_files (scope, path, parent, kind, data, mtime, mode) VALUES (?, ?, '/', 'directory', NULL, ?, ?)",
-        baseScope,
-        root,
-        mtime,
-        0o755,
-      ],
-    ];
-    const recorder: Contracts.SqlHost = {
-      ...(sql.value_limit === undefined ? {} : { value_limit: sql.value_limit }),
-      transaction(_kind, _operation, statements, access) {
-        if (access !== "schema") seed.push(...statements);
-        return statements.map(() => []);
-      },
-    };
-    // Nanocode takes a sourced file's size from its data, so lend every file a view of one buffer.
-    const blank = new Uint8Array(manifest.reduce((max, { size }) => Math.max(max, size), 0));
-    const files = manifest.map(({ path, size, mode, text }) => ({
-      path: root + "/" + path,
-      mtime,
-      mode,
-      ...(text === undefined
-        ? { data: blank.subarray(0, size), source: path }
-        : { data: encoder.encode(text) }),
-    }));
-    await SqlFileSystem.create(recorder, { scope: baseScope, sources, empty: true }).writeMany(
-      [...directories(manifest)],
-      files,
-    );
-    // Copy the reference rows inside SQLite rather than encoding two trees in JS.
-    seed.push(
-      [
-        "INSERT INTO nanocode_files SELECT ?,path,parent,kind,data,mtime,mode FROM nanocode_files WHERE scope=?",
-        scope,
-        baseScope,
-      ],
-      [
-        "INSERT INTO nanocode_file_sources SELECT ?,path,source,size FROM nanocode_file_sources WHERE scope=?",
-        scope,
-        baseScope,
-      ],
-    );
-    try {
-      await sql.transaction("store", "fork.seed", seed, "write");
-    } catch (error) {
-      if (!(await base.stat(root))) throw error;
+) {
+  const entries = new Map(manifest.map((file) => [root + "/" + file.path, file]));
+  const children = new Map<string, Set<string>>([
+    ["/", new Set(["workspace"])],
+    [root, new Set()],
+  ]);
+  for (let path of entries.keys()) {
+    while (path !== root) {
+      const i = path.lastIndexOf("/");
+      const parent = path.slice(0, i);
+      const names = children.get(parent);
+      if (names) {
+        names.add(path.slice(i + 1));
+        break;
+      }
+      children.set(parent, new Set([path.slice(i + 1)]));
+      path = parent;
     }
   }
-
-  const sourcesOf = async (scope: string) => {
-    const [rows] = await sql.transaction(
-      "store",
-      "fork.sources",
-      [["SELECT path, source FROM nanocode_file_sources WHERE scope = ?", scope]],
-      "read",
-    );
-    return new Map(rows!.map(([path, source]) => [String(path), source]));
+  const refuse = async (path: string): Promise<never> => {
+    throw new FileSystem.FsError("EROFS", path);
   };
-
+  const lower: FileSystem.FileSystem = {
+    async stat(path) {
+      const file = entries.get(path);
+      if (file) return { kind: "file", mode: file.mode, size: file.size, mtime: 0 };
+      return children.has(path) ? { kind: "directory", mode: 0o755, size: 4096, mtime: 0 } : null;
+    },
+    async list(path) {
+      const names = children.get(path);
+      if (!names) throw new FileSystem.FsError("ENOENT", path);
+      return [...names];
+    },
+    async read(path) {
+      const file = entries.get(path);
+      if (!file) throw new FileSystem.FsError("ENOENT", path);
+      const data = file.text === undefined ? await read(file.path) : encoder.encode(file.text);
+      if (data.length !== file.size) throw new Error("Unexpected snapshot size at " + path);
+      return data;
+    },
+    write: refuse,
+    mkdir: refuse,
+    remove: refuse,
+    rename: refuse,
+  };
+  const tree = MemoryFileSystem.create({ lower });
+  type Op =
+    | ["write", string, boolean]
+    | ["rename" | "symlink" | "link", string, string]
+    | ["chmod" | "utimes", string, number]
+    | ["mkdir" | "remove", string];
+  async function apply(op: Op, data?: Uint8Array) {
+    switch (op[0]) {
+      case "write":
+        return tree.write(op[1], data!, op[2]);
+      case "mkdir":
+      case "remove":
+        return tree[op[0]](op[1]);
+      case "chmod":
+      case "utimes":
+        return tree[op[0]](op[1], op[2]);
+      default:
+        return tree[op[0]](op[1], op[2]);
+    }
+  }
+  await sql.transaction(
+    "store",
+    "fork.schema",
+    [
+      [
+        "CREATE TABLE IF NOT EXISTS t3_overlay (scope TEXT, seq INTEGER PRIMARY KEY, op TEXT, data BLOB)",
+      ],
+    ],
+    "schema",
+  );
+  const [rows] = await sql.transaction(
+    "store",
+    "fork.read",
+    [["SELECT op,data FROM t3_overlay WHERE scope=? ORDER BY seq", scope]],
+    "read",
+  );
+  const chunks: Uint8Array[] = [];
+  for (const [op, data] of rows!) {
+    if (data !== null) chunks.push(new Uint8Array(data as ArrayBuffer));
+    if (op !== null) {
+      await apply(
+        JSON.parse(String(op)),
+        chunks.length ? NodeBuffer.Buffer.concat(chunks) : undefined,
+      );
+      chunks.length = 0;
+    }
+  }
+  let failed = false;
+  let writing: Promise<void> = Promise.resolve();
+  function mutate(op: Op, data?: Uint8Array) {
+    const pending = writing.then(() => record(op, data));
+    writing = pending.catch(() => {});
+    return pending;
+  }
+  async function record(op: Op, data?: Uint8Array) {
+    if (failed) throw new Error("Workspace recovery required.");
+    await apply(op, data);
+    const statements: Contracts.Statement[] = [];
+    const chunk = 1024 * 1024;
+    for (let i = 0; ; i += chunk) {
+      const last = !data || i + chunk >= data.length;
+      statements.push([
+        "INSERT INTO t3_overlay(scope,op,data) VALUES(?,?,?)",
+        scope,
+        last ? JSON.stringify(op) : null,
+        data ? new Uint8Array(data.subarray(i, i + chunk)).buffer : null,
+      ]);
+      if (last) break;
+    }
+    try {
+      await sql.transaction("store", "fork.write", statements, "write");
+    } catch (error) {
+      failed = true;
+      throw error;
+    }
+  }
+  const fs: FileSystem.FileSystem = {
+    stat: tree.stat,
+    lstat: tree.lstat,
+    read: tree.read,
+    readlink: tree.readlink,
+    links: tree.links,
+    list: tree.list,
+    write: (path, data, append = false) => mutate(["write", path, append], data),
+    mkdir: (path) => mutate(["mkdir", path]),
+    remove: (path) => mutate(["remove", path]),
+    rename: (a, b) => mutate(["rename", a, b]),
+    symlink: (a, b) => mutate(["symlink", a, b]),
+    link: (a, b) => mutate(["link", a, b]),
+    chmod: (a, b) => mutate(["chmod", a, b]),
+    utimes: (a, b) => mutate(["utimes", a, b]),
+  };
+  const included = (path: string) =>
+    path.startsWith(root + "/") &&
+    !path
+      .slice(root.length + 1)
+      .split("/")
+      .some(excluded);
+  async function updates(proposal = false) {
+    await writing;
+    if (failed) throw new Error("Workspace recovery required.");
+    const delta = await tree.changes();
+    if (delta.links.some(([path]) => (proposal ? included(path) : path.startsWith(root + "/"))))
+      throw new Error("Cannot merge symbolic links.");
+    const paths = new Set([
+      ...delta.removed,
+      ...delta.written.map(([path]) => path),
+      ...delta.modes.map(([path]) => path),
+    ]);
+    const updates: Update[] = [];
+    let total = 0;
+    for (const path of paths) {
+      if (!path.startsWith(root + "/")) continue;
+      if (!included(path)) {
+        if (proposal) continue;
+        if (!path.startsWith(root + "/.git/")) throw new Error("Cannot merge excluded paths.");
+      }
+      const original = entries.get(path);
+      const current = await fs.lstat!(path);
+      if (current && current.kind !== "file")
+        throw new Error("Cannot merge a directory replacement.");
+      if (proposal && current && current.mode !== (original?.mode ?? 0o644))
+        throw new Error("Cannot propose a file mode change.");
+      const before = original ? await lower.read(path) : null;
+      const after = current ? await fs.read(path) : null;
+      if (
+        before &&
+        after &&
+        current?.mode === original?.mode &&
+        NodeBuffer.Buffer.compare(before, after) === 0
+      )
+        continue;
+      total += (before?.length ?? 0) + (after?.length ?? 0);
+      if (proposal && (total > maxEditBytes || updates.length >= maxEdits)) tooLarge();
+      if (total > 32 * 1024 * 1024) throw new Error("Turn changes exceed 32 MiB.");
+      updates.push({
+        path,
+        before,
+        after,
+        mode: current?.mode ?? null,
+        oldMode: original?.mode ?? null,
+      });
+    }
+    return updates;
+  }
   return {
     fs,
+    updates,
     async changes() {
-      const refuse = (path: string) => {
-        throw new Error("Proposals cannot contain links: " + path);
-      };
-      const sizes = async (tree: FileSystem.FileSystem) =>
-        new Map((await listing(tree, refuse)).map((file) => [file.path, file]));
-      const [before, after] = [await sizes(base), await sizes(fs)];
-      const [baseSources, ownSources] = [await sourcesOf(baseScope), await sourcesOf(scope)];
-      const edits: Edit[] = [];
-      for (const path of new Set([...before.keys(), ...after.keys()])) {
-        const full = root + "/" + path;
-        const original = before.get(path),
-          current = after.get(path);
-        if (original && current && original.mode !== current.mode)
-          throw new Error("Cannot propose a file mode change.");
-        const oldSize = original?.size,
-          newSize = current?.size;
-        const source = ownSources.get(full);
-        if (source !== undefined && source === baseSources.get(full)) continue;
-        if (Math.max(oldSize ?? 0, newSize ?? 0) > maxEditBytes && oldSize !== newSize) tooLarge();
-        const old = oldSize === undefined ? null : await base.read(full);
-        const own = newSize === undefined ? null : await fs.read(full);
-        if (old && own && NodeBuffer.Buffer.compare(old, own) === 0) continue;
-        edits.push({ path, before: old && text(path, old), after: own && text(path, own) });
-        if (edits.length > maxEdits) tooLarge();
-      }
+      const edits = (await updates(true)).map(({ path: full, before, after }) => {
+        const path = full.slice(root.length + 1);
+        return { path, before: before && text(path, before), after: after && text(path, after) };
+      });
       checkEdits(edits);
       return edits;
     },
   };
+}
+
+export type Update = {
+  path: string;
+  before: Uint8Array | null;
+  after: Uint8Array | null;
+  mode: number | null;
+  oldMode: number | null;
+};
+
+// Root turns commit as one unit. Reject stale bytes, mode changes and symlink ancestors.
+export async function merge(fs: FileSystem.FileSystem, updates: Update[]) {
+  for (const { path, before, oldMode } of updates) {
+    let parent = path;
+    while ((parent = parent.slice(0, parent.lastIndexOf("/"))) !== root) {
+      if (!parent.startsWith(root + "/")) throw new Error("Invalid checkout path.");
+      const st = await fs.lstat!(parent);
+      if (st && st.kind !== "directory") throw new Error("Unsafe parent " + parent);
+    }
+    const stat = await fs.lstat!(path);
+    if (
+      stat
+        ? stat.kind !== "file" ||
+          !before ||
+          stat.mode !== oldMode ||
+          NodeBuffer.Buffer.compare(before, await fs.read(path)) !== 0
+        : before !== null
+    )
+      throw new Error("Another turn changed " + path + ". No files were merged.");
+  }
+  for (const { path, after, mode } of updates) {
+    if (!after) {
+      await fs.remove(path);
+      continue;
+    }
+    const parts = path.split("/");
+    let parent = root;
+    for (const name of parts.slice(2, -1)) {
+      parent += "/" + name;
+      if (!(await fs.stat(parent))) await fs.mkdir(parent);
+    }
+    await fs.write(path, after);
+    if ((await fs.stat(path))?.mode !== mode) await fs.chmod!(path, mode!);
+  }
 }

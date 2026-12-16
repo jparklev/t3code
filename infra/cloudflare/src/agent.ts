@@ -1,3 +1,4 @@
+import * as NodeBuffer from "node:buffer";
 import type { ModelSelection } from "@t3tools/contracts";
 import type { Progress } from "./project.ts";
 import { timeline } from "./timeline.ts";
@@ -16,7 +17,7 @@ export type Inference =
       connect: () => Promise<Response>;
     }
   | { key: string }
-  | { opus: string; signal?: AbortSignal }
+  | { opus: string; signal?: AbortSignal; loader?: LoaderCells.Env["LOADER"] }
   | { port: number; token: string };
 
 // Ask for public reasoning summaries, as T3's Codex adapter does. Nanocode reports raw reasoning
@@ -116,6 +117,31 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
   };
 }
 
+type ToolHost = NonNullable<Contracts.RuntimeOptions["tools"]>;
+
+// Calls inside a Code Mode cell all carry the cell's call ID, so two plans would share one Board
+// batch. Identify a plan by its content, which also lets a later cell collect its results.
+// Run plans in order, as the project allows one at a time.
+function cellDelegation(host: ToolHost) {
+  let last: Promise<unknown> = Promise.resolve();
+  return {
+    host: {
+      call(name, input, signal, context) {
+        if (name !== "delegate_task") return host.call(name, input, signal, context);
+        const result = last.then(async () => {
+          const bytes = new TextEncoder().encode(JSON.stringify(input));
+          const digest = await crypto.subtle.digest("SHA-256", bytes);
+          const call_id = "plan-" + NodeBuffer.Buffer.from(digest).toString("hex");
+          return host.call(name, input, signal, { ...context, call_id });
+        });
+        last = result.catch(() => {});
+        return result;
+      },
+    } satisfies ToolHost,
+    settled: () => last,
+  };
+}
+
 export async function runAgent(input: {
   sql: Contracts.SqlHost;
   workspace: Contracts.WorkspaceHost;
@@ -125,20 +151,22 @@ export async function runAgent(input: {
   inference: Inference;
   selection: ModelSelection;
   progress: (update: Progress) => Promise<void>;
-  delegation?: { tool: Contracts.HostTool; host: NonNullable<Contracts.RuntimeOptions["tools"]> };
+  delegation?: { tools: Contracts.HostTool[]; host: ToolHost };
 }) {
   const claude = "opus" in input.inference;
   const subscription = !claude && !("key" in input.inference);
-  const cells =
-    "loader" in input.inference
-      ? HostCells.create({
-          evaluate: LoaderCells.create({ loader: input.inference.loader }),
-          workspace: { host: input.workspace, root: "/workspace" },
-          async fetch() {
-            throw new Error("Network access is disabled for code cells.");
-          },
-        })
-      : undefined;
+  const loader = "loader" in input.inference ? input.inference.loader : undefined;
+  const orchestration = loader ? "code_mode" : "direct";
+  const cells = loader
+    ? HostCells.create({
+        evaluate: LoaderCells.create({ loader }),
+        workspace: { host: input.workspace, root: "/workspace" },
+        async fetch() {
+          throw new Error("Network access is disabled for code cells.");
+        },
+      })
+    : undefined;
+  const queue = cells && input.delegation && cellDelegation(input.delegation.host);
   const { publish, flush } = timeline(input.requestId, (rows) =>
     input.progress({
       type: "rows",
@@ -163,26 +191,31 @@ export async function runAgent(input: {
         scope: input.session,
         workspace: "/workspace",
         workspace_tools: "all",
-        codex_orchestration: cells ? "code_mode" : "direct",
+        codex_orchestration: orchestration,
         ...(claude
           ? {
-              claude_orchestration: "direct" as const,
+              claude_orchestration: orchestration,
               // Only a root turn can delegate.
               instructions: input.delegation
-                ? "You are Claude Opus 5.5, a coding agent in a T3 project on Cloudflare. Use the provided filesystem and shell tools in /workspace. Shell commands and Git are virtual."
+                ? "You are Claude Opus 5.5, a coding agent in a T3 project on Cloudflare. Use the provided filesystem and shell tools in /workspace. Shell commands and Git are virtual." +
+                  (queue
+                    ? " Await every delegate_task call before its cell ends. If one reports an unknown outcome, call it again with the same input to collect its results. The same input never starts new tasks in this turn."
+                    : "")
                 : "You are Claude Opus 5.5, a coding agent in a private Nanocode workspace on Cloudflare. Work only on the T3 task. Use the provided filesystem and shell tools in /workspace. Do not delegate, commit or publish. T3 returns a proposal for human review.",
-              code_mode: false,
+              code_mode: !!cells,
+              // Delegated tasks take minutes. The default yields to the model every 10 seconds.
+              ...(cells ? { cell_yield_ms: 600_000 } : {}),
               hands: false,
             }
           : {}),
         host_cells: !!cells,
         subagents: false,
-        ...(input.delegation ? { tools: [input.delegation.tool] } : {}),
+        ...(input.delegation ? { tools: input.delegation.tools } : {}),
         web_search: false,
       },
       {
         workspace: input.workspace,
-        ...(input.delegation ? { tools: input.delegation.host } : {}),
+        ...(input.delegation ? { tools: queue?.host ?? input.delegation.host } : {}),
         ...(cells ? { cells } : {}),
         ...transport(input.inference),
       },
@@ -215,6 +248,8 @@ export async function runAgent(input: {
     return ok.message;
   } finally {
     await runtime.dispose();
+    // A cell can outlive the turn. The project must not finish while its children run.
+    await queue?.settled();
     await flush();
   }
 }

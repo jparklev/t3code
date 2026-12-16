@@ -8,6 +8,8 @@ import { PeerRpc, modelIds, Child, type Target, type Outcome } from "./src/peerR
 import * as Schema from "effect/Schema";
 import { Submission } from "./src/peerRpc.ts";
 import { seed } from "./scratch.ts";
+import { callReadOnly, listReadOnly } from "./src/connectors.ts";
+import { MODE_LIMIT_HEADER } from "../../apps/server/src/mcp/McpInvocationContext.ts";
 import * as Stream from "effect/Stream";
 import * as FileSystem from "effect/FileSystem";
 import * as Console from "effect/Console";
@@ -40,8 +42,20 @@ const isSubmission = Schema.is(Submission);
 const outputSchema = Schema.toJsonSchemaDocument(Submission).schema;
 const localMachine = process.argv[3];
 const scratch = process.argv[4] ?? root + "/runner/scratch";
+// This machine's own grant, { environmentId: [tool names] }. The Worker can only narrow it.
+const decodeShared = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Array(Schema.String))),
+);
 const run = Effect.gen(function* () {
-  const token = (yield* (yield* FileSystem.FileSystem).readFileString(root + "/agent")).trim();
+  const fs = yield* FileSystem.FileSystem;
+  // Read per request, so removing a tool takes effect at once.
+  const shared = (environmentId: string) =>
+    fs.readFileString(root + "/tools.json").pipe(
+      Effect.flatMap(decodeShared),
+      Effect.map((all) => new Map(Object.entries(all)).get(environmentId) ?? []),
+      Effect.orElseSucceed((): readonly string[] => []),
+    );
+  const token = (yield* fs.readFileString(root + "/agent")).trim();
   return yield* runWithPeerLinks(
     { baseDir: Option.some(root + "/peer") },
     (links) =>
@@ -111,6 +125,17 @@ const run = Effect.gen(function* () {
               return yield* Effect.fail("Unexpected T3 checkout.");
             return { cwd: thread.worktreePath, runs };
           });
+          const endpoint = (environmentId: Target["environmentId"]) =>
+            links.resolve(environmentId).pipe(
+              Effect.map(({ url, token }) => ({
+                url: url + "/mcp",
+                headers: {
+                  Authorization: "Bearer " + token,
+                  [MODE_LIMIT_HEADER]: limits.runtimeMode + "/" + limits.interactionMode,
+                },
+              })),
+              Effect.mapError((e) => e.message),
+            );
           const handlers = PeerRpc.toLayer(
             PeerRpc.of({
               discover: () =>
@@ -249,6 +274,16 @@ const run = Effect.gen(function* () {
                     Effect.asVoid,
                     Effect.mapError((e) => e.message),
                   ),
+              tools: Effect.fn("Peer.tools")(function* ({ environmentId, names }) {
+                const allowed = (yield* shared(environmentId)).filter((n) => names.includes(n));
+                if (!allowed.length) return [];
+                return yield* listReadOnly(yield* endpoint(environmentId), allowed);
+              }),
+              callTool: Effect.fn("Peer.callTool")(function* ({ environmentId, name, input }) {
+                if (!(yield* shared(environmentId)).includes(name))
+                  return yield* Effect.fail("This machine does not share that tool.");
+                return yield* callReadOnly(yield* endpoint(environmentId), name, input);
+              }),
               "peerLinks.subscribeThread": relay.subscribe,
               "peerLinks.threadHistoryPage": relay.historyPage,
               "peerLinks.threadItem": relay.item,

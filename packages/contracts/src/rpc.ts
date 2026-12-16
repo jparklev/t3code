@@ -2753,6 +2753,7 @@ export const CloudflarePeerReads = RpcGroup.make(
 );
 
 export const CloudflareWsRpcGroup = RpcGroup.make(
+  WsToolsListRpc,
   WsPeerLinksListRpc,
   WsPeerLinksNamesRpc,
   WsOrchestrationV2GetArchivedShellSnapshotRpc,

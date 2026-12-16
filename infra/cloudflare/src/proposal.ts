@@ -118,7 +118,10 @@ export async function applyEdits(fs: FileSystem.FileSystem, edits: Edit[]) {
   }
 }
 export const proposalKey = (id: string) => "proposal:" + id;
-export function proposalEvents(task: OrchestrationV2Subagent, edits: Edit[]): Event[] {
+export function proposalEvents(
+  task: Pick<OrchestrationV2Subagent, "id" | "threadId" | "runId" | "updatedAt" | "title">,
+  edits: Edit[],
+): Event[] {
   if (!edits.length || !task.runId) return [];
   const { threadId, runId, updatedAt: at } = task;
   const requestId = RuntimeRequestId.make(proposalKey(task.id));
@@ -179,7 +182,10 @@ export function proposalEvents(task: OrchestrationV2Subagent, edits: Edit[]): Ev
         requestId,
         requestKind: "file-change",
         title: task.title,
-        prompt: "Apply changes from “" + task.title + "” to this project?",
+        prompt:
+          String(task.id) === String(runId)
+            ? "A concurrent edit prevented the merge. Replace the current files with the reviewed text?"
+            : "Apply changes from “" + task.title + "” to this project?",
         reason: edits.map((edit) => edit.path).join("\n"),
         options: [
           { decision: "accept", label: "Apply changes" },

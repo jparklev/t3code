@@ -1,3 +1,4 @@
+import { connectors, callConnector } from "./connectors.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
 import { cloud, type Delegation } from "./peerRpc.ts";
@@ -55,6 +56,7 @@ export interface Env extends Partial<Hosted> {
   CLOUD_TEST?: CloudTestNamespace;
   HANDS: DurableObjectNamespace;
   T3_PEER?: string;
+  T3_CONNECTORS?: string;
   T3_OPUS?: string;
   T3_RELEASE?: string;
   T3_MACHINE?: string;
@@ -82,7 +84,7 @@ const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases, pe
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER).pipe(
+    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, env.T3_CONNECTORS).pipe(
       Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
@@ -104,6 +106,12 @@ export class Environment extends DurableObject<Env> {
     this.machine = new Machines(ctx.storage, env.HANDS);
     this.peers = new Peers(ctx.storage);
     this.services = runtime(ctx.storage, env, this.releases, this.peers);
+  }
+  async connectors(projectId: string) {
+    return connectors(projectId, this.env.T3_CONNECTORS, this.peers);
+  }
+  async callConnector(projectId: string, name: string, input: unknown) {
+    return callConnector(projectId, this.env.T3_CONNECTORS, this.peers, name, input);
   }
   async targets() {
     const linked = this.peers.targets().filter((t) => t.environmentId !== cloud.environmentId);
@@ -164,6 +172,44 @@ export class Environment extends DurableObject<Env> {
       return new Response(null, upgrade);
     }
     if (this.env.T3_ADMIN) {
+      const history = path.match(/^\/admin\/projects\/([a-f0-9-]{36})\/revisions$/);
+      if (history) {
+        if (request.headers.get("Authorization") !== "Bearer " + this.env.T3_ADMIN)
+          return new Response(null, { status: 401 });
+        const projectId = history[1]!;
+        if (!this.storage.kv.get("project:" + projectId))
+          return new Response(null, { status: 404 });
+        const project = this.env.PROJECT.getByName(projectId);
+        const result = await this.services.runPromise(
+          Effect.flatMap(Turns, ({ serial, changed, active }) =>
+            serial(
+              Effect.gen(function* () {
+                if (request.method === "GET")
+                  return yield* Effect.promise(async () => project.revisions());
+                if (request.method !== "POST" || active(projectId))
+                  return { error: "Restore requires an idle project." };
+                const body = yield* Effect.promise(() =>
+                  request.json<{ revision: string; expected: string }>().catch(() => null),
+                );
+                if (
+                  !body ||
+                  ![body.revision, body.expected].every(
+                    (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v),
+                  )
+                )
+                  return { error: "Invalid revision." };
+                const answer = yield* Effect.promise(async () => project.revisions(body));
+                if (!answer.error) yield* changed;
+                return answer;
+              }),
+            ),
+          ),
+        );
+        return Response.json(result, {
+          status: result.error ? 409 : 200,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
       if (path === "/admin/update") {
         if (
           request.headers.get("Authorization") !==
