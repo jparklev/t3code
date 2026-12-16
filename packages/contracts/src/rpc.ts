@@ -2746,6 +2746,25 @@ export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthori
   { error: EnvironmentAuthorizationError },
 ) {}
 
+export const CloudflareWsRpcGroup = RpcGroup.make(
+  WsVcsListRefsRpc,
+  WsVcsSwitchRefRpc,
+  WsVcsCreateRefRpc,
+  WsGitRunStackedActionRpc,
+  WsSubscribeServerConfigRpc,
+  WsServerGetConfigRpc,
+  WsServerProbeRpc,
+  WsProjectsListEntriesRpc,
+  WsProjectsCreateNewRpc,
+  WsProjectsReadFileRpc,
+  WsProjectsWriteFileRpc,
+  WsVcsInitRpc,
+  WsOrchestrationV2DispatchCommandRpc,
+  WsOrchestrationV2GetThreadProjectionRpc,
+  WsOrchestrationV2SubscribeShellRpc,
+  WsOrchestrationV2SubscribeThreadRpc,
+);
+
 export const WsRpcGroup = RpcGroup.make(
   WsIssuesListRpc,
   WsIssuesSummariesRpc,

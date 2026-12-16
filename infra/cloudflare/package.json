@@ -1,0 +1,25 @@
+{
+  "name": "@t3tools/cloudflare",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vp test run --config ../../vite.config.ts --dir .",
+    "dev": "node schema.ts && wrangler dev --local --ip 127.0.0.1",
+    "build": "node schema.ts && wrangler deploy --dry-run"
+  },
+  "dependencies": {
+    "@effect/sql-sqlite-do": "catalog:",
+    "@t3tools/contracts": "workspace:*",
+    "effect": "catalog:",
+    "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-c35f0ba/nanocode-ts-c35f0ba.tgz"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:",
+    "@effect/platform-node": "catalog:",
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "@types/ws": "catalog:",
+    "wrangler": "4.151.1",
+    "ws": "catalog:"
+  }
+}
