@@ -100,7 +100,7 @@ function release() {
     ];
   };
   try {
-    run("Clone", root, `git clone --filter=blob:none --branch ${branch} ${fork} .`);
+    run("Clone", root, `git clone --single-branch --no-tags --branch ${branch} ${fork} .`);
     run("Upstream fetch", root, `git fetch --no-tags ${upstream} main`);
     at = " for upstream " + run("Upstream fetch", root, "git rev-parse --short FETCH_HEAD", true);
     run("Merge", root, "git merge --no-edit FETCH_HEAD");
