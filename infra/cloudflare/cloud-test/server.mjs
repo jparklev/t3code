@@ -49,13 +49,23 @@ function chownTree(target) {
     for (const name of NodeFS.readdirSync(target)) chownTree(NodePath.join(target, name));
 }
 
+const CACHE_DIR = NodePath.join(NodeOS.tmpdir(), "t3-cloud-cache");
+const cache = (name) => {
+  const dir = NodePath.join(CACHE_DIR, name);
+  NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (dropPrivileges) {
+    NodeFS.chownSync(CACHE_DIR, NOBODY, NOBODY);
+    NodeFS.chownSync(dir, NOBODY, NOBODY);
+  }
+  return dir;
+};
+
 function runShellJob(command, files, abortSignal, seconds) {
   const runDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cloud-run-"));
   const dir = (name) => NodePath.join(runDir, name);
   const workDir = dir("work");
   try {
-    for (const name of ["work", "home", "tmp", "cargo", "target", "uv-cache"])
-      NodeFS.mkdirSync(dir(name), { mode: 0o700 });
+    for (const name of ["work", "home", "tmp"]) NodeFS.mkdirSync(dir(name), { mode: 0o700 });
     for (const { path, bytes, mode } of files) {
       const dest = NodePath.resolve(workDir, path);
       if (!dest.startsWith(workDir + NodePath.sep))
@@ -74,21 +84,22 @@ function runShellJob(command, files, abortSignal, seconds) {
       let truncated = false;
       let timedOut = false;
       let done = false;
-      const child = NodeChildProcess.spawn("bash", ["-lc", command], {
+      const child = NodeChildProcess.spawn("bash", ["-c", command], {
         cwd: workDir,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
         ...(dropPrivileges ? { uid: NOBODY, gid: NOBODY } : {}),
         env: {
           PATH: "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          RUSTUP_HOME: "/usr/local/rustup",
           HOME: dir("home"),
           TMPDIR: dir("tmp"),
-          CARGO_HOME: dir("cargo"),
-          CARGO_TARGET_DIR: dir("target"),
-          UV_CACHE_DIR: dir("uv-cache"),
-          UV_PYTHON_INSTALL_DIR: NodePath.join(dir("home"), ".local/share/uv/python"),
-          NPM_CONFIG_CACHE: NodePath.join(dir("home"), ".npm"),
-          COREPACK_HOME: NodePath.join(dir("home"), ".corepack"),
+          CARGO_HOME: cache("cargo"),
+          CARGO_TARGET_DIR: cache("target"),
+          UV_CACHE_DIR: cache("uv-cache"),
+          UV_PYTHON_INSTALL_DIR: cache("uv-python"),
+          NPM_CONFIG_CACHE: cache("npm"),
+          COREPACK_HOME: cache("corepack"),
           TERM: "dumb",
         },
       });
