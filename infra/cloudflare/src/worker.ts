@@ -56,6 +56,23 @@ const parseThreadId = Schema.decodeEffect(ThreadId);
 const encodeThread = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot));
 const encodeShell = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ShellSnapshot));
 
+async function bearerMatches(
+  header: string | null,
+  expected: string | undefined,
+): Promise<boolean> {
+  if (!header || !expected) return false;
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(header)),
+    crypto.subtle.digest("SHA-256", enc.encode("Bearer " + expected)),
+  ]);
+  const viewA = new Uint8Array(a);
+  const viewB = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < viewA.length; i++) diff |= viewA[i]! ^ viewB[i]!;
+  return diff === 0;
+}
+
 export interface Env extends Partial<Hosted> {
   ENVIRONMENT: DurableObjectNamespace<Environment>;
   RUNNER: import("@cloudflare/workers-types").Service<TurnRunner>;
@@ -319,12 +336,10 @@ export class Environment extends DurableObject<Env> {
     }
     if (path === "/machine") {
       const authHeader = request.headers.get("Authorization");
-      const authorized =
-        (this.env.T3_MACHINE && authHeader === "Bearer " + this.env.T3_MACHINE) ||
-        (this.env.T3_ADMIN && authHeader === "Bearer " + this.env.T3_ADMIN) ||
-        (!this.env.T3_ADMIN && this.env.T3_TOKEN && authHeader === "Bearer " + this.env.T3_TOKEN);
-      if (!authorized || request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
-        return new Response(null, { status: 401 });
+      const expected = this.env.T3_ADMIN ? this.env.T3_MACHINE : this.env.T3_TOKEN;
+      if (!(await bearerMatches(authHeader, expected))) return new Response(null, { status: 401 });
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+        return new Response(null, { status: 426 });
       return this.machine.attach(request);
     }
     if (this.env.T3_ADMIN) {

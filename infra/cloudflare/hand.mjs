@@ -11,13 +11,15 @@ import WebSocket from "ws";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 const maxFrameBytes = 4 * 1024 * 1024;
-const tokenFile = NodePath.join(NodeOS.homedir(), ".config/t3-cloudflare/machine");
+const home = NodeOS.homedir();
+const tokenFile = NodePath.join(home, ".config/t3-cloudflare/machine");
 const token =
   process.env.T3CODE_HAND_TOKEN?.trim() ||
   (NodeFS.existsSync(tokenFile) ? NodeFS.readFileSync(tokenFile, "utf8").trim() : "");
 const origin = process.argv[2] ?? process.env.T3CODE_HAND_URL;
 const name = process.argv[3] ?? process.env.T3CODE_HAND_NAME ?? NodeOS.hostname();
 const readOnly = process.env.T3CODE_HAND_MODE === "read-only";
+const useBwrap = process.env.T3CODE_HAND_SANDBOX === "bwrap";
 
 if (!origin || !token) throw new Error("Expected Worker origin and hand token.");
 const base = new URL(origin);
@@ -38,6 +40,53 @@ const envRoots = (process.env.T3CODE_HAND_ROOTS ?? "")
   .filter(Boolean);
 const cwd = NodePath.resolve(process.env.T3CODE_HAND_CWD ?? envRoots[0] ?? process.cwd());
 const roots = (envRoots.length ? envRoots : [cwd]).map((r) => real(NodePath.resolve(r)));
+if (useBwrap && roots.some((r) => r === real(home)))
+  throw new Error("Refusing to bind entire HOME under bwrap; list explicit project dirs.");
+
+const safeBaseEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([k]) => !k.startsWith("T3CODE_HAND_")),
+);
+
+function bwrapArgs(workdir, command) {
+  const args = [
+    "--unshare-pid",
+    "--die-with-parent",
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+    "--tmpfs",
+    "/tmp",
+    "--tmpfs",
+    home,
+  ];
+  for (const rel of [
+    ".cargo",
+    ".rustup",
+    ".foundry",
+    ".foundry-zksync",
+    ".local",
+    ".cache",
+    ".elan",
+    ".zksync",
+    ".npm",
+  ]) {
+    const dir = NodePath.join(home, rel);
+    if (NodeFS.existsSync(dir)) args.push("--bind", dir, dir);
+  }
+  const gitconfig = NodePath.join(home, ".gitconfig");
+  if (NodeFS.existsSync(gitconfig)) args.push("--ro-bind", gitconfig, gitconfig);
+  const handShare = NodePath.join(home, ".local/share/t3-cloudflare");
+  if (NodeFS.existsSync(handShare)) args.push("--tmpfs", handShare);
+  for (const root of roots) {
+    if (NodeFS.existsSync(root)) args.push("--bind", root, root);
+  }
+  args.push("--chdir", workdir, "bash", "-lc", command);
+  return args;
+}
 
 function assertAllowed(rawPath) {
   const full = NodePath.resolve(cwd, rawPath);
@@ -79,11 +128,15 @@ const workspace = {
   async run(request, signal) {
     if (readOnly)
       return { stdout: "", stderr: "Hand is in read-only mode.", exit_code: 1, truncated: false };
+    const workdir = assertAllowed(request.cwd || cwd);
     const timeout = Math.min(Math.max(1000, request.timeout_ms ?? 120_000), 900_000);
+    const [bin, args] = useBwrap
+      ? ["bwrap", bwrapArgs(workdir, request.command)]
+      : ["bash", ["-lc", request.command]];
     try {
-      const { stdout, stderr } = await execFile("bash", ["-lc", request.command], {
-        cwd: assertAllowed(request.cwd || cwd),
-        env: { ...process.env, ...request.env },
+      const { stdout, stderr } = await execFile(bin, args, {
+        cwd: workdir,
+        env: { ...safeBaseEnv, ...request.env },
         timeout,
         maxBuffer: 256 * 1024,
         signal,

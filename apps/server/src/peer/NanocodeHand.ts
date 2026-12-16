@@ -18,6 +18,7 @@ const Config = Schema.Struct({
   tokenFile: Schema.optionalKey(Schema.String),
   allowedRoots: Schema.optionalKey(Schema.Array(Schema.String)),
   runtimeMode: Schema.optionalKey(Schema.Literals(["read-only", "full-access"])),
+  sandbox: Schema.optionalKey(Schema.Literals(["bwrap", "none"])),
   handScript: Schema.optionalKey(Schema.String),
 });
 const decodeConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(Config));
@@ -28,6 +29,7 @@ export interface ResolvedHandLaunch {
   readonly token: string;
   readonly allowedRoots: readonly string[];
   readonly runtimeMode: "read-only" | "full-access";
+  readonly sandbox?: "bwrap" | "none" | undefined;
   readonly handScript: string;
 }
 
@@ -85,6 +87,9 @@ export const resolveHandLaunch = Effect.fn("NanocodeHand.resolveHandLaunch")(fun
       env.T3CODE_HAND_MODE === "read-only" || cfg?.runtimeMode === "read-only"
         ? "read-only"
         : "full-access",
+    ...(env.T3CODE_HAND_SANDBOX === "bwrap" || cfg?.sandbox === "bwrap"
+      ? { sandbox: "bwrap" as const }
+      : {}),
     handScript,
   };
 });
@@ -109,6 +114,7 @@ export const layer = Layer.effectDiscard(
                   T3CODE_HAND_ROOTS: launch.allowedRoots.join(","),
                   T3CODE_HAND_CWD: launch.allowedRoots[0]!,
                   T3CODE_HAND_MODE: launch.runtimeMode,
+                  ...(launch.sandbox ? { T3CODE_HAND_SANDBOX: launch.sandbox } : {}),
                 },
                 stdout: "pipe",
                 stderr: "pipe",

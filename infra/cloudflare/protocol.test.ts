@@ -1626,3 +1626,24 @@ it.live(
       NodeAssert.ok(cwd.startsWith("/projects/"));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("restricts /machine strictly to T3_MACHINE in hosted mode", () =>
+  Effect.gen(function* () {
+    const admin = SecureRandom.uuidV4Unsafe();
+    const machine = SecureRandom.uuidV4Unsafe();
+    const { start } = yield* prepare({ T3_ADMIN: admin, T3_MACHINE: machine });
+    const worker = yield* start;
+    const withAdmin = yield* Effect.promise(() =>
+      worker.fetch("/machine?name=lab-1", {
+        headers: { Authorization: "Bearer " + admin },
+      }),
+    );
+    NodeAssert.equal(withAdmin.status, 401);
+    const withMachine = yield* Effect.promise(() =>
+      worker.fetch("/machine?name=lab-1", {
+        headers: { Authorization: "Bearer " + machine },
+      }),
+    );
+    NodeAssert.equal(withMachine.status, 426);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
