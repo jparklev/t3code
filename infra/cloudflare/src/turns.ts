@@ -764,10 +764,9 @@ const make = Effect.fn("Turns.make")(function* (
             .pipe(Effect.andThen(changed)),
         );
       }
-      const runner = env.PROJECT.getByName("child:" + childId);
       const outcome = yield* Effect.tryPromise({
         try: async () =>
-          runner.runChild({
+          env.PROJECT.getByName("child:" + childId).runChild({
             threadId: childId,
             projectId: thread.projectId,
             parentRun: requestId,

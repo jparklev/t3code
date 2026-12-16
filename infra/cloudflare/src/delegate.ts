@@ -24,6 +24,7 @@ export async function coordinate(
   batch: string,
   input: unknown,
   launch: Launch,
+  prepare?: () => Promise<void>,
 ) {
   if (!isPlan(input))
     return {
@@ -39,6 +40,16 @@ export async function coordinate(
       error:
         "Each dependency must be a distinct earlier zero-based task index. Use [] for independent tasks and [0,1] for a third task that needs both.",
     };
+  if (input.workspace === "project" && prepare) {
+    try {
+      await prepare();
+    } catch {
+      return {
+        error:
+          "Could not publish the project revision. Check R2 and the project size. No children started.",
+      };
+    }
+  }
   const id = (i: number) => batch + ":" + i;
   for (const [i, task] of input.tasks.entries()) {
     const posted = await board.post(

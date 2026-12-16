@@ -747,7 +747,9 @@ it("coordinates linked children once, reuses outcomes and blocks dependents on f
     };
     const plan = { workspace: "project", tasks: [task, task, { ...task, needs: [0, 1] }] };
     const launched: string[] = [];
+    let pinned = false;
     const launch = async (id: string, input: { task: string }, needs: string[] | null) => {
+      NodeAssert.ok(pinned);
       launched.push(id);
       if (id.endsWith(":2")) {
         NodeAssert.deepEqual(needs, ["ok:0", "ok:1"]);
@@ -757,7 +759,15 @@ it("coordinates linked children once, reuses outcomes and blocks dependents on f
       if (id === "fail:0") return { error: "offline" };
       return { status: "completed", result: id.endsWith(":0") ? "left" : "right" };
     };
-    const result = await coordinate(board, "ok", plan, launch);
+    const unavailable = await coordinate(board, "blocked", plan, launch, async () => {
+      throw new Error("storage unavailable");
+    });
+    NodeAssert.ok("error" in unavailable);
+    NodeAssert.equal(launched.length, 0);
+    const result = await coordinate(board, "ok", plan, launch, async () => {
+      NodeAssert.equal(pinned, false);
+      pinned = true;
+    });
     NodeAssert.deepEqual(result, [{ done: "left" }, { done: "right" }, { done: "right" }]);
     NodeAssert.deepEqual(await coordinate(board, "ok", plan, launch), result);
     NodeAssert.equal(launched.length, 3);

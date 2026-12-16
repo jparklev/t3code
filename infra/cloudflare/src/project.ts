@@ -169,36 +169,29 @@ export class Project extends DurableObject<Env> {
     this.ctx.storage.kv.put("result", interrupted);
     this.controller.abort();
   }
-  private publishing: { version: number; result: Promise<string> } | undefined;
   private assertActive(run: string) {
     if (this.ctx.storage.kv.get<Job>("job")?.requestId !== run) throw new Error("Inactive parent.");
   }
-  // Pin one immutable revision per Board call, even across evictions. Reuse the
-  // latest published revision across calls while the SQL checkout is unchanged.
+  // Publish before launching any children. Reuse the same pin on Board recovery.
+  private async pin(run: string, batch: string) {
+    const { kv } = this.ctx.storage;
+    const key = "base:" + batch;
+    if (kv.get(key)) return;
+    const version = kv.get<number>("revision") ?? 0;
+    const head = kv.get<{ version: number; revision: string }>("head");
+    const revision =
+      head?.version === version ? head.revision : await publish(this.store(), this.filesystem());
+    this.assertActive(run);
+    if ((kv.get<number>("revision") ?? 0) !== version)
+      throw new Error("Project changed during snapshot.");
+    kv.put("head", { version, revision });
+    kv.put(key, revision);
+  }
   async source(run: string, id: string, needs: string[]) {
     this.assertActive(run);
     const { kv } = this.ctx.storage;
-    const key = batchKey(id);
-    let revision = kv.get<string>(key);
-    if (!revision) {
-      const version = kv.get<number>("revision") ?? 0;
-      const head = kv.get<{ version: number; revision: string }>("head");
-      if (head?.version === version) revision = head.revision;
-      else {
-        if (this.publishing?.version !== version) {
-          const result = publish(this.store(), this.filesystem()).finally(() => {
-            if (this.publishing?.version === version) this.publishing = undefined;
-          });
-          this.publishing = { version, result };
-        }
-        revision = await this.publishing.result;
-        this.assertActive(run);
-        if ((kv.get<number>("revision") ?? 0) !== version)
-          throw new Error("Project changed during snapshot.");
-        kv.put("head", { version, revision });
-      }
-      kv.put(key, revision);
-    }
+    const revision = kv.get<string>(batchKey(id));
+    if (!revision) throw new Error("Missing project revision.");
     return { revision, edits: needs.map((need) => kv.get<Edit[]>(proposalKey(need)) ?? []) };
   }
   async saveChildEdits(run: string, id: string, edits: Edit[]) {
@@ -269,11 +262,13 @@ export class Project extends DurableObject<Env> {
       });
       try {
         const host = this.env.ENVIRONMENT.getByName("default");
+        const batch = "delegate:" + run + ":" + pending.call;
         const result = await coordinate(
           board,
-          "delegate:" + run + ":" + pending.call,
+          batch,
           pending.input,
           async (id, task, needs) => host.delegate(threadId, run, id, task, needs),
+          () => this.pin(run, batch),
         );
         kv.delete(key);
         return pending.call === call
