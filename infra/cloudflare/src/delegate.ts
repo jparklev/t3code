@@ -23,15 +23,19 @@ export async function coordinate(
   input: unknown,
   launch: Launch,
 ) {
+  if (!isPlan(input))
+    return {
+      error:
+        "Expected {tasks:[{machine,model,title,task,needs}]}. Send 1–4 tasks. Copy the exact machine ID and model ID from a target. Use nonempty trimmed strings for title and task, and an array of integers for needs.",
+    };
   if (
-    !isPlan(input) ||
     input.tasks.some(
       ({ needs }, i) => needs.some((n) => n >= i) || new Set(needs).size !== needs.length,
     )
   )
     return {
       error:
-        "Use one to four tasks. Each dependency must be a distinct earlier zero-based task index.",
+        "Each dependency must be a distinct earlier zero-based task index. Use [] for independent tasks and [0,1] for a third task that needs both.",
     };
   const id = (i: number) => batch + ":" + i;
   for (const [i, task] of input.tasks.entries()) {
@@ -94,12 +98,25 @@ export function delegation(
     label: t.label,
     model: t.modelSelection.model,
   }));
+  const example = {
+    tasks: [
+      {
+        machine: inventory[0]!.machine,
+        model: inventory[0]!.model,
+        title: "Review",
+        task: "Review the supplied change.",
+        needs: [],
+      },
+    ],
+  };
   const tool: Contracts.HostTool = {
     name: "delegate_task",
     effect: "idempotent",
     description:
       "When requested, delegate one to four tasks to linked T3 machines and wait for the results. Each child gets an isolated empty scratch project. No secrets. Set needs to earlier zero-based task indices or [] for parallel work. Targets: " +
-      JSON.stringify(inventory),
+      JSON.stringify(inventory) +
+      ". Copy the exact machine and model IDs. Example input: " +
+      JSON.stringify(example),
     parameters: {
       type: "object",
       additionalProperties: false,
