@@ -2747,6 +2747,20 @@ export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthori
 ) {}
 
 export const CloudflareWsRpcGroup = RpcGroup.make(
+  WsOrchestrationV2GetArchivedShellSnapshotRpc,
+  WsOrchestrationV2SubscribePromptSuggestionRpc,
+  WsServerGetProviderRuntimeModeLimitsRpc,
+  WsSubscribeDiscoveredLocalServersRpc,
+  WsScheduledTasksSubscribeRpc,
+  WsSubscribeVcsStatusRpc,
+  WsVcsRefreshStatusRpc,
+  WsServerRefreshProvidersRpc,
+  WsSubscribeProjectClonesRpc,
+  WsServerDiscoverSourceControlRpc,
+  WsServerReportClientActivityRpc,
+  WsSubscribeServerLifecycleRpc,
+  WsOrchestrationV2LaunchThreadRpc,
+  WsProjectsEnsureScratchRpc,
   WsVcsListRefsRpc,
   WsVcsSwitchRefRpc,
   WsVcsCreateRefRpc,

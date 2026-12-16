@@ -5,19 +5,42 @@ Codex agent loop, and a separate virtual filesystem per project. The agent
 edits files and runs shell commands and Git inside the Worker. Model inference
 runs at OpenAI.
 
-## Try a real turn
+## Run the T3 web app
 
 Start in the repository root with the [T3 prerequisites](../../README.md) installed.
 
 ```sh
 vp i
 cd infra/cloudflare
+pnpm run ui
+```
+
+Open the single-use URL printed by the launcher. It grants access to this local
+environment and your signed-in Codex account for inference. Keep it private.
+The browser session lasts eight hours or until you stop the launcher. To return
+later, run `pnpm run start:ui` and use the new link. Rebuild with `pnpm run ui`
+after changing the web app. The UI uses a separate persistent Wrangler environment.
+
+Choose **Start**, then **Add project → New project** or **Start without a project**.
+Keep **Luna**, **Current checkout** and **Full access**. Try asking Nanocode to
+write, run and commit a shell script. Open **Files** in the right panel to inspect
+or edit it. Scratch threads share a scratch workspace. Each named project has
+its own virtual Git repository. The app cannot open folders on your machine.
+
+This runs the unmodified T3 web client and the Worker on one loopback origin.
+It requires a local Codex ChatGPT sign-in. The Node relay below runs automatically.
+
+## Verify the Worker
+
+From `infra/cloudflare`, run
+
+```sh
 pnpm run test
 pnpm run test:codex
 pnpm run build
 ```
 
-- `test` runs offline with no credentials. It checks the T3 connection, subscriptions,
+- `test` runs offline with no credentials. It checks browser pairing, snapshots, the T3 connection, subscriptions,
   workspace isolation, local Git, command receipts, restart recovery and rejection
   of model requests when no provider is configured.
 - `test:codex` uses the local ChatGPT sign-in from `CODEX_HOME/auth.json`
@@ -29,7 +52,7 @@ pnpm run build
   a codeword. See [protocol.test.ts](protocol.test.ts).
 - `build` runs Wrangler in dry-run mode. It does not deploy anything.
 
-## Run a persistent local environment
+## Connect an RPC client without the UI
 
 Create a private `.dev.vars` in this directory with a random `T3_TOKEN`. Run
 `pnpm run dev:codex` for the local Codex subscription path. [The Node relay](codex.ts)
@@ -48,8 +71,9 @@ environment, including model usage. Keep this prototype on loopback.
 ## How a turn runs
 
 1. [The Worker](src/worker.ts) authenticates the connection. [The handlers](src/handlers.ts)
-   accept an idle `thread.create`, followed by a plain text `message.dispatch`
-   in `start_immediately` mode. Select `codex`, `gpt-6-luna`, `full-access` and
+   accept T3's `orchestration.launchThread` with an initial message or an idle
+   `thread.create`. Follow up with plain text `message.dispatch` in
+   `start_immediately` mode. Select `codex`, `gpt-6-luna`, `full-access` and
    `default`. Full access applies to the virtual workspace.
 2. [The turn service](src/turns.ts) arms a DO alarm and commits the user message,
    running state and command receipt through T3's event sink. The alarm reads the
@@ -62,7 +86,8 @@ environment, including model usage. Keep this prototype on loopback.
 and extracts the table definitions at build time. Only fresh databases are supported.
 
 This prototype allows one active turn per environment and locks workspace RPCs
-during a turn. It has no pairing or desktop bootstrap, approval prompts, live token
-streaming, cancellation, native processes, remote Git, machine delegation or
-WebSocket hibernation. Recovery after completed turns is tested. Crash recovery
+during a turn. It reports branch and dirty state but omits line counts. Some stock
+controls are still visible for unsupported features, including desktop pairing,
+automations, native terminals, worktrees, remote Git and cancellation. There is
+no live token streaming, machine delegation or WebSocket hibernation. Recovery after completed turns is tested. Crash recovery
 mid-tool and a deployment on Cloudflare remain unverified.

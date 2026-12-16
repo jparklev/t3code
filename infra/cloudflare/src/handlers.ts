@@ -1,8 +1,8 @@
 import {
   CloudflareWsRpcGroup as group,
   DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  ORCHESTRATION_PROTOCOL_VERSION,
+  OrchestrationV2ThreadLaunchError,
+  MessageId,
   type ServerConfig,
   ProjectListEntriesError,
   GitCommandError,
@@ -20,7 +20,8 @@ import {
   OrchestrationV2GetShellSnapshotError,
   VcsUnsupportedOperationError,
   type OrchestrationV2Command,
-  type ThreadId,
+  type OrchestrationV2DomainEvent,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -28,6 +29,8 @@ import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
+import { auth, environment } from "./browser.ts";
 import { Turns } from "./turns.ts";
 import { model } from "./agent.ts";
 import * as Stream from "effect/Stream";
@@ -52,28 +55,77 @@ function branchArg(name: string) {
   return name;
 }
 
+// The web client only considers a snapshot live after the completion marker.
+const synchronized =
+  (requested?: boolean) =>
+  <A, E>(stream: Stream.Stream<A, E>) =>
+    stream.pipe(
+      Stream.map((item, i) =>
+        requested && !i ? [item, { kind: "synchronized" as const }] : [item],
+      ),
+      Stream.flattenIterable,
+    );
+
+export const makeShellReader = Effect.gen(function* () {
+  const projections = yield* ProjectionStoreV2;
+  const projects = yield* ProjectStoreV2;
+  const events = yield* EventStoreV2;
+  return Effect.fn("CloudProject.snapshot")(function* (location: "active" | "archive" = "active") {
+    return {
+      ...(yield* projections.getShellSnapshot({ location })),
+      projects: yield* projects.listShells(),
+      snapshotSequence: yield* events.latestApplicationSequence,
+    };
+  });
+});
+
 export const handlers = (enabled: boolean) =>
   group.toLayer(
     Effect.gen(function* () {
       const sink = yield* EventSinkV2;
-      const events = yield* EventStoreV2;
       const projects = yield* ProjectStoreV2;
       const projections = yield* ProjectionStoreV2;
       const receipts = yield* CommandReceiptStoreV2;
       const turns = yield* Turns;
       const { revision, changed, serial } = turns;
-      const create = Effect.fn("CloudProject.create")(function* (name: string) {
+      const create = Effect.fn("CloudProject.create")(function* (name: string, scratch = false) {
         const now = yield* DateTime.now;
         const projectId = ProjectId.make(SecureRandom.uuidV4Unsafe());
-        const workspaceRoot = "/projects/" + projectId;
+        const workspaceRoot = scratch ? "/projects/scratch" : "/projects/" + projectId;
+        if (scratch) {
+          const prior = yield* projects.findActiveByWorkspaceRoot(workspaceRoot);
+          if (Option.isSome(prior)) return { projectId: prior.value.projectId, workspaceRoot };
+        }
         const commandId = CommandId.make(SecureRandom.uuidV4Unsafe());
         const planned = planProjectCommand({
-          command: { type: "project.create", commandId, projectId, title: name, workspaceRoot },
+          command: {
+            type: "project.create",
+            commandId,
+            projectId,
+            title: name,
+            workspaceRoot,
+            ...(enabled
+              ? { defaultModelSelection: { instanceId: ProviderInstanceId.make("codex"), model } }
+              : {}),
+          },
           state: { project: undefined, workspaceOwner: undefined },
           now,
           eventId: EventId.make(SecureRandom.uuidV4Unsafe()),
         });
         if (Result.isFailure(planned)) return yield* planned.failure;
+        yield* virtualIO(async () => {
+          const sh = await turns.open(projectId);
+          if ((await sh.exec("git init")).exitCode !== 0)
+            throw new Error("Git initialization failed.");
+        }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestrationDispatchCommandError({
+                cause,
+                message: "Unable to initialize virtual Git.",
+              }),
+          ),
+        );
         yield* sink.commitProjectCommand({
           commandId,
           projectId,
@@ -85,7 +137,11 @@ export const handlers = (enabled: boolean) =>
         return { projectId, workspaceRoot };
       });
       const dispatch = Effect.fn("CloudThread.dispatch")(function* (cmd: OrchestrationV2Command) {
-        if (cmd.type !== "thread.create" && cmd.type !== "message.dispatch")
+        if (
+          cmd.type !== "thread.create" &&
+          cmd.type !== "message.dispatch" &&
+          cmd.type !== "thread.visit"
+        )
           return yield* Effect.fail("Unsupported command.");
         const prior = yield* receipts.getByCommandId(cmd.commandId);
         if (Option.isSome(prior)) {
@@ -93,10 +149,43 @@ export const handlers = (enabled: boolean) =>
             return yield* Effect.fail("Command ID already used.");
           return { sequence: prior.value.resultSequence };
         }
+        if (cmd.type === "thread.visit") {
+          const { threadId, commandId } = cmd;
+          const thread = yield* projections.findThread(threadId);
+          if (!thread) return yield* Effect.fail("Unknown thread.");
+          const now = yield* DateTime.now;
+          const visited = DateTime.makeUnsafe(cmd.visitedAt);
+          const lastVisitedAt =
+            thread.lastVisitedAt &&
+            DateTime.toEpochMillis(thread.lastVisitedAt) > DateTime.toEpochMillis(visited)
+              ? thread.lastVisitedAt
+              : visited;
+          const opens = cmd.opened
+            ? recordThreadOpen(thread.opens ?? null, DateTime.toEpochMillis(now), cmd.searchQuery)
+            : null;
+          const { receipt } = yield* sink.commitCommand({
+            threadId,
+            commandId,
+            commandType: cmd.type,
+            acceptedAt: now,
+            effects: [],
+            events: [
+              {
+                id: EventId.make(SecureRandom.uuidV4Unsafe()),
+                type: "thread.visit-recorded",
+                threadId,
+                occurredAt: now,
+                payload: { lastVisitedAt, ...(opens ? { opens } : {}) },
+              },
+            ],
+          });
+          yield* changed;
+          return { sequence: receipt.resultSequence };
+        }
         if (cmd.type === "message.dispatch") return yield* turns.dispatch(cmd);
         if (
           cmd.worktreePath ||
-          cmd.initialMessage ||
+          cmd.initialMessage?.workspaceStrategy ||
           cmd.titleRenamed ||
           cmd.group ||
           cmd.toolOverrides ||
@@ -105,7 +194,7 @@ export const handlers = (enabled: boolean) =>
           cmd.workflowRun ||
           cmd.delegatedFrom
         )
-          return yield* Effect.fail("Only idle thread creation is supported.");
+          return yield* Effect.fail("Only root workspace threads are supported.");
         const {
           threadId,
           commandId,
@@ -123,47 +212,59 @@ export const handlers = (enabled: boolean) =>
         if (yield* projections.findThread(threadId))
           return yield* Effect.fail("Thread already exists.");
         const now = yield* DateTime.now;
+        const creation: Extract<OrchestrationV2DomainEvent, { type: "thread.created" }> = {
+          id: EventId.make(SecureRandom.uuidV4Unsafe()),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: threadId,
+            projectId,
+            title,
+            createdBy,
+            creationSource,
+            providerInstanceId: modelSelection.instanceId,
+            modelSelection,
+            runtimeMode,
+            interactionMode,
+            branch,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: threadId,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            deletedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+          },
+        };
+        if (cmd.initialMessage)
+          return yield* turns.dispatch(
+            {
+              ...cmd.initialMessage,
+              type: "message.dispatch",
+              threadId,
+              commandId,
+              createdBy,
+              creationSource,
+              dispatchMode: { type: "start_immediately" },
+            },
+            creation,
+          );
         const { receipt } = yield* sink.commitCommand({
           threadId,
           commandId,
           commandType: cmd.type,
           acceptedAt: now,
           effects: [],
-          events: [
-            {
-              id: EventId.make(SecureRandom.uuidV4Unsafe()),
-              type: "thread.created",
-              threadId,
-              occurredAt: now,
-              payload: {
-                id: threadId,
-                projectId,
-                title,
-                createdBy,
-                creationSource,
-                providerInstanceId: modelSelection.instanceId,
-                modelSelection,
-                runtimeMode,
-                interactionMode,
-                branch,
-                worktreePath: null,
-                activeProviderThreadId: null,
-                lineage: {
-                  rootThreadId: threadId,
-                  parentThreadId: null,
-                  relationshipToParent: null,
-                },
-                forkedFrom: null,
-                createdAt: now,
-                updatedAt: now,
-                archivedAt: null,
-                deletedAt: null,
-                settledOverride: null,
-                settledAt: null,
-                lastVisitedAt: null,
-              },
-            },
-          ],
+          events: [creation],
         });
         yield* changed;
         return { sequence: receipt.resultSequence };
@@ -179,27 +280,19 @@ export const handlers = (enabled: boolean) =>
               }),
           ),
         );
-      const shell = Effect.gen(function* () {
-        const threads = yield* projections.getShellSnapshot();
-        const projectsList = yield* projects.listShells();
-        return {
-          kind: "snapshot" as const,
-          snapshot: {
-            ...threads,
-            projects: projectsList,
-            snapshotSequence: yield* events.latestApplicationSequence,
-          },
-        };
-      }).pipe(
-        serial,
-        Effect.mapError(
-          (cause) =>
-            new OrchestrationV2GetShellSnapshotError({
-              cause,
-              message: "Could not load workspace.",
-            }),
-        ),
-      );
+      const readShell = yield* makeShellReader;
+      const shell = (location: "active" | "archive") =>
+        readShell(location).pipe(
+          Effect.map((snapshot) => ({ kind: "snapshot" as const, snapshot })),
+          serial,
+          Effect.mapError(
+            (cause) =>
+              new OrchestrationV2GetShellSnapshotError({
+                cause,
+                message: "Could not load workspace.",
+              }),
+          ),
+        );
       const workspace = Effect.fn("CloudProject.workspace")(function* (
         cwd: string,
         relativePath?: string,
@@ -230,6 +323,9 @@ export const handlers = (enabled: boolean) =>
               }),
             ),
           ),
+          Effect.tap(() =>
+            operation === "status" || operation === "listRefs" ? Effect.void : changed,
+          ),
           serial,
           Effect.mapError(
             (cause) =>
@@ -242,22 +338,33 @@ export const handlers = (enabled: boolean) =>
               }),
           ),
         );
+      // Virtual Git reports porcelain status, but has no numstat or remote tracking.
+      const status = (cwd: string) =>
+        git(cwd, "status", async (exec) => {
+          const refName = await exec("branch --show-current");
+          const files = (await exec("status --porcelain")).split("\n").filter(Boolean);
+          return {
+            isRepo: true,
+            refName: refName || null,
+            isDefaultRef: refName === "main",
+            hasPrimaryRemote: false,
+            hasWorkingTreeChanges: files.length > 0,
+            workingTree: {
+              rootPath: cwd,
+              files: [],
+              fileCount: files.length,
+              filesOmitted: true,
+              insertions: 0,
+              deletions: 0,
+            },
+          };
+        });
       const config: ServerConfig = {
-        environment: {
-          environmentId: EnvironmentId.make("cloudflare"),
-          label: "Cloudflare",
-          platform: { os: "unknown", arch: "other" },
-          serverVersion: "0.1.16-cloudflare",
-          orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
-          capabilities: { repositoryIdentity: false, connectionProbe: true },
-        },
-        auth: {
-          policy: "remote-reachable",
-          bootstrapMethods: [],
-          sessionMethods: ["bearer-access-token"],
-          sessionCookieName: "t3-cloudflare",
-        },
+        environment,
+        auth,
         cwd: "/projects",
+        newProjectsRoot: "/projects",
+        scratchWorkspaceRoot: "/projects/scratch",
         keybindingsConfigPath: "/keybindings.json",
         keybindings: [],
         issues: [],
@@ -300,6 +407,139 @@ export const handlers = (enabled: boolean) =>
         settings: DEFAULT_SERVER_SETTINGS,
       };
       return group.of({
+        "orchestration.getArchivedShellSnapshot": () =>
+          shell("archive").pipe(
+            Effect.map(({ snapshot }) => ({ ...snapshot, threads: snapshot.archivedThreads })),
+          ),
+        "orchestration.subscribePromptSuggestion": () =>
+          Stream.concat(Stream.succeed(null), Stream.never),
+        "scheduledTasks.subscribe": () =>
+          Stream.concat(Stream.succeed({ tasks: [] }), Stream.never),
+        subscribeDiscoveredLocalServers: () =>
+          Stream.concat(
+            Stream.succeed({ servers: [], scannedAt: DateTime.formatIso(DateTime.nowUnsafe()) }),
+            Stream.never,
+          ),
+        "server.getProviderRuntimeModeLimits": () => Effect.succeed({ limits: [] }),
+        subscribeVcsStatus: ({ cwd }) =>
+          SubscriptionRef.changes(revision).pipe(
+            Stream.filter(() => !turns.active()),
+            Stream.mapEffect(() => status(cwd)),
+            Stream.map((local) => ({ _tag: "snapshot" as const, local, remote: null })),
+          ),
+        "vcs.refreshStatus": ({ cwd }) =>
+          status(cwd).pipe(
+            Effect.map((local) => ({
+              ...local,
+              hasUpstream: false,
+              aheadCount: 0,
+              behindCount: 0,
+              pr: null,
+            })),
+          ),
+        "server.refreshProviders": () => Effect.succeed({ providers: config.providers }),
+        subscribeProjectClones: () => Stream.concat(Stream.succeed([]), Stream.never),
+        "server.discoverSourceControl": () =>
+          Effect.succeed({
+            versionControlSystems: [
+              {
+                kind: "git",
+                label: "Git",
+                implemented: true,
+                status: "available",
+                version: Option.none(),
+                detail: Option.some("Virtual Git"),
+                installHint: "Bundled with Nanocode",
+              },
+            ],
+            sourceControlProviders: [],
+          }),
+        "server.reportClientActivity": () => Effect.void,
+        subscribeServerLifecycle: () =>
+          Stream.concat(
+            Stream.fromIterable([
+              {
+                version: 1,
+                sequence: 1,
+                type: "welcome",
+                payload: {
+                  environment,
+                  cwd: config.cwd,
+                  projectName: environment.label,
+                  bootstrapStatus: "complete",
+                },
+              },
+              {
+                version: 1,
+                sequence: 2,
+                type: "ready",
+                payload: { environment, at: DateTime.formatIso(DateTime.nowUnsafe()) },
+              },
+            ] as const),
+            Stream.never,
+          ),
+        "projects.ensureScratch": () =>
+          create("Scratch", true).pipe(
+            serial,
+            Effect.map(({ projectId }) => ({ projectId })),
+            Effect.mapError(
+              (cause) => new OrchestrationDispatchCommandError({ cause, message: cause.message }),
+            ),
+          ),
+        "orchestration.launchThread": Effect.fn("CloudThread.launch")(
+          function* (input) {
+            if (input.workspaceStrategy.type !== "root" || input.reuseExistingThread || input.group)
+              return yield* Effect.fail("Only new root workspace threads are supported.");
+            const {
+              projectId,
+              commandId,
+              title,
+              modelSelection,
+              runtimeMode,
+              interactionMode,
+              initialMessage,
+            } = input;
+            const threadId = input.threadId ?? ThreadId.make(commandId);
+            const { sequence } = yield* dispatch({
+              type: "thread.create",
+              threadId,
+              projectId,
+              commandId,
+              title,
+              modelSelection,
+              runtimeMode,
+              interactionMode,
+              createdBy: "user",
+              creationSource: input.creationSource ?? "web",
+              branch: input.workspaceStrategy.branch ?? null,
+              worktreePath: null,
+              ...(initialMessage
+                ? {
+                    initialMessage: {
+                      ...initialMessage,
+                      messageId:
+                        initialMessage.messageId ?? MessageId.make(SecureRandom.uuidV4Unsafe()),
+                    },
+                  }
+                : {}),
+            });
+            const { projection } = yield* snapshot(threadId);
+            return { threadId, projection, sequence, resumed: false };
+          },
+          (effect, input) =>
+            effect.pipe(
+              serial,
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationV2ThreadLaunchError({
+                    cause,
+                    commandId: input.commandId,
+                    projectId: input.projectId,
+                    message: typeof cause === "string" ? cause : cause.message,
+                  }),
+              ),
+            ),
+        ),
         "server.probe": () =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
         "server.getConfig": () => Effect.succeed(config),
@@ -352,9 +592,12 @@ export const handlers = (enabled: boolean) =>
           ),
         "orchestration.getThreadProjection": ({ threadId }) =>
           snapshot(threadId).pipe(Effect.map((x) => x.projection)),
-        "orchestration.subscribeShell": () =>
-          SubscriptionRef.changes(revision).pipe(Stream.mapEffect(() => shell)),
-        "orchestration.subscribeThread": ({ threadId }) =>
+        "orchestration.subscribeShell": ({ requestCompletionMarker }) =>
+          SubscriptionRef.changes(revision).pipe(
+            Stream.mapEffect(() => shell("active")),
+            synchronized(requestCompletionMarker),
+          ),
+        "orchestration.subscribeThread": ({ threadId, requestCompletionMarker }) =>
           SubscriptionRef.changes(revision).pipe(
             Stream.mapEffect(() => snapshot(threadId)),
             Stream.map(({ snapshotSequence, projection }) => ({
@@ -362,6 +605,7 @@ export const handlers = (enabled: boolean) =>
               snapshotSequence,
               projection,
             })),
+            synchronized(requestCompletionMarker),
           ),
         "projects.readFile": ({ cwd, relativePath, allowMissing }) =>
           workspace(cwd, relativePath).pipe(
@@ -396,6 +640,7 @@ export const handlers = (enabled: boolean) =>
             Effect.flatMap((sh) =>
               virtualIO(() => sh.writeFile("/workspace/" + relativePath, contents)),
             ),
+            Effect.tap(() => changed),
             serial,
             Effect.as({ relativePath }),
             Effect.mapError(

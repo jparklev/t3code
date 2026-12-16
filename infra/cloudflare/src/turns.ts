@@ -104,7 +104,10 @@ const make = Effect.fn("Turns.make")(function* (
         "SELECT run_id, thread_id FROM orchestration_v2_projection_runs WHERE status = 'running' LIMIT 1",
       )
       .toArray()[0];
-  const dispatch = Effect.fn("Turns.dispatch")(function* (cmd: Dispatch) {
+  const dispatch = Effect.fn("Turns.dispatch")(function* (
+    cmd: Dispatch,
+    creation?: Extract<OrchestrationV2DomainEvent, { type: "thread.created" }>,
+  ) {
     if (!inference) return yield* Effect.fail("No Codex connection configured.");
     if (
       cmd.dispatchMode.type !== "start_immediately" ||
@@ -121,7 +124,7 @@ const make = Effect.fn("Turns.make")(function* (
     )
       return yield* Effect.fail("Only immediate plain text messages are supported.");
     const { threadId, commandId } = cmd;
-    const thread = yield* projections.findThread(threadId);
+    const thread = creation?.payload ?? (yield* projections.findThread(threadId));
     if (!thread) return yield* Effect.fail("Unknown thread.");
     const selection = cmd.modelSelection ?? thread.modelSelection;
     if (
@@ -145,7 +148,7 @@ const make = Effect.fn("Turns.make")(function* (
     const run: OrchestrationV2Run = {
       id: RunId.make(uuid()),
       threadId,
-      ordinal: (yield* projections.getRunCount(threadId)) + 1,
+      ordinal: creation ? 1 : (yield* projections.getRunCount(threadId)) + 1,
       providerInstanceId: selection.instanceId,
       modelSelection: selection,
       providerThreadId: null,
@@ -164,10 +167,11 @@ const make = Effect.fn("Turns.make")(function* (
     const { receipt } = yield* sink.commitCommand({
       threadId,
       commandId,
-      commandType: cmd.type,
+      commandType: creation ? "thread.create" : cmd.type,
       acceptedAt: now,
       effects: [],
       events: [
+        ...(creation ? [creation] : []),
         {
           id: EventId.make(uuid()),
           threadId,

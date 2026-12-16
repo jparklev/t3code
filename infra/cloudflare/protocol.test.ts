@@ -105,6 +105,7 @@ it.live(
       const fs = yield* FileSystem.FileSystem;
       const persistTo = yield* fs.makeTempDirectoryScoped();
       const token = SecureRandom.uuidV4Unsafe();
+      const pairing = SecureRandom.uuidV4Unsafe();
       const relay = live ? yield* codexRelay : {};
       const word = SecureRandom.uuidV4Unsafe().slice(0, 8);
       const start = Effect.acquireRelease(
@@ -118,7 +119,7 @@ it.live(
             logLevel: "error",
             persist: true,
             persistTo,
-            vars: { T3_TOKEN: token, ...relay },
+            vars: { T3_TOKEN: token, T3_BROWSER_PAIRING: pairing, ...relay },
             envFiles: [],
             experimental: {
               disableDevRegistry: true,
@@ -135,7 +136,26 @@ it.live(
           const worker = yield* start;
           const { port } = worker;
           const denied = yield* Effect.promise(() => worker.fetch("/ws"));
-          NodeAssert.equal(denied.status, 401);
+          NodeAssert.equal(denied.status, 403);
+          const origin = "http://127.0.0.1:" + port;
+          const pair = (requestOrigin: string) =>
+            Effect.promise(() =>
+              worker.fetch(origin + "/api/auth/browser-session", {
+                method: "POST",
+                headers: { origin: requestOrigin, "Content-Type": "application/json" },
+                body: JSON.stringify({ credential: pairing }),
+              }),
+            );
+          NodeAssert.equal((yield* pair("https://example.org")).status, 403);
+          const paired = yield* pair(origin);
+          NodeAssert.equal(paired.status, 200);
+          NodeAssert.equal((yield* pair(origin)).status, 403);
+          const cookie = paired.headers.get("set-cookie")?.split(";")[0];
+          NodeAssert.ok(cookie);
+          const read = (path: string) =>
+            Effect.promise(() => worker.fetch(origin + path, { headers: { cookie } }));
+          NodeAssert.equal((yield* read("/ws")).status, 403);
+          NodeAssert.equal((yield* read("/api/orchestration/shell")).status, 200);
           const client = yield* connect(port, token);
           const observer = yield* connect(port, token);
           const config = yield* client["server.getConfig"]({});
@@ -149,7 +169,11 @@ it.live(
             name: "Demo",
           });
           const file = { cwd, relativePath: "hello.ts" };
-          yield* client["vcs.init"]({ cwd });
+          const status = Option.getOrThrow(
+            yield* Stream.runHead(client.subscribeVcsStatus({ cwd })),
+          );
+          NodeAssert.equal(status._tag, "snapshot");
+          NodeAssert.equal(status.local.refName, "main");
           const commit = (contents: string) =>
             Effect.gen(function* () {
               yield* client["projects.writeFile"]({ ...file, contents });
@@ -207,33 +231,46 @@ it.live(
           const first = (yield* stream)[0];
           NodeAssert.equal(first.kind, "snapshot");
           NodeAssert.equal(first.snapshot.threads.length, 0);
-          const { sequence } = yield* client["orchestration.dispatchCommand"](cmd);
-          const update = (yield* stream)[0];
-          NodeAssert.equal(update.kind, "snapshot");
-          NodeAssert.equal(update.snapshot.snapshotSequence, sequence);
-          NodeAssert.equal(update.snapshot.threads[0]?.id, cmd.threadId);
           const prompt = send(
             cmd.threadId,
             "Remember the codeword " +
               word +
               " for later. Never write the codeword to disk. In /workspace write slug.sh, a POSIX shell script that turns its first argument into a lowercase slug. Replace runs of non-alphanumeric characters with one hyphen and trim edge hyphens. Run it with sh on '  Orbit !! 917 ' and 'Blue__Moon' and save the two output lines to results.txt. Commit slug.sh and results.txt locally using git. Reply only with the full commit hash.",
           );
+          const launch = {
+            ...cmd,
+            workspaceStrategy: { type: "root" as const },
+            initialMessage: prompt,
+          };
           if (!live) {
             NodeAssert.equal(config.providers.length, 0);
+            NodeAssert.ok(yield* Effect.isFailure(client["orchestration.launchThread"](launch)));
+          }
+          const { sequence } = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const sender = yield* connect(port, token);
+              return live
+                ? yield* sender["orchestration.launchThread"](launch)
+                : yield* sender["orchestration.dispatchCommand"](cmd);
+            }),
+          );
+          const update = (yield* stream)[0];
+          NodeAssert.equal(update.kind, "snapshot");
+          NodeAssert.equal(update.snapshot.snapshotSequence, sequence);
+          NodeAssert.equal(update.snapshot.threads[0]?.id, cmd.threadId);
+          NodeAssert.equal(
+            (yield* read("/api/orchestration/threads/" + cmd.threadId + "/bounded")).status,
+            200,
+          );
+          if (!live) {
             NodeAssert.ok(yield* Effect.isFailure(client["orchestration.dispatchCommand"](prompt)));
             return { cmd, cwd, sequence, proof: undefined };
           }
           NodeAssert.equal(config.providers[0]?.models[0]?.slug, cmd.modelSelection.model);
-          const receipt = yield* Effect.scoped(
-            Effect.gen(function* () {
-              const sender = yield* connect(port, token);
-              return yield* sender["orchestration.dispatchCommand"](prompt);
-            }),
-          );
           const reply = yield* answer(observer, cmd.threadId, 1);
           const sha = reply.match(/[0-9a-f]{40}/)?.[0];
           NodeAssert.ok(sha);
-          return { cmd, cwd, sequence, proof: { prompt, receipt, sha } };
+          return { cmd, cwd, sequence, proof: { launch, sha } };
         }),
       );
       const { port } = yield* start;
@@ -256,16 +293,20 @@ it.live(
       );
       NodeAssert.equal(thread.kind, "snapshot");
       NodeAssert.deepEqual(thread.projection, projection);
-      const shell = Option.getOrThrow(
-        yield* Stream.runHead(client["orchestration.subscribeShell"]({})),
+      const [shell, marker] = yield* Stream.runCollect(
+        client["orchestration.subscribeShell"]({ requestCompletionMarker: true }).pipe(
+          Stream.take(2),
+        ),
       );
+      NodeAssert.ok(shell);
+      NodeAssert.equal(marker?.kind, "synchronized");
       NodeAssert.equal(shell.kind, "snapshot");
       NodeAssert.equal(shell.snapshot.threads.length, 1);
       NodeAssert.equal(shell.snapshot.projects.length, 2);
       if (proof) {
-        NodeAssert.deepEqual(
-          yield* client["orchestration.dispatchCommand"](proof.prompt),
-          proof.receipt,
+        NodeAssert.equal(
+          (yield* client["orchestration.launchThread"](proof.launch)).sequence,
+          sequence,
         );
         NodeAssert.equal(
           (yield* client["projects.readFile"]({

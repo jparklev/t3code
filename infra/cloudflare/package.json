@@ -5,6 +5,9 @@
   "scripts": {
     "test": "vp test run --config ../../vite.config.ts --dir .",
     "test:codex": "T3_TEST_CODEX=1 vp test run --config ../../vite.config.ts --dir .",
+    "ui": "pnpm run build:web && pnpm run start:ui",
+    "build:web": "cd ../../apps/web && T3CODE_SINGLE_ORIGIN_DEV=1 T3CODE_WEB_SOURCEMAP=false vp build",
+    "start:ui": "node schema.ts && node codex.ts --ui",
     "dev:codex": "node schema.ts && node codex.ts",
     "dev": "node schema.ts && wrangler dev --local --ip 127.0.0.1",
     "build": "node schema.ts && wrangler deploy --dry-run"

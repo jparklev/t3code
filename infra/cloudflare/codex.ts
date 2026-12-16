@@ -84,17 +84,20 @@ export const codexRelay = Effect.gen(function* () {
   return { CODEX_RELAY_PORT: String(addr.port), CODEX_RELAY_TOKEN: secret };
 });
 
+const ui = process.argv.includes("--ui");
 if (import.meta.main)
   NodeRuntime.runMain(
     Effect.gen(function* () {
       const vars = yield* codexRelay;
+      const pairing = SecureRandom.uuidV4Unsafe();
       const worker = yield* Effect.acquireRelease(
         Effect.promise(() =>
           unstable_dev("src/worker.ts", {
             config: "wrangler.jsonc",
             ip: "127.0.0.1",
             local: true,
-            vars,
+            ...(ui ? { env: "ui", port: 0, persist: true } : {}),
+            vars: ui ? { ...vars, T3_BROWSER_PAIRING: pairing } : vars,
             logLevel: "error",
             experimental: {
               watch: false,
@@ -105,7 +108,11 @@ if (import.meta.main)
         ),
         (server) => Effect.promise(() => server.stop()),
       );
-      yield* Console.log("T3 with Nanocode on ws://127.0.0.1:" + worker.port + "/ws");
+      yield* Console.log(
+        ui
+          ? "Open T3 Code once at http://127.0.0.1:" + worker.port + "/#token=" + pairing
+          : "T3 with Nanocode on ws://127.0.0.1:" + worker.port + "/ws",
+      );
       yield* Effect.promise(() => worker.waitUntilExit());
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

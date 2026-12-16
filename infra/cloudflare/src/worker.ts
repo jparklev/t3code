@@ -19,16 +19,28 @@ import * as ProjectStore from "../../../apps/server/src/orchestration-v2/Project
 import * as ProjectionStore from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import * as Receipts from "../../../apps/server/src/orchestration-v2/CommandReceiptStore.ts";
 import ddl from "../schema.json" with { type: "json" };
-import { CloudflareWsRpcGroup as group } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import {
+  CloudflareWsRpcGroup as group,
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadDetailSnapshot,
+  ThreadId,
+} from "@t3tools/contracts";
 import { Turns, turnsLayer } from "./turns.ts";
 import type { Inference } from "./agent.ts";
-import { handlers } from "./handlers.ts";
+import { browser, environment } from "./browser.ts";
+import { handlers, makeShellReader } from "./handlers.ts";
 
 declare const WebSocketPair: typeof import("@cloudflare/workers-types").WebSocketPair;
 
+const parseThreadId = Schema.decodeEffect(ThreadId);
+const encodeThread = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot));
+const encodeShell = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ShellSnapshot));
+
 interface Env {
   ENVIRONMENT: DurableObjectNamespace;
-  T3_TOKEN: string;
+  T3_TOKEN?: string;
+  T3_BROWSER_PAIRING?: string;
   OPENAI_API_KEY?: string;
   CODEX_RELAY_PORT?: string;
   CODEX_RELAY_TOKEN?: string;
@@ -58,7 +70,7 @@ const runtime = (storage: DurableObjectStorage, env: Env) => {
   return ManagedRuntime.make(
     handlers(!!auth).pipe(
       Layer.provideMerge(turnsLayer(storage, auth)),
-      Layer.provide(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
+      Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
     ),
   );
@@ -66,14 +78,54 @@ const runtime = (storage: DurableObjectStorage, env: Env) => {
 
 export class Environment {
   private readonly services;
+  private readonly storage;
+  private readonly env;
   constructor(ctx: DurableObjectState, env: Env) {
+    this.storage = ctx.storage;
+    this.env = env;
     this.services = runtime(ctx.storage, env);
   }
   alarm() {
     return this.services.runPromise(Effect.flatMap(Turns, (turns) => turns.alarm));
   }
 
-  async fetch() {
+  async fetch(request: Request) {
+    const path = new URL(request.url).pathname;
+    if (
+      !this.env.T3_TOKEN ||
+      request.headers.get("Authorization") !== "Bearer " + this.env.T3_TOKEN
+    ) {
+      if (!this.env.T3_BROWSER_PAIRING) return new Response(null, { status: 401 });
+      const response = await browser(request, this.storage, this.env.T3_BROWSER_PAIRING);
+      if (response) return response;
+    }
+    if (path !== "/ws") {
+      const threadId = /^\/api\/orchestration\/threads\/([^/]+)(?:\/bounded)?$/.exec(path)?.[1];
+      if (request.method !== "GET" || (!threadId && path !== "/api/orchestration/shell"))
+        return new Response(null, { status: 404 });
+      const result = await this.services.runPromise(
+        Effect.gen(function* () {
+          const { serial } = yield* Turns;
+          if (threadId) {
+            const projections = yield* ProjectionStore.ProjectionStoreV2;
+            const id = yield* parseThreadId(decodeURIComponent(threadId));
+            const snapshot = yield* serial(projections.getThreadSnapshot(id));
+            // This host returns the whole thread in a single history window.
+            return yield* encodeThread({
+              ...snapshot,
+              historyCursor: null,
+              hasMoreHistory: false,
+              latestLocalTurnOrdinal: snapshot.projection.runs.at(-1)?.ordinal ?? null,
+            });
+          }
+          const readShell = yield* makeShellReader;
+          return yield* readShell().pipe(serial, Effect.flatMap(encodeShell));
+        }),
+      );
+      return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+      return new Response(null, { status: 426 });
     const { 0: client, 1: server } = new WebSocketPair();
     server.accept();
     const socket = await Effect.runPromise(
@@ -104,11 +156,21 @@ export class Environment {
 
 export default {
   async fetch(request: Request, env: Env) {
-    if (new URL(request.url).pathname !== "/ws") return new Response(null, { status: 404 });
-    if (!env.T3_TOKEN || request.headers.get("Authorization") !== "Bearer " + env.T3_TOKEN)
-      return new Response(null, { status: 401 });
-    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
-      return new Response(null, { status: 426 });
+    const path = new URL(request.url).pathname;
+    // The stock web client sends trace batches even with tracing disabled. Discard locally.
+    if (path === "/api/observability/v1/traces" && request.method === "POST")
+      return new Response(null, { status: 204 });
+    if (path === "/.well-known/t3/environment") return Response.json(environment);
+    if (
+      ![
+        "/ws",
+        "/api/auth/session",
+        "/api/auth/browser-session",
+        "/api/orchestration/shell",
+      ].includes(path) &&
+      !path.startsWith("/api/orchestration/threads/")
+    )
+      return new Response(null, { status: 404 });
     return env.ENVIRONMENT.getByName("default").fetch(request);
   },
 };
