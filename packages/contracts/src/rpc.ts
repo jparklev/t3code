@@ -2781,6 +2781,8 @@ export const CloudflareWsRpcGroup = RpcGroup.make(
   WsGitRunStackedActionRpc,
   WsSubscribeServerConfigRpc,
   WsServerGetConfigRpc,
+  WsServerGetSettingsRpc,
+  WsServerUpdateSettingsRpc,
   WsServerProbeRpc,
   WsProjectsListEntriesRpc,
   WsProjectsCreateNewRpc,

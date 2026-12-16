@@ -9,6 +9,9 @@ import {
   CloudProjectError,
   type CloudProjectRevisions,
   DEFAULT_SERVER_SETTINGS,
+  SERVER_SETTINGS_DEFAULTS_DIGEST,
+  ServerSettings,
+  ServerSettingsError,
   OrchestrationV2ThreadLaunchError,
   MessageId,
   type ServerConfig,
@@ -39,6 +42,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
+import { applyServerSettingsPatch } from "../../../packages/shared/src/serverSettings.ts";
 import { auth, environment } from "./browser.ts";
 import { discoverHomeSkills, mergeSkills, readHome, toAgentToolsSkills } from "./instructions.ts";
 import { releaseTask } from "./releases.ts";
@@ -523,11 +527,19 @@ export const handlers = (
         },
         settings: DEFAULT_SERVER_SETTINGS,
       };
+      const encodeSettings = Schema.encodeEffect(ServerSettings);
+      const decodeSettings = Schema.decodeUnknownOption(ServerSettings);
+      const readSettings = (): ServerSettings =>
+        Option.getOrElse(
+          decodeSettings(storage.kv.get<unknown>("settings")),
+          () => DEFAULT_SERVER_SETTINGS,
+        );
       const currentConfig = () => {
         const homeSkills = discoverHomeSkills(readHome(storage));
         const task = remote && schedule.list().find((t) => t.id === releaseTask && t.enabled);
         const withSkills = {
           ...config,
+          settings: readSettings(),
           providers: config.providers.map((entry) => ({ ...entry, skills: homeSkills })),
         };
         return task || linked
@@ -724,13 +736,35 @@ export const handlers = (
         "server.probe": () =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
         "server.getConfig": () => Effect.sync(currentConfig),
+        "server.getSettings": () => Effect.sync(readSettings),
+        "server.updateSettings": Effect.fn("CloudProject.updateSettings")(
+          function* ({ patch, sparseResult, settingsDefaultsDigest }) {
+            const next = applyServerSettingsPatch(readSettings(), patch);
+            storage.kv.put("settings", yield* encodeSettings(next));
+            yield* changed;
+            return sparseResult === true &&
+              settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST
+              ? { ...next, sparseWire: true as const }
+              : next;
+          },
+          serial,
+          Effect.mapError(
+            (cause) =>
+              new ServerSettingsError({
+                settingsPath: "kv:settings",
+                operation: "write-file",
+                cause,
+              }),
+          ),
+        ),
         subscribeServerConfig: () =>
           SubscriptionRef.changes(revision).pipe(
             Stream.map(currentConfig),
             Stream.changesWith(
               (a, b) =>
                 a.environment.capabilities.serverUpdateTask ===
-                b.environment.capabilities.serverUpdateTask,
+                  b.environment.capabilities.serverUpdateTask &&
+                JSON.stringify(a.settings) === JSON.stringify(b.settings),
             ),
             Stream.map((config) => ({ type: "snapshot" as const, version: 1 as const, config })),
           ),

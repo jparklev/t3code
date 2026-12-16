@@ -1647,3 +1647,38 @@ it.live("restricts /machine strictly to T3_MACHINE in hosted mode", () =>
     NodeAssert.equal(withMachine.status, 426);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("persists server settings updates such as model favorites across restarts", () =>
+  Effect.gen(function* () {
+    const { start, token } = yield* prepare({});
+    const favorite = { provider: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" };
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const worker = yield* start;
+        const client = yield* connect(worker.port, token);
+        const updated = yield* client["server.updateSettings"]({
+          patch: { setModelFavorites: [{ ...favorite, favorite: true }] },
+        });
+        NodeAssert.ok(
+          updated.favorites?.some(
+            (entry) => entry.provider === favorite.provider && entry.model === favorite.model,
+          ),
+        );
+        const config = yield* client["server.getConfig"]({});
+        NodeAssert.ok(
+          config.settings.favorites?.some(
+            (entry) => entry.provider === favorite.provider && entry.model === favorite.model,
+          ),
+        );
+      }),
+    );
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+    const persisted = yield* client["server.getConfig"]({});
+    NodeAssert.ok(
+      persisted.settings.favorites?.some(
+        (entry) => entry.provider === favorite.provider && entry.model === favorite.model,
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
