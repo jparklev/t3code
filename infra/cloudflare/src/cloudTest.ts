@@ -1,9 +1,23 @@
-// Lazy, ephemeral Cloudflare Containers fallback with normal package-install egress.
+// Lazy, persistent Cloudflare Containers Hand backend with warm package caches.
 import { Container } from "@cloudflare/containers";
 import type { DurableObjectNamespace } from "@cloudflare/workers-types";
 import type { Contracts } from "nanocode-ts";
 import { validCommand, validTimeout } from "../cloud-test/commands.ts";
 export type CloudTestNamespace = DurableObjectNamespace<CloudTestContainer>;
+
+export type CloudFsRequest =
+  | { op: "read"; path: string }
+  | { op: "readBytes"; path: string }
+  | { op: "write"; path: string; contents: string }
+  | { op: "writeBytes"; path: string; bytesBase64: string; append?: boolean }
+  | { op: "remove"; path: string };
+
+export type CloudFsResponse = {
+  ok?: boolean;
+  text?: string | null;
+  bytesBase64?: string | null;
+  error?: string;
+};
 
 const failure = (stderr: string, exitCode = 1, truncated = false): Contracts.ShellOutput => ({
   exit_code: exitCode,
@@ -36,7 +50,7 @@ function parseShellOutput(raw: string): Contracts.ShellOutput | null {
   }
 }
 
-// Ephemeral Linux container DO. Receives no Worker secrets and destroys its microVM after each run.
+// Lazy Linux container DO. Receives no Worker secrets; wakes on first Hand call and sleeps after 2m idle.
 export class CloudTestContainer extends Container<unknown> {
   override defaultPort = 8080;
   override sleepAfter = "2m";
@@ -49,22 +63,56 @@ export class CloudTestContainer extends Container<unknown> {
     return new Response(null, { status: 405 });
   }
 
-  async runProject(
-    command: string,
-    seconds: number,
-    body: ReadableStream<Uint8Array>,
-  ): Promise<Contracts.ShellOutput> {
-    if (!validCommand(command) || !validTimeout(seconds))
-      return failure("Invalid command or timeout.");
-    const run = this.queue.then(() => this.execute(command, seconds, body));
-    this.queue = run.catch(() => undefined);
-    return run;
+  private enqueue<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(run);
+    this.queue = next.catch(() => undefined);
+    return next;
   }
 
-  private async execute(
+  async syncWorkspace(body: ReadableStream<Uint8Array>): Promise<{ ok: boolean; error?: string }> {
+    return this.enqueue(async () => {
+      const response = await this.containerFetch("http://runner.internal/sync", {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body,
+      });
+      return (await response
+        .json()
+        .catch(() => ({ ok: false, error: `HTTP ${response.status}` }))) as {
+        ok: boolean;
+        error?: string;
+      };
+    });
+  }
+
+  async fs(request: CloudFsRequest): Promise<CloudFsResponse> {
+    return this.enqueue(async () => {
+      const response = await this.containerFetch("http://runner.internal/fs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(request),
+      });
+      return (await response
+        .json()
+        .catch(() => ({ error: `HTTP ${response.status}` }))) as CloudFsResponse;
+    });
+  }
+
+  async exec(request: {
+    command: string;
+    cwd?: string;
+    timeout_ms?: number | null;
+  }): Promise<Contracts.ShellOutput> {
+    const seconds = Math.min(Math.max(10, Math.ceil((request.timeout_ms ?? 120_000) / 1000)), 900);
+    if (!validCommand(request.command) || !validTimeout(seconds))
+      return failure("Invalid command or timeout.");
+    return this.enqueue(() => this.executeJson(request.command, request.cwd ?? ".", seconds));
+  }
+
+  private async executeJson(
     command: string,
+    cwd: string,
     seconds: number,
-    body: ReadableStream<Uint8Array>,
   ): Promise<Contracts.ShellOutput> {
     const controller = new AbortController();
     let timedOut = false;
@@ -76,35 +124,30 @@ export class CloudTestContainer extends Container<unknown> {
       },
       (seconds + 120) * 1000,
     );
-
     try {
       const response = await this.containerFetch("http://runner.internal/run", {
         method: "POST",
-        headers: {
-          "content-type": "application/octet-stream",
-          "x-command": command,
-          "x-timeout": String(seconds),
-        },
-        body,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ command, cwd, timeout_ms: seconds * 1000 }),
         signal: controller.signal,
       });
       const text = await response.text();
       const parsed = parseShellOutput(text);
       if (parsed) return parsed;
-      if (!response.ok) {
-        return failure(
-          text.trim().slice(0, 512) || `Cloud container returned HTTP ${response.status}.`,
-        );
-      }
-      return failure("Cloud container returned an invalid response.");
+      return failure(
+        !response.ok
+          ? text.trim().slice(0, 512) || `Cloud container returned HTTP ${response.status}.`
+          : "Cloud container returned an invalid response.",
+      );
     } catch (error) {
-      if (timedOut) {
-        return failure(`Cloud container timed out after ${seconds}s.`, 124, true);
-      }
-      return failure(error instanceof Error ? error.message : "Cloud container unavailable.");
+      if (timedOut) return failure("Timed out.", 124, true);
+      return failure(
+        error instanceof Error && error.message.trim()
+          ? error.message.trim().slice(0, 512)
+          : "Cloud container execution failed.",
+      );
     } finally {
       clearTimeout(timer);
-      await this.destroy().catch(() => undefined);
     }
   }
 }

@@ -1,4 +1,7 @@
+import * as NodeBuffer from "node:buffer";
 import { unpack } from "../cloud-test/commands.ts";
+import { checkoutStream, withOverlay } from "./checkout.ts";
+import { feedbackTool, parseFeedbackInput } from "./feedback.ts";
 import { threadTools } from "./threads.ts";
 import { History } from "./history.ts";
 import { fork, merge, type Update } from "./fork.ts";
@@ -8,6 +11,7 @@ import { openRevision, publish } from "./revisions.ts";
 import { applyEdits, changes, proposalKey, validate, type Edit } from "./proposal.ts";
 import { cloud, type Files, type Replacements } from "./peerRpc.ts";
 import boardModule from "nanocode-ts/nanocode_board.wasm";
+import nanocode from "nanocode-ts/nanocode_wasm.wasm";
 import { coordinate, delegation as makeDelegation } from "./delegate.ts";
 import { Board, type Contracts } from "nanocode-ts";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
@@ -20,7 +24,7 @@ import psh from "nanocode-ts/psh.wasm";
 import { runAgent, type Inference } from "./agent.ts";
 import { codexSocket, planModel, type Hosted } from "./hosted.ts";
 import { execution } from "./execution.ts";
-import { connectHands } from "./machine.ts";
+import { connectHands, createLocalHand, type HandExecutor } from "./machine.ts";
 import { discoverProjectSkills, resolveInstructions } from "./instructions.ts";
 import { createShell } from "./shell.ts";
 import type { Row } from "./timeline.ts";
@@ -622,12 +626,81 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       await host.progress(job.threadId, job.requestId, update);
     };
     const native =
-      this.env.T3_ADMIN || this.env.CLOUD_TEST
-        ? execution(this.env, projectId, base.revision, () => branch.updates())
-        : undefined;
+      this.env.T3_ADMIN || this.env.CLOUD_TEST ? execution(this.env, projectId) : undefined;
     const workspace = shell.workspace();
+    const extraHands: Record<string, HandExecutor> = {};
+    if (this.env.CLOUD_TEST) {
+      const box = this.env.CLOUD_TEST.getByName("box-" + job.threadId);
+      let synced: Promise<void> | undefined;
+      const ensureSynced = () =>
+        (synced ??= (async () => {
+          await withOverlay(this.env.REVISIONS, await branch.updates(), async (overlay) => {
+            const stream = await checkoutStream(this.env.REVISIONS, {
+              projectId,
+              revision: base.revision,
+              command: "sync",
+              timeoutSeconds: 60,
+              target: "cloudflare",
+              ...(overlay ? { overlay } : {}),
+            });
+            const res = await box.syncWorkspace(stream);
+            if (!res.ok) throw new Error(res.error ?? "Cloud container sync failed.");
+          });
+        })().catch((error) => {
+          synced = undefined;
+          throw error;
+        }));
+      const cloudWorkspace: Contracts.WorkspaceHost = {
+        async read(path) {
+          await ensureSynced();
+          const res = await box.fs({ op: "read", path });
+          if (res.error) throw new Error(res.error);
+          return res.text ?? null;
+        },
+        async readBytes(path) {
+          await ensureSynced();
+          const res = await box.fs({ op: "readBytes", path });
+          if (res.error) throw new Error(res.error);
+          return res.bytesBase64 != null
+            ? new Uint8Array(NodeBuffer.Buffer.from(res.bytesBase64, "base64"))
+            : (null as unknown as Uint8Array);
+        },
+        async write(path, contents) {
+          await ensureSynced();
+          const res = await box.fs({ op: "write", path, contents });
+          if (res.error) throw new Error(res.error);
+        },
+        async writeBytes(path, data, append) {
+          await ensureSynced();
+          const res = await box.fs({
+            op: "writeBytes",
+            path,
+            bytesBase64: NodeBuffer.Buffer.from(data).toString("base64"),
+            append,
+          });
+          if (res.error) throw new Error(res.error);
+        },
+        async remove(path) {
+          await ensureSynced();
+          const res = await box.fs({ op: "remove", path });
+          if (res.error) throw new Error(res.error);
+        },
+        async run(request) {
+          await ensureSynced();
+          return box.exec({
+            command: request.command,
+            cwd: request.cwd,
+            timeout_ms: request.timeout_ms,
+          });
+        },
+      };
+      extraHands.cloudflare = await createLocalHand(nanocode, "cloudflare", cloudWorkspace);
+    }
     const onlineHands = await host.onlineHands().catch(() => []);
-    const hands = onlineHands.length ? await connectHands(this.env.HANDS, onlineHands) : undefined;
+    const hands =
+      onlineHands.length || Object.keys(extraHands).length
+        ? await connectHands(this.env.HANDS, onlineHands, extraHands)
+        : undefined;
     const targets =
       !job.fromAgent &&
       (this.env.T3_PEER ||
@@ -656,14 +729,27 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       ...conversations,
       ...(native?.tools ?? []),
       ...(delegate ? [delegate.tool] : []),
+      feedbackTool,
       ...projectTools,
       ...remote,
     ];
     const actions: NonNullable<Contracts.RuntimeOptions["tools"]> = {
       async call(name, input, signal, context) {
         signal.throwIfAborted();
+        if (name === feedbackTool.name) {
+          const parsed = parseFeedbackInput(input);
+          const report = await host.submitFeedback({
+            ...parsed,
+            host: "t3-nanocode",
+            provider: job.selection.instanceId,
+            model: job.selection.model,
+            project: projectId,
+            thread_id: job.threadId,
+          });
+          return { ok: true, id: report.id, kind: report.kind };
+        }
         if (context.subagent) return { error: "Root tools only." };
-        if (native?.tools.some((t) => t.name === name)) return native.call(name, input);
+        if (native?.tools.some((t) => t.name === name)) return native.call(name);
         if (name === delegate?.tool.name) return delegate.host.call(name, input, signal, context);
         if (conversations.some((t) => t.name === name))
           return host.conversation(job.threadId, job.requestId, name, input);

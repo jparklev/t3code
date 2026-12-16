@@ -3,14 +3,18 @@ import type {
   DurableObjectStorage,
   Request as WorkerRequest,
 } from "@cloudflare/workers-types";
-import { Contracts, Remote } from "nanocode-ts";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import { AgentRuntime, Contracts, Remote } from "nanocode-ts";
 import type { HandRelay } from "nanocode-ts/cloudflare";
 
-export type NativeResult =
-  | { output: Contracts.ShellOutput; target: string }
-  | { unavailable: "offline" | "busy" | "lost" };
-
 export type Hand = { name: string; status: "online" | "busy" | "offline" };
+
+export type HandExecutor = {
+  readonly failure: string | undefined;
+  execute(request: Contracts.RemoteRequest, id: number): Promise<unknown>;
+  cancel(id: number): void;
+  dispose(): Promise<void>;
+};
 
 export type AttachedHands = {
   readonly attached: readonly { connection: string; hand: string }[];
@@ -20,6 +24,11 @@ export type AttachedHands = {
 const maxFrameBytes = 4 * 1024 * 1024;
 const wire = { upgrade: "websocket", [Remote.wireHeader]: Remote.wireProtocol };
 const relayUrl = (role: "hand" | "brain") => `https://relay.internal/?role=${role}`;
+const NO_SQL: Contracts.SqlHost = {
+  transaction() {
+    throw new Error("a hand runs no SQL");
+  },
+};
 
 // Registry of named Nanocode Hands backed by per-machine HandRelay Durable Objects.
 export class Machines {
@@ -61,11 +70,105 @@ export class Machines {
   }
 }
 
+// In-process Nanocode Hand adapter: advertises its catalog in WASM with zero container boot until called.
+export async function createLocalHand(
+  module: WebAssembly.Module,
+  name: string,
+  workspace: Contracts.WorkspaceHost,
+  cwd = "/workspace",
+): Promise<HandExecutor> {
+  const frames: string[] = [];
+  let failure: string | undefined;
+  let waiter: { id: number; resolve: (value: unknown) => void } | undefined;
+  const push = (frame: string) => {
+    if (waiter) {
+      const pending = waiter;
+      waiter = undefined;
+      pending.resolve({ frames: [frame] });
+    } else {
+      frames.push(frame);
+    }
+  };
+  const fail = (reason: string) => {
+    if (failure !== undefined) return;
+    failure = reason;
+    if (waiter) {
+      const pending = waiter;
+      waiter = undefined;
+      pending.resolve({ closed: reason });
+    }
+  };
+  const runtime = await AgentRuntime.instantiate(module, NO_SQL, { published() {} });
+  const hand = await runtime.serveHand({
+    workspace,
+    cwd,
+    name,
+    environment: { shell: "bash" },
+    max_frame_bytes: maxFrameBytes,
+    runtime_id: SecureRandom.uuidV4Unsafe(),
+    send: (text) => push(text),
+    failed: (reason) => fail(reason),
+  });
+  const { catalog } = await hand.connect();
+  return {
+    get failure() {
+      return failure;
+    },
+    async execute(request, id) {
+      switch (request.op) {
+        case "remote_catalog":
+          return { frame: catalog, max_frame_bytes: maxFrameBytes, timeout_ms: 300_000 };
+        case "remote_send": {
+          if (failure !== undefined) throw new Contracts.RemoteRefusalError(failure);
+          const refused = new Set(request.refused);
+          for (const [index, frame] of (request.frames ?? []).entries()) {
+            if (!refused.has(index)) await hand.receive(frame);
+          }
+          return refused.size ? { refused: [...refused], reason: request.reason } : null;
+        }
+        case "remote_poll":
+          if (frames.length) return { frames: frames.splice(0) };
+          if (failure !== undefined) return { closed: failure };
+          if (waiter) {
+            const stale = waiter;
+            waiter = undefined;
+            stale.resolve({ closed: "superseded by newer remote_poll" });
+          }
+          return new Promise((resolve) => {
+            waiter = { id, resolve };
+          });
+        case "remote_close":
+          fail(String(request.reason ?? "hand closed"));
+          await hand.closed().catch(() => {});
+          await runtime.dispose().catch(() => {});
+          return null;
+        case "remote_record":
+          return null;
+        default:
+          throw new Error(`unsupported remote operation ${request.op}`);
+      }
+    },
+    cancel(id) {
+      if (waiter?.id === id) {
+        const pending = waiter;
+        waiter = undefined;
+        pending.resolve({ closed: "cancelled" });
+      }
+    },
+    async dispose() {
+      fail("hand disposed");
+      await hand.closed().catch(() => {});
+      await runtime.dispose().catch(() => {});
+    },
+  };
+}
+
 export async function connectHands(
   relays: DurableObjectNamespace<HandRelay>,
   names: readonly string[],
+  extras: Readonly<Record<string, HandExecutor>> = {},
 ): Promise<AttachedHands> {
-  const executors = new Map<string, Remote.Executor>();
+  const executors = new Map<string, HandExecutor>(Object.entries(extras));
   await Promise.all(
     names.map(async (name) => {
       const executor = await Remote.connect(

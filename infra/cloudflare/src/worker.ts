@@ -4,11 +4,10 @@ import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
 import { readHome } from "./instructions.ts";
 import { cloud, cloudNeon, type Delegation } from "./peerRpc.ts";
+import { FeedbackStore, type FeedbackReport } from "./feedback.ts";
 import { Releases } from "./releases.ts";
-import { checkoutStream, type NativeJob } from "./checkout.ts";
 
-import { validCommand, validTimeout } from "../cloud-test/commands.ts";
-import { Machines, type Hand, type NativeResult } from "./machine.ts";
+import { Machines, type Hand } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
 import { Project, TurnRunner, inference, type Answer, type Progress } from "./project.ts";
 export { Project, TurnRunner };
@@ -139,6 +138,7 @@ export class Environment extends DurableObject<Env> {
   private readonly peers;
   private readonly bridges = new Map<PeerSocket, { events: EventTarget; close: () => void }>();
   private readonly machine;
+  private readonly feedback;
   private readonly services;
   private readonly storage;
 
@@ -147,6 +147,7 @@ export class Environment extends DurableObject<Env> {
     this.storage = ctx.storage;
     this.releases = new Releases(ctx.storage);
     this.machine = new Machines(ctx.storage, env.HANDS);
+    this.feedback = new FeedbackStore(ctx.storage);
     this.peers = new Peers(ctx.storage);
     this.services = runtime(ctx.storage, env, this.releases, this.peers, () =>
       this.machine.hands(),
@@ -258,17 +259,8 @@ export class Environment extends DurableObject<Env> {
   async onlineHands() {
     return this.machine.onlineNames();
   }
-  async nativeTest(job: NativeJob): Promise<NativeResult> {
-    if (!validCommand(job.command) || !validTimeout(job.timeoutSeconds))
-      throw new Error("Invalid command or timeout.");
-    if (!this.env.CLOUD_TEST) return { unavailable: "offline" };
-    const slot = crypto.getRandomValues(new Uint8Array(1))[0]! % 4;
-    const box = this.env.CLOUD_TEST.getByName("test-" + slot);
-    const stream = await checkoutStream(this.env.REVISIONS, job);
-    return {
-      output: await box.runProject(job.command, job.timeoutSeconds, stream),
-      target: "cloudflare",
-    };
+  async submitFeedback(report: Omit<FeedbackReport, "id" | "created_at">) {
+    return this.feedback.submit(report);
   }
   async progress(threadId: string, runId: string, update: Progress) {
     await this.services.runPromise(
@@ -341,6 +333,25 @@ export class Environment extends DurableObject<Env> {
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
         return new Response(null, { status: 426 });
       return this.machine.attach(request);
+    }
+    if (path === "/machine/feedback" && request.method === "GET") {
+      const authHeader = request.headers.get("Authorization");
+      const expected = this.env.T3_ADMIN ? this.env.T3_MACHINE : this.env.T3_TOKEN;
+      if (!(await bearerMatches(authHeader, expected))) return new Response(null, { status: 401 });
+      return Response.json(
+        { reports: this.feedback.list() },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (path === "/machine/feedback/ack" && request.method === "POST") {
+      const authHeader = request.headers.get("Authorization");
+      const expected = this.env.T3_ADMIN ? this.env.T3_MACHINE : this.env.T3_TOKEN;
+      if (!(await bearerMatches(authHeader, expected))) return new Response(null, { status: 401 });
+      const body = await request.json<{ ids?: string[] }>().catch(() => ({ ids: [] }));
+      return Response.json(
+        { acked: this.feedback.ack(Array.isArray(body.ids) ? body.ids : []) },
+        { headers: { "Cache-Control": "no-store" } },
+      );
     }
     if (this.env.T3_ADMIN) {
       const history = path.match(/^\/admin\/projects\/([a-f0-9-]{36})\/(revisions|seed)$/);
@@ -503,6 +514,8 @@ export default {
         "/ws",
         "/peer",
         "/machine",
+        "/machine/feedback",
+        "/machine/feedback/ack",
         "/api/auth/session",
         "/api/auth/browser-session",
         "/api/orchestration/shell",

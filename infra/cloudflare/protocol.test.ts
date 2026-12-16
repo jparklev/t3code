@@ -1682,3 +1682,37 @@ it.live("persists server settings updates such as model favorites across restart
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("exposes /machine/feedback strictly to T3_MACHINE in hosted mode", () =>
+  Effect.gen(function* () {
+    const admin = SecureRandom.uuidV4Unsafe();
+    const machine = SecureRandom.uuidV4Unsafe();
+    const { start } = yield* prepare({ T3_ADMIN: admin, T3_MACHINE: machine });
+    const worker = yield* start;
+    const denied = yield* Effect.promise(() =>
+      worker.fetch("/machine/feedback", { headers: { Authorization: "Bearer " + admin } }),
+    );
+    NodeAssert.equal(denied.status, 401);
+    const listed = yield* Effect.promise(async () => {
+      const res = await worker.fetch("/machine/feedback", {
+        headers: { Authorization: "Bearer " + machine },
+      });
+      return { status: res.status, body: (await res.json()) as { reports: unknown[] } };
+    });
+    NodeAssert.equal(listed.status, 200);
+    NodeAssert.deepEqual(listed.body.reports, []);
+    const acked = yield* Effect.promise(async () => {
+      const res = await worker.fetch("/machine/feedback/ack", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + machine,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ids: ["nonexistent"] }),
+      });
+      return { status: res.status, body: (await res.json()) as { acked: number } };
+    });
+    NodeAssert.equal(acked.status, 200);
+    NodeAssert.equal(acked.body.acked, 0);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

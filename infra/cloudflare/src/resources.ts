@@ -107,7 +107,7 @@ export const inventory = Effect.fn("CloudProject.inventory")(function* (
       label: "Cloudflare container",
       status: env.CLOUD_TEST ? "online" : "offline",
       access: "isolated",
-      capabilities: ["commands"],
+      capabilities: ["files", "commands"],
       models: [],
     },
     ...machines.map(({ name, status }): CloudProjectTarget => ({

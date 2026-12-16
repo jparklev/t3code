@@ -10,7 +10,7 @@
       "image": "./cloud-test/Dockerfile",
       "instance_type": "standard-1",
       "rollout_step_percentage": 100,
-      "max_instances": 4,
+      "max_instances": 16,
     },
   ],
   "durable_objects": { "bindings": [{ "name": "CLOUD_TEST", "class_name": "CloudTestContainer" }] },
