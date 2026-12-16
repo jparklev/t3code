@@ -1,3 +1,4 @@
+import * as NodeReadlinePromises from "node:readline/promises";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -11,14 +12,36 @@ const { T3_ADMIN } = JSON.parse(
 );
 if (base.protocol !== "https:" || !T3_ADMIN)
   throw new Error("Expected the HTTPS Worker origin and T3_ADMIN.");
-async function admin(path, method = "POST") {
+async function admin(path, method = "POST", body) {
   const response = await fetch(new URL(path, base), {
     method,
     redirect: "error",
-    headers: { authorization: "Bearer " + T3_ADMIN },
+    headers: {
+      authorization: "Bearer " + T3_ADMIN,
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   if (!response.ok) throw new Error("Request failed (" + response.status + ")");
   return response.json();
+}
+if (process.argv[3] === "--antigravity" || process.argv[3] === "--claude") {
+  const provider = process.argv[3].slice(2);
+  const started = await admin("/admin/" + provider, "POST", {});
+  if (started.authorization_url) {
+    console.log("Open:", started.authorization_url);
+    const rl = NodeReadlinePromises.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+    });
+    const code = (await rl.question("Paste callback code or URL: ")).trim();
+    rl.close();
+    const completed = await admin("/admin/" + provider, "POST", { code });
+    console.log(provider, completed.state);
+  } else {
+    console.log(provider, started.state);
+  }
+  process.exit(0);
 }
 if (process.argv[3] === "--codex") {
   let status = await admin("/admin/codex");
