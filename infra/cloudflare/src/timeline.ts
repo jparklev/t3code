@@ -1,5 +1,5 @@
 import type { Contracts } from "nanocode-ts";
-import { LiveEvent, Tool } from "nanocode-ts/client";
+import { LiveEvent, type Subagents, Tool } from "nanocode-ts/client";
 import * as Effect from "effect/Effect";
 
 type Output = { input: string; output?: string };
@@ -11,16 +11,32 @@ export type Row = {
 } & (
   | { type: "reasoning"; text: string }
   | { type: "text"; text: string; phase?: "commentary" | "final_answer" }
-  | ({ type: "command"; exit?: number } & Output)
+  | ({ type: "command"; title?: string; exit?: number } & Output)
   | ({ type: "tool"; name: string; title: string } & Output)
+  | { type: "subagent"; title: string; prompt: string; result?: string }
 );
 type TextRow = Extract<Row, { text: string }>;
+type SubagentRow = Extract<Row, { type: "subagent" }>;
 
 const limit = 16000;
+
+function handOf(args: unknown): string | undefined {
+  if (!args || typeof args !== "object") return undefined;
+  const hand = (args as { hand?: unknown }).hand;
+  return typeof hand === "string" && hand.trim() && hand !== "local" ? hand.trim() : undefined;
+}
+
+function descOf(args: unknown): string | undefined {
+  if (!args || typeof args !== "object") return undefined;
+  const desc = (args as { description?: unknown }).description;
+  return typeof desc === "string" && desc.trim() ? desc.trim() : undefined;
+}
 
 function toolRow(cell: Tool.Cell, args: unknown): Row {
   const { input } = Tool.clip(cell, { limit });
   const { output } = Tool.clip(cell, { limit, tail: true });
+  const hand = handOf(args);
+  const desc = descOf(args);
   const base = {
     id: cell.call_id,
     started: cell.started_at,
@@ -28,21 +44,26 @@ function toolRow(cell: Tool.Cell, args: unknown): Row {
     status: cell.status === "yielded" ? ("completed" as const) : cell.status,
     ...(cell.status === "running" ? {} : { output }),
   };
-  if (cell.name === "run")
+  if (cell.name === "run") {
+    const title = hand ? `${hand} · ${desc ?? "Command"}` : desc;
     return {
       ...base,
       type: "command",
+      ...(title ? { title: title.slice(0, 200) } : {}),
       input: input || cell.title.slice(0, limit),
       ...(cell.exit_code === undefined ? {} : { exit: cell.exit_code }),
       ...(cell.exit_code ? { status: "failed" } : {}),
     };
+  }
   const code = cell.name === "code" && cell.tool !== "wait";
+  const rawTitle = code ? "" : cell.title.slice(0, 200);
+  const title = !code && hand ? `${hand} · ${rawTitle || cell.tool}`.slice(0, 200) : rawTitle;
   return {
     ...base,
     type: "tool",
     // T3 has a JavaScript row for tools named js.
     name: code ? "js" : cell.tool,
-    title: code ? "" : cell.title.slice(0, 200),
+    title,
     input: input || (JSON.stringify(args) ?? "").slice(0, limit),
   };
 }
@@ -51,6 +72,7 @@ function toolRow(cell: Tool.Cell, args: unknown): Row {
 // Positions within a model call and tool call IDs stay the same, so T3 updates the same rows.
 export function timeline(requestId: string, send: (rows: Row[]) => Promise<void>) {
   const tools = new Map<unknown, { cell: Tool.Cell; args: unknown }>();
+  const subagents = new Map<number, SubagentRow>();
   const messages = new Map<unknown, TextRow>();
   let current: TextRow | undefined;
   let call: unknown;
@@ -146,6 +168,55 @@ export function timeline(requestId: string, send: (rows: Row[]) => Promise<void>
         ...toolRow(Tool.finish(tool.cell, { event }), tool.args),
         ended: at,
       });
+    } else if (event?.type === "subagent") {
+      const update = event.update as Subagents.Update;
+      if (update.type === "added" && typeof update.agent?.id === "number") {
+        const agentId = update.agent.id;
+        const role = typeof update.agent.role === "string" ? update.agent.role.trim() : "";
+        const task = typeof update.agent.task === "string" ? update.agent.task.trim() : "";
+        const row: SubagentRow = {
+          type: "subagent",
+          id: "subagent:" + String(agentId),
+          title: (role || `Subagent ${agentId}`).slice(0, 200),
+          prompt: task.slice(0, limit),
+          status: "running",
+          started: at,
+        };
+        subagents.set(agentId, row);
+        dirty.set(row.id, row);
+      } else if (
+        (update.type === "status" || update.type === "completion") &&
+        typeof update.id === "number"
+      ) {
+        const row = subagents.get(update.id);
+        if (!row) return;
+        const st = (update.status ?? {}) as Record<string, unknown>;
+        const state = typeof st.state === "string" ? st.state : "";
+        const nextStatus: Row["status"] =
+          state === "failed" || state === "error"
+            ? "failed"
+            : state === "cancelled" || state === "interrupted"
+              ? "cancelled"
+              : state === "completed" || state === "closed" || update.type === "completion"
+                ? "completed"
+                : "running";
+        const resultText =
+          typeof st.result === "string"
+            ? st.result
+            : typeof st.message === "string"
+              ? st.message
+              : typeof st.error === "string"
+                ? st.error
+                : undefined;
+        const next: SubagentRow = {
+          ...row,
+          status: nextStatus,
+          ...(resultText !== undefined ? { result: resultText.slice(0, limit) } : {}),
+          ...(nextStatus === "running" ? {} : { ended: at }),
+        };
+        subagents.set(update.id, next);
+        dirty.set(next.id, next);
+      }
     }
   };
   return {

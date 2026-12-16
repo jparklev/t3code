@@ -333,26 +333,43 @@ function rowEvents(
     completedAt: row.ended === undefined ? null : DateTime.makeUnsafe(row.ended),
     updatedAt: now,
   };
-  const output = row.type === "reasoning" || row.output === undefined ? {} : { output: row.output };
+  const output =
+    row.type === "reasoning" || row.type === "subagent" || row.output === undefined
+      ? {}
+      : { output: row.output };
   const payload: OrchestrationV2TurnItem =
     row.type === "reasoning"
       ? { ...base, type: "reasoning", text: row.text, streaming: status === "running" }
-      : row.type === "command"
+      : row.type === "subagent"
         ? {
             ...base,
-            ...output,
-            type: "command_execution",
-            input: row.input,
-            ...(row.exit === undefined ? {} : { exitCode: row.exit }),
-          }
-        : {
-            ...base,
-            ...output,
-            type: "dynamic_tool",
-            toolName: row.name,
+            type: "subagent",
+            subagentId: NodeId.make(id),
+            origin: "provider_native",
+            driver: ProviderDriverKind.make(run.modelSelection.instanceId),
+            providerInstanceId: run.modelSelection.instanceId,
+            childThreadId: null,
             title: row.title || null,
-            input: row.name === "js" ? { code: row.input } : { input: row.input },
-          };
+            prompt: row.prompt,
+            result: row.result ?? null,
+          }
+        : row.type === "command"
+          ? {
+              ...base,
+              ...output,
+              type: "command_execution",
+              title: row.title || null,
+              input: row.input,
+              ...(row.exit === undefined ? {} : { exitCode: row.exit }),
+            }
+          : {
+              ...base,
+              ...output,
+              type: "dynamic_tool",
+              toolName: row.name,
+              title: row.title || null,
+              input: row.name === "js" ? { code: row.input } : { input: row.input },
+            };
   return [
     {
       id: EventId.make(uuid()),

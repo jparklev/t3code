@@ -171,7 +171,8 @@ export async function connectHands(
   const executors = new Map<string, HandExecutor>(Object.entries(extras));
   await Promise.all(
     names.map(async (name) => {
-      const executor = await Remote.connect(
+      let timedOut = false;
+      const attempt = Remote.connect(
         async () => {
           const { webSocket } = await relays.getByName(name).fetch(relayUrl("brain"), {
             headers: wire,
@@ -180,8 +181,26 @@ export async function connectHands(
           webSocket.accept();
           return webSocket as unknown as Contracts.MessageSocket;
         },
-        { max_frame_bytes: maxFrameBytes, timeout_ms: 1500 },
-      ).catch(() => undefined);
+        { max_frame_bytes: maxFrameBytes, timeout_ms: 300_000 },
+      )
+        .then((executor) => {
+          if (timedOut) {
+            void executor.dispose().catch(() => {});
+            return undefined;
+          }
+          return executor;
+        })
+        .catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<undefined>((resolve) => {
+        // oxlint-disable-next-line effecttsgo/global-timers -- Bound only startup Hand handshake; keep 300s per-command execution deadline.
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(undefined);
+        }, 1500);
+      });
+      const executor = await Promise.race([attempt, timeout]);
+      clearTimeout(timer);
       if (!executor) return;
       if (executor.catalog && Remote.toolsOnly(executor.catalog))
         return void (await executor.dispose().catch(() => {}));

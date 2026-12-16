@@ -725,7 +725,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const resolvedDoc = await resolveInstructions(branch.fs, home);
     const computeHint =
       hands && hands.attached.length > 1
-        ? "Compute routing: use local WASM for reading, editing, git, and quick scripts; prefer attached personal Hands (lab-1 first, then com-0101) for native builds/tests to save cloud cost; use hand 'cloudflare' only as fallback when personal Hands are offline or for isolated/parallel container bursts."
+        ? "Compute routing: local WASM has no network and no native binaries (use it for reading, editing, git, and quick scripts); prefer attached personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv) and network/RPC work to save cloud cost; use hand 'cloudflare' only as fallback when personal Hands are offline or for isolated/parallel container bursts."
         : undefined;
     const projectInstructions =
       [resolvedDoc, computeHint].filter(Boolean).join("\n\n") || undefined;
