@@ -420,6 +420,19 @@ const make = Effect.fn("Turns.make")(function* (
       yield* schedule.arm;
     }),
   );
+  // Commands and children share the timeline. Keep their place across updates,
+  // with the assistant's final message reserved at the end.
+  const activityOrdinal = (runId: RunId, itemId: string) =>
+    storage.sql
+      .exec<{ ordinal: number }>(
+        `SELECT COALESCE(
+       (SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?),
+       (SELECT MAX(ordinal)+1 FROM orchestration_v2_projection_turn_items WHERE run_id=? AND ordinal<1000000),
+       2) AS ordinal`,
+        itemId,
+        runId,
+      )
+      .one().ordinal;
   const progress = (id: string, requestId: string, update: Progress) =>
     serial(
       Effect.gen(function* () {
@@ -450,7 +463,7 @@ const make = Effect.fn("Turns.make")(function* (
                       providerTurnId: ProviderTurnId.make(runId),
                       nativeItemRef: null,
                       parentItemId: null,
-                      ordinal: update.index + 1,
+                      ordinal: activityOrdinal(runId, runId + ":command:" + update.index),
                       title: null,
                       startedAt: DateTime.makeUnsafe(update.started),
                       completedAt: update.exit === undefined ? null : now,
@@ -529,11 +542,7 @@ const make = Effect.fn("Turns.make")(function* (
     return yield* peers.delegate(run, thread.title, callId, input, previous, (task) =>
       serial(
         Effect.gen(function* () {
-          const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"]);
-          const items = turnItems.filter((i) => i.runId === run.id);
-          const ordinal =
-            items.find((i) => i.type === "subagent" && i.subagentId === task.id)?.ordinal ??
-            items.length + 1;
+          const ordinal = activityOrdinal(run.id, "item:" + task.id);
           yield* sink.write({ events: childEvents(task, ordinal) });
           yield* changed;
         }),
