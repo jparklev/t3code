@@ -4,7 +4,7 @@ import type { DurableObjectNamespace } from "@cloudflare/workers-types";
 import type { Contracts } from "nanocode-ts";
 import type { File } from "./machine.ts";
 
-const CLOUD_TEST_COMMANDS = ["cargo test", "node --test"] as const;
+import { nativeCommand } from "../cloud-test/commands.ts";
 const CLOUD_TEST_LIMITS = {
   maxFiles: 1024,
   maxPathLength: 512,
@@ -27,9 +27,7 @@ const failure = (stderr: string, exitCode = 1, truncated = false): Contracts.She
 });
 
 function validateJob(command: string, files: readonly File[]): string | null {
-  if (!CLOUD_TEST_COMMANDS.includes(command as (typeof CLOUD_TEST_COMMANDS)[number])) {
-    return "Only 'cargo test' and 'node --test' are allowed.";
-  }
+  if (!nativeCommand(command)) return "Unknown native job.";
   if (!Array.isArray(files) || files.length > CLOUD_TEST_LIMITS.maxFiles) {
     return "Too many files or path too long.";
   }

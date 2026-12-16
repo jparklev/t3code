@@ -1,5 +1,5 @@
 // Ephemeral offline test runner service for Cloudflare Containers.
-// Zero external dependencies; executes only `cargo test --offline` or `node --test`.
+import { nativeCommand } from "./commands.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -17,11 +17,6 @@ const TEST_TIMEOUT_MS = 30_000;
 const KILL_GRACE_MS = 2_000;
 const NOBODY_UID = 65534;
 const NOBODY_GID = 65534;
-
-const COMMANDS = new Map([
-  ["cargo test", ["cargo", ["test", "--offline"]]],
-  ["node --test", ["node", ["--test"]]],
-]);
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -83,11 +78,8 @@ function validateAndDecodeJob(body) {
     throw Object.assign(new Error("Invalid JSON payload."), { status: 400 });
   }
   const { command, files } = body;
-  if (typeof command !== "string" || !COMMANDS.has(command)) {
-    throw Object.assign(new Error("Only 'cargo test' and 'node --test' are allowed."), {
-      status: 400,
-    });
-  }
+  const target = typeof command === "string" && nativeCommand(command);
+  if (!target) throw Object.assign(new Error("Unknown native job."), { status: 400 });
   if (!Array.isArray(files) || files.length > MAX_FILES) {
     throw Object.assign(new Error("Too many files or invalid file manifest."), { status: 400 });
   }
@@ -130,7 +122,7 @@ function validateAndDecodeJob(body) {
     }
     decoded.push({ path, bytes });
   }
-  return { target: COMMANDS.get(command), files: decoded };
+  return { target: target.argv, files: decoded };
 }
 
 function chownTree(targetPath, uid, gid) {
@@ -154,7 +146,7 @@ function killProcessGroup(pid, signal) {
 }
 
 function runTestJob(target, files, abortSignal) {
-  const [bin, args] = target;
+  const [bin, ...args] = target;
   const runDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cloud-test-"));
   const workDir = NodePath.join(runDir, "work");
   const homeDir = NodePath.join(runDir, "home");

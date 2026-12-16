@@ -26,6 +26,8 @@ import {
   type Replacements,
   type Delegation,
   type Outcome,
+  type McpTools,
+  type McpCall,
 } from "./peerRpc.ts";
 import { environment } from "./browser.ts";
 
@@ -87,7 +89,7 @@ export class Peers {
   targets() {
     return Array.from(this.routes.values()).flatMap((r) => r.targets);
   }
-  private machine(environmentId: EnvironmentId): Effect.Effect<Client, PeerLinkThreadReadError> {
+  machine(environmentId: EnvironmentId): Effect.Effect<Client, PeerLinkThreadReadError> {
     const route = this.routes.get(environmentId);
     return route ? Effect.succeed(route.client) : Effect.fail(unavailable());
   }
@@ -101,6 +103,18 @@ export class Peers {
     return this.machine(environmentId).pipe(
       Effect.flatMap((client) => client.callTool({ environmentId, name, input })),
       Effect.mapError(() => "The linked T3 machine could not run the tool."),
+    );
+  }
+  mcpTools(environmentId: EnvironmentId, request: typeof McpTools.Type) {
+    return this.machine(environmentId).pipe(
+      Effect.flatMap((client) => client.mcpTools(request)),
+      Effect.mapError(() => "The linked machine is unavailable."),
+    );
+  }
+  callMcpTool(environmentId: EnvironmentId, request: typeof McpCall.Type) {
+    return this.machine(environmentId).pipe(
+      Effect.flatMap((client) => client.callMcpTool(request)),
+      Effect.mapError(() => "The linked machine could not run the tool."),
     );
   }
   private read(ref: PeerLinkThreadInput): Effect.Effect<Client, PeerLinkThreadReadError> {

@@ -8,7 +8,7 @@ import { PeerRpc, modelIds, Child, type Target, type Outcome } from "./src/peerR
 import * as Schema from "effect/Schema";
 import { Submission } from "./src/peerRpc.ts";
 import { seed } from "./scratch.ts";
-import { callReadOnly, listReadOnly } from "./src/connectors.ts";
+import { callReadOnly, decodeLocalServers, listReadOnly } from "./src/connectors.ts";
 import { MODE_LIMIT_HEADER } from "../../apps/server/src/mcp/McpInvocationContext.ts";
 import * as Stream from "effect/Stream";
 import * as FileSystem from "effect/FileSystem";
@@ -42,18 +42,34 @@ const isSubmission = Schema.is(Submission);
 const outputSchema = Schema.toJsonSchemaDocument(Submission).schema;
 const localMachine = process.argv[3];
 const scratch = process.argv[4] ?? root + "/runner/scratch";
-// This machine's own grant, { environmentId: [tool names] }. The Worker can only narrow it.
+// This machine's own grants, { environmentId: [T3 tool names], mcp: { projectId: servers } }.
+// The Worker can only narrow them.
 const decodeShared = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Array(Schema.String))),
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
 );
+const decodeNames = Schema.decodeUnknownEffect(Schema.Array(Schema.String));
 const run = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   // Read per request, so removing a tool takes effect at once.
-  const shared = (environmentId: string) =>
+  const grant = (key: string) =>
     fs.readFileString(root + "/tools.json").pipe(
       Effect.flatMap(decodeShared),
-      Effect.map((all) => new Map(Object.entries(all)).get(environmentId) ?? []),
+      Effect.map((all) => new Map(Object.entries(all)).get(key)),
+    );
+  const shared = (environmentId: string) =>
+    grant(environmentId).pipe(
+      Effect.flatMap(decodeNames),
       Effect.orElseSucceed((): readonly string[] => []),
+    );
+  const localServer = (projectId: string, server: string) =>
+    grant("mcp").pipe(
+      Effect.flatMap(decodeLocalServers),
+      Effect.map((all) => {
+        const servers = new Map(Object.entries(all)).get(projectId) ?? {};
+        return new Map(Object.entries(servers)).get(server);
+      }),
+      // The decode error can quote credentials.
+      Effect.orElseSucceed(() => undefined),
     );
   const token = (yield* fs.readFileString(root + "/agent")).trim();
   return yield* runWithPeerLinks(
@@ -143,7 +159,13 @@ const run = Effect.gen(function* () {
                   links: machines.map((m) => ({ ...m, urls: [], lastError: null })),
                   targets,
                 }),
-              launch: Effect.fn("Peer.launch")(function* ({ input, requestId, parent, files }) {
+              launch: Effect.fn("Peer.launch")(function* ({
+                input,
+                requestId,
+                parent,
+                files,
+                independent,
+              }) {
                 const target = targets.find(
                   (t) =>
                     t.environmentId === input.machine && t.modelSelection.model === input.model,
@@ -171,7 +193,7 @@ const run = Effect.gen(function* () {
                       ...limits,
                       ...(files ? {} : { message }),
                       clientRequestId: requestId,
-                      delegatedFrom: parent,
+                      ...(independent ? {} : { delegatedFrom: parent }),
                     },
                     success: Child,
                   })
@@ -199,6 +221,48 @@ const run = Effect.gen(function* () {
                   })
                   .pipe(Effect.mapError((e) => e.message));
                 return { threadId: child.threadId, runId: run.runId };
+              }),
+              conversation: Effect.fn("Peer.conversation")(function* ({
+                environmentId,
+                threadId,
+                send,
+              }) {
+                const { thread, items } = yield* client
+                  .call({
+                    environmentId,
+                    limits,
+                    tool: "t3_thread_read",
+                    arguments: { threadId, view: "messages", limit: 12, maxCharsPerItem: 3500 },
+                    success: OrchestratorMcpThreadReadResult,
+                  })
+                  .pipe(Effect.mapError((e) => e.message));
+                if (send) {
+                  if (thread.activeRunId || !modelIds.some((m) => m === thread.model))
+                    return yield* Effect.fail("Expected an idle Opus or Neon thread.");
+                  const result = yield* client
+                    .call({
+                      environmentId,
+                      limits,
+                      tool: "t3_thread_send",
+                      sender: send.sender,
+                      arguments: {
+                        threadId,
+                        message: send.message,
+                        clientRequestId: send.requestId,
+                      },
+                      success: OrchestratorMcpThreadSendResult,
+                    })
+                    .pipe(Effect.mapError((e) => e.message));
+                  return { threadId, runId: result.runId, status: result.status, messages: [] };
+                }
+                const messages = items
+                  .filter((i) => i.type === "assistant_message" || i.type === "user_message")
+                  .toSorted((a, b) => a.position - b.position)
+                  .map((i) => ({
+                    role: i.type === "user_message" ? "user" : "assistant",
+                    text: i.text ?? "",
+                  }));
+                return { threadId, runId: thread.latestRunId, status: thread.status, messages };
               }),
               follow: Effect.fn("Peer.follow")(
                 function* ({ environmentId, threadId, runId, projectFiles }) {
@@ -283,6 +347,22 @@ const run = Effect.gen(function* () {
                 if (!(yield* shared(environmentId)).includes(name))
                   return yield* Effect.fail("This machine does not share that tool.");
                 return yield* callReadOnly(yield* endpoint(environmentId), name, input);
+              }),
+              mcpTools: Effect.fn("Peer.mcpTools")(function* ({ projectId, server, names }) {
+                const local = yield* localServer(projectId, server);
+                const allowed = local?.tools.filter((n) => names.includes(n)) ?? [];
+                return local && allowed.length ? yield* listReadOnly(local, allowed) : [];
+              }),
+              callMcpTool: Effect.fn("Peer.callMcpTool")(function* ({
+                projectId,
+                server,
+                name,
+                input,
+              }) {
+                const local = yield* localServer(projectId, server);
+                if (!local?.tools.includes(name))
+                  return yield* Effect.fail("This machine does not share that tool.");
+                return yield* callReadOnly(local, name, input);
               }),
               "peerLinks.subscribeThread": relay.subscribe,
               "peerLinks.threadHistoryPage": relay.historyPage,

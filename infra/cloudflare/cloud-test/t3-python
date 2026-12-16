@@ -1,0 +1,49 @@
+#!/opt/python/venv/bin/python -I
+# Run a project task or pytest once the project's uv.lock agrees with the packages in this image.
+import os
+import platform
+import sys
+import tomllib
+from importlib.metadata import distributions
+
+from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
+
+image = {canonicalize_name(d.name): d.version for d in distributions()}
+python = platform.python_version()
+try:
+    with open("uv.lock", "rb") as file:
+        lock = tomllib.load(file)
+except (OSError, ValueError) as error:
+    sys.exit(f"Python tasks need a readable uv.lock at /workspace: {error}")
+pinned = {}
+for package in lock.get("package", []):
+    pinned.setdefault(package["name"], set()).add(package.get("version"))
+wrong = [
+    f"{name}: uv.lock has {', '.join(map(str, pinned[name]))}; this image has {version}"
+    for name, version in sorted(image.items())
+    if name in pinned and version not in pinned[name]
+]
+if len(sys.argv) == 1 and "pytest" not in pinned:
+    wrong.append(f"pytest: missing from uv.lock; this image has {image['pytest']}")
+if python not in SpecifierSet(lock.get("requires-python", "")):
+    wrong.append(f"python: uv.lock requires {lock['requires-python']}; this image has {python}")
+if wrong:
+    available = ", ".join(f"{name}=={version}" for name, version in sorted(image.items()))
+    sys.exit(
+        "uv.lock does not match the offline Python image. Nothing was installed or run.\n  "
+        + "\n  ".join(wrong)
+        + f"\nAvailable: python=={python}, {available}"
+    )
+os.environ["PATH"] = os.path.dirname(sys.executable) + ":" + os.environ["PATH"]
+args = ["-m", "pytest"]
+if len(sys.argv) > 1:
+    name = sys.argv[1]
+    try:
+        with open("pyproject.toml", "rb") as file:
+            args = tomllib.load(file)["tool"]["t3"]["python"][name]
+        if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
+            raise ValueError("expected a non-empty list of Python arguments")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"Check [tool.t3.python] task {name} in pyproject.toml: {error}")
+os.execv(sys.executable, ["python", *args])

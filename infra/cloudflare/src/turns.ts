@@ -1,3 +1,4 @@
+import { directory, linked, threadInput, signatureOf, isPost } from "./threads.ts";
 import { proposalEvents } from "./proposal.ts";
 import { childEvents, childTask, type Peers } from "./peers.ts";
 import { cloud, type Delegation } from "./peerRpc.ts";
@@ -230,7 +231,10 @@ function messageEvents(
   run: OrchestrationV2Run,
   text: string,
   at: DateTime.Utc,
-  input?: Pick<Dispatch, "messageId" | "createdBy" | "creationSource" | "scheduledTaskId">,
+  input?: Pick<
+    Dispatch,
+    "messageId" | "createdBy" | "creationSource" | "scheduledTaskId" | "senderThreadId"
+  >,
   reply: {
     messageId?: MessageId;
     startedAt?: DateTime.Utc | null;
@@ -247,6 +251,7 @@ function messageEvents(
     ? {
         createdBy: input.createdBy,
         creationSource: input.creationSource,
+        ...(input.senderThreadId ? { senderThreadId: input.senderThreadId } : {}),
         ...(input.scheduledTaskId ? { scheduledTaskId: input.scheduledTaskId } : {}),
       }
     : { createdBy: "agent" as const, creationSource: "provider" as const };
@@ -383,13 +388,17 @@ const make = Effect.fn("Turns.make")(function* (
       .toArray();
   const active = (id: string) => running().some((row) => row.project_id === id);
   const pending = () => running().filter((row) => !storage.kv.get("dispatched:" + row.run_id));
-  const dispatch = Effect.fn("Turns.dispatch")(function* (cmd: Dispatch, creation?: ThreadCreated) {
+  const dispatch = Effect.fn("Turns.dispatch")(function* (
+    cmd: Dispatch,
+    creation?: ThreadCreated,
+    internal = false,
+  ) {
     if (!instances.length) return yield* Effect.fail("No model connection configured.");
     if (
       cmd.dispatchMode.type !== "start_immediately" ||
       cmd.attachments.length ||
       !cmd.text.trim() ||
-      cmd.createdBy !== "user" ||
+      (!internal && (cmd.createdBy !== "user" || cmd.senderThreadId)) ||
       cmd.freshContext ||
       cmd.context ||
       cmd.outputSchema ||
@@ -566,6 +575,7 @@ const make = Effect.fn("Turns.make")(function* (
         requestId: runId,
         session: session.id,
         prompt,
+        fromAgent: message.createdBy === "agent",
         selection: run.modelSelection,
       });
       storage.kv.put("dispatched:" + runId, true);
@@ -681,6 +691,8 @@ const make = Effect.fn("Turns.make")(function* (
             Effect.andThen(
               Effect.sync(() => {
                 storage.kv.delete("dispatched:" + runId);
+                for (const [key] of storage.kv.list({ prefix: "outgoing:" + runId + ":" }))
+                  storage.kv.delete(key);
                 if (message?.scheduledTaskId)
                   schedule.finish(message.scheduledTaskId, answer.ok ? null : answer.text);
               }),
@@ -702,6 +714,165 @@ const make = Effect.fn("Turns.make")(function* (
           catch: () => "Cannot stop the cloud child.",
         })
       : peers.stop(task);
+  const conversation = Effect.fn("Turns.conversation")(function* (
+    id: string,
+    requestId: string,
+    name: string,
+    raw: unknown,
+  ) {
+    const input = threadInput(name, raw);
+    if (!input) return yield* Effect.fail("Invalid thread arguments.");
+    const source = ThreadId.make(id);
+    const runId = RunId.make(requestId);
+    const thread = yield* projections.findThread(source);
+    const run = yield* projections.getRun(source, runId);
+    if (!thread || run?.status !== "running" || thread.lineage.relationshipToParent === "subagent")
+      return yield* Effect.fail("Inactive root turn.");
+    const { projectId } = thread;
+    const dir = directory(storage, projectId, env.T3_THREAD_SHARES);
+    if ("query" in input) return { threads: dir.list(input.query, source) };
+    const { environmentId } = input;
+    const local = environmentId === cloud.environmentId;
+    const sender = { environmentId: cloud.environmentId, threadId: source, title: thread.title };
+    const denied = "Thread unavailable in this project.";
+    if ("threadId" in input) {
+      if (input.threadId === source) return yield* Effect.fail("Choose another thread.");
+      const target = local ? yield* projections.findThread(input.threadId) : null;
+      const own = local ? target?.projectId === projectId : !!dir.remote(input);
+      if (!own && !dir.shared(input)) return yield* Effect.fail(denied);
+      if (
+        local &&
+        (!target ||
+          target.deletedAt ||
+          target.archivedAt ||
+          target.lineage.relationshipToParent === "subagent")
+      )
+        return yield* Effect.fail(denied);
+      if (!isPost(input)) {
+        if (local)
+          return name === "t3_thread_wait"
+            ? yield* dir.wait(input.threadId)
+            : { ...dir.latest(input.threadId), messages: dir.read(input.threadId) };
+        const client = yield* peers.machine(environmentId);
+        if (name === "t3_thread_wait") return yield* client.follow({ ...input, runId: null });
+        return yield* client.conversation(input);
+      }
+      if (!own || (target && target.modelSelection.model !== cloud.modelSelection.model))
+        return yield* Effect.fail("Send only to project Opus or Neon threads.");
+    }
+    const message = yield* projections.getRunMessage(source, runId);
+    if (message?.createdBy !== "user")
+      return yield* Effect.fail("Agent messages cannot start further turns.");
+    const { kv, sql } = storage;
+    const prefix = "outgoing:" + runId + ":";
+    const key = prefix + input.clientRequestId;
+    const signature = signatureOf(input);
+    const previous = kv.get<string>(key);
+    if (previous && previous !== signature)
+      return yield* Effect.fail("clientRequestId was reused with different arguments.");
+    if (!previous && Array.from(kv.list({ prefix })).length >= 10)
+      return yield* Effect.fail("At most ten messages or launches per turn.");
+    kv.put(key, signature);
+    if (!local) {
+      const client = yield* peers.machine(environmentId);
+      const result =
+        "title" in input
+          ? yield* client.launch({
+              parent: sender,
+              requestId: key,
+              independent: true,
+              input: {
+                machine: environmentId,
+                model: input.model,
+                title: input.title,
+                task: input.message,
+              },
+            })
+          : yield* client.conversation({
+              environmentId,
+              threadId: input.threadId,
+              send: { sender, requestId: key, message: input.message },
+            });
+      const ref = {
+        environmentId,
+        threadId: result.threadId,
+        title: "title" in input ? input.title : dir.remote(input)!.title,
+      };
+      dir.remember(ref);
+      return { ...linked(ref), runId: result.runId };
+    }
+    // The message and run commit together. Replaying after a lost reply reuses both.
+    return yield* serial(
+      Effect.gen(function* () {
+        const prior = sql
+          .exec<{ threadId: string; runId: string; title: string }>(
+            "SELECT m.thread_id AS threadId,m.run_id AS runId,t.title FROM orchestration_v2_projection_messages m JOIN orchestration_v2_projection_threads t USING(thread_id) WHERE m.message_id=?",
+            key,
+          )
+          .toArray()[0];
+        if (prior)
+          return {
+            ...linked({
+              environmentId,
+              threadId: ThreadId.make(prior.threadId),
+              title: prior.title,
+            }),
+            runId: prior.runId,
+          };
+        const author = { createdBy: "agent", creationSource: "mcp" } as const;
+        const threadId = "title" in input ? ThreadId.make(uuid()) : input.threadId;
+        const target = "title" in input ? null : yield* projections.findThread(threadId);
+        if (
+          "title" in input
+            ? input.model !== cloud.modelSelection.model
+            : target?.projectId !== projectId ||
+              target.modelSelection.model !== cloud.modelSelection.model ||
+              target.deletedAt ||
+              target.archivedAt
+        )
+          return yield* Effect.fail(denied);
+        const creation =
+          "title" in input
+            ? threadCreated(
+                {
+                  ...author,
+                  threadId,
+                  projectId,
+                  title: input.title,
+                  modelSelection: cloud.modelSelection,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  branch: null,
+                },
+                yield* DateTime.now,
+              )
+            : undefined;
+        yield* dispatch(
+          {
+            ...author,
+            type: "message.dispatch",
+            senderThreadId: source,
+            threadId,
+            commandId: CommandId.make(key),
+            messageId: MessageId.make(key),
+            text: input.message,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          },
+          creation,
+          true,
+        );
+        return {
+          ...linked({
+            environmentId,
+            threadId,
+            title: "title" in input ? input.title : target!.title,
+          }),
+          ...dir.latest(threadId),
+        };
+      }),
+    );
+  });
   const delegate = Effect.fn("CloudAgent.delegate")(function* (
     id: string,
     requestId: string,
@@ -869,6 +1040,7 @@ const make = Effect.fn("Turns.make")(function* (
     peers,
     stop,
     delegate,
+    conversation,
     serial,
     revision,
     details,

@@ -57,6 +57,7 @@ export interface Env extends Partial<Hosted> {
   HANDS: DurableObjectNamespace;
   T3_PEER?: string;
   T3_CONNECTORS?: string;
+  T3_THREAD_SHARES?: string;
   T3_OPUS?: string;
   T3_RELEASE?: string;
   T3_MACHINE?: string;
@@ -116,6 +117,24 @@ export class Environment extends DurableObject<Env> {
   async targets() {
     const linked = this.peers.targets().filter((t) => t.environmentId !== cloud.environmentId);
     return this.env.T3_OPUS ? [cloud, ...linked] : linked;
+  }
+  async conversation(
+    threadId: string,
+    runId: string,
+    name: string,
+    input: unknown,
+  ): Promise<unknown> {
+    return this.services.runPromise(
+      Effect.flatMap(Turns, (t) => t.conversation(threadId, runId, name, input)).pipe(
+        Effect.timeout("45 seconds"),
+        Effect.catch((e) =>
+          Effect.succeed({
+            error:
+              typeof e === "string" ? e : "T3 thread unavailable. Retry with the same request ID.",
+          }),
+        ),
+      ),
+    );
   }
   async delegate(
     threadId: string,

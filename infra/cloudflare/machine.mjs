@@ -9,10 +9,7 @@ import * as NodeUtil from "node:util";
 import { Hand, Remote } from "nanocode-ts";
 import WebSocket from "ws";
 
-const tests = new Map([
-  ["cargo test", ["rust:1-slim", "cargo test --offline"]],
-  ["node --test", ["node:24-slim", "node --test"]],
-]);
+import { nativeCommand } from "./cloud-test/commands.ts";
 const token = NodeFS.readFileSync(
   NodePath.join(NodeOS.homedir(), ".config/t3-cloudflare/machine"),
   "utf8",
@@ -30,9 +27,9 @@ let cache = new Map();
 let busy = false;
 
 async function test(job, signal) {
-  const target = tests.get(job.command);
+  const target = typeof job.command === "string" && nativeCommand(job.command);
   if (!target || job.files.length > 1024) throw new Error("Invalid test job");
-  const [image, command] = target;
+  const { image, argv } = target;
   const missing = job.files.filter((f) => f.data === undefined && !cache.has(f.hash));
   if (missing.length) return { missing: missing.map((f) => f.hash) };
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-test-"));
@@ -99,7 +96,9 @@ async function test(job, signal) {
         image,
         "sh",
         "-c",
-        "mkdir work && cd work && tar -xf - && timeout -k 2 30 " + command,
+        'mkdir work && cd work && tar -xf - && timeout -k 2 30 "$@"',
+        "sh",
+        ...argv,
       ],
       { timeout: 38000, maxBuffer: 65536, signal },
     );
@@ -107,6 +106,9 @@ async function test(job, signal) {
     running.child.stdin.end(archive.stdout);
     const result = await running.catch((error) => error);
     const code = result instanceof Error ? result.code : 0;
+    // A Hand may have only the Node and Rust images. Let another target take this job.
+    if (code === 125 && /No such image|Unable to find image/i.test(result.stderr))
+      return { unavailable: "offline" };
     const exited = typeof code === "number";
     // Killing the Docker client can leave its container running.
     if (!exited) await execFile("docker", ["rm", "-f", container]).catch(() => {});
@@ -183,7 +185,7 @@ const hand = await Hand.connect(await WebAssembly.compile(NodeFS.readFileSync(wa
           type: "object",
           required: ["command", "files"],
           properties: {
-            command: { type: "string", enum: [...tests.keys()] },
+            command: { type: "string" },
             files: { type: "array", items: { type: "object" } },
           },
         },

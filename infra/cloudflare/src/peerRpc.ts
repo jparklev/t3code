@@ -69,6 +69,18 @@ export const ToolOutput = Schema.Struct({
   error: Schema.optionalKey(Schema.String),
 });
 export type ToolOutput = typeof ToolOutput.Type;
+// Separate from tools and callTool, so an older bridge cannot mistake these for T3 tools.
+export const McpTools = Schema.Struct({
+  projectId: Schema.String,
+  server: Schema.String,
+  names: Schema.Array(Schema.String),
+});
+export const McpCall = Schema.Struct({
+  projectId: Schema.String,
+  server: Schema.String,
+  name: Schema.String,
+  input: Schema.Record(Schema.String, Schema.Unknown),
+});
 const ref = Schema.Struct({ environmentId: EnvironmentId, ...Child.fields });
 export const PeerRpc = RpcGroup.make(
   Rpc.make("discover", {
@@ -79,9 +91,29 @@ export const PeerRpc = RpcGroup.make(
       input: Delegation,
       requestId: Schema.String,
       parent: OrchestrationV2DelegatedFrom,
+      independent: Schema.optional(Schema.Boolean),
       files: Schema.optional(Files),
     },
     success: Child,
+    error: Schema.String,
+  }),
+  Rpc.make("conversation", {
+    payload: {
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      send: Schema.optional(
+        Schema.Struct({
+          sender: OrchestrationV2DelegatedFrom,
+          message: Schema.String,
+          requestId: Schema.String,
+        }),
+      ),
+    },
+    success: Schema.Struct({
+      ...Child.fields,
+      status: Schema.String,
+      messages: Schema.Array(Schema.Struct({ role: Schema.String, text: Schema.String })),
+    }),
     error: Schema.String,
   }),
   Rpc.make("follow", {
@@ -95,6 +127,12 @@ export const PeerRpc = RpcGroup.make(
     success: Schema.Array(ToolInfo),
     error: Schema.String,
   }),
+  Rpc.make("mcpTools", {
+    payload: McpTools,
+    success: Schema.Array(ToolInfo),
+    error: Schema.String,
+  }),
+  Rpc.make("callMcpTool", { payload: McpCall, success: ToolOutput, error: Schema.String }),
   Rpc.make("callTool", {
     payload: {
       environmentId: EnvironmentId,

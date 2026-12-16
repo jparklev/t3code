@@ -1,3 +1,4 @@
+import { threadTools } from "./threads.ts";
 import { History } from "./history.ts";
 import { fork, merge, type Update } from "./fork.ts";
 import { projectTools, memory } from "./memory.ts";
@@ -27,6 +28,7 @@ export type Job = {
   requestId: string;
   session: string;
   prompt: string;
+  fromAgent?: boolean;
   selection: ModelSelection;
 };
 export type Answer = { ok: boolean; text: string; conflict?: Edit[] };
@@ -556,7 +558,8 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           host.nativeTest(command, files),
         )
       : shell.workspace();
-    const targets = this.env.T3_PEER || this.env.T3_OPUS ? await host.targets() : [];
+    const targets =
+      !job.fromAgent && (this.env.T3_PEER || this.env.T3_OPUS) ? await host.targets() : [];
     const delegate = makeDelegation(targets, async (call, input) => {
       try {
         const changes =
@@ -571,12 +574,20 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const remote: Contracts.HostTool[] = this.env.T3_CONNECTORS
       ? await host.connectors(projectId)
       : [];
-    const tools = [...(delegate ? [delegate.tool] : []), ...projectTools, ...remote];
+    const conversations = threadTools(targets);
+    const tools = [
+      ...conversations,
+      ...(delegate ? [delegate.tool] : []),
+      ...projectTools,
+      ...remote,
+    ];
     const actions: NonNullable<Contracts.RuntimeOptions["tools"]> = {
       async call(name, input, signal, context) {
         signal.throwIfAborted();
         if (context.subagent) return { error: "Root tools only." };
         if (name === delegate?.tool.name) return delegate.host.call(name, input, signal, context);
+        if (conversations.some((t) => t.name === name))
+          return host.conversation(job.threadId, job.requestId, name, input);
         if (name === "project_history") return project.listHistory(job.requestId);
         if (name === "project_memory") return project.memory(job.requestId, input);
         if (remote.some((t) => t.name === name)) return host.callConnector(projectId, name, input);

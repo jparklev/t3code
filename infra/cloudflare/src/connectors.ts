@@ -14,25 +14,30 @@ import type { Peers } from "./peers.ts";
 type Endpoint = { readonly url: string; readonly headers?: Readonly<Record<string, string>> };
 
 const tools = Schema.Array(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]+$/)));
+// No underscores in a connector name, so `name__tool` splits one way only.
+const Name = McpServerName.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,23}$/));
+const Remote = Schema.Struct({
+  url: Schema.String.check(
+    Schema.makeFilter((url) => parseCredentialDestination(url) !== undefined),
+  ),
+  headers: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+  tools,
+});
 const Grant = Schema.Union([
-  Schema.Struct({ t3: EnvironmentId, tools }),
-  Schema.Struct({
-    url: Schema.String.check(
-      Schema.makeFilter((url) => parseCredentialDestination(url) !== undefined),
-    ),
-    headers: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
-    tools,
-  }),
+  Schema.Struct({ t3: EnvironmentId, server: Schema.optionalKey(Name), tools }),
+  Remote,
 ]);
 type Grant = typeof Grant.Type;
-// No underscores in a connector name, so `name__tool` splits one way only.
-const Config = Schema.Record(
-  Schema.String,
-  Schema.Record(McpServerName.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,23}$/)), Grant),
+const strict = { onExcessProperty: "error" } as const;
+const decodeConfig = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Record(Name, Grant))),
+  strict,
 );
-const decodeConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(Config), {
-  onExcessProperty: "error",
-});
+// A linked machine's own servers, { projectId: { server: endpoint and tools } }.
+export const decodeLocalServers = Schema.decodeUnknownEffect(
+  Schema.Record(Schema.String, Schema.Record(Name, Remote)),
+  strict,
+);
 
 const grants = Effect.fn("Connectors.grants")(function* (
   projectId: string,
@@ -111,7 +116,11 @@ export async function connectors(
 ): Promise<Contracts.HostTool[]> {
   const list = Effect.fn("Connectors.list")(function* ([connector, grant]: [string, Grant]) {
     const found = yield* (
-      "t3" in grant ? peers.tools(grant.t3, grant.tools) : listReadOnly(grant, grant.tools)
+      !("t3" in grant)
+        ? listReadOnly(grant, grant.tools)
+        : grant.server
+          ? peers.mcpTools(grant.t3, { projectId, server: grant.server, names: grant.tools })
+          : peers.tools(grant.t3, grant.tools)
     ).pipe(
       Effect.timeout("15 seconds"),
       // One unavailable source must not block the turn.
@@ -156,9 +165,10 @@ export async function callConnector(
       if (!grant?.tools.includes(tool))
         return { error: "This project has no such connector tool." };
       if (!Predicate.isReadonlyObject(input)) return { error: "Expected an object." };
-      return yield* "t3" in grant
-        ? peers.callTool(grant.t3, tool, input)
-        : callReadOnly(grant, tool, input);
+      if (!("t3" in grant)) return yield* callReadOnly(grant, tool, input);
+      return yield* grant.server
+        ? peers.callMcpTool(grant.t3, { projectId, server: grant.server, name: tool, input })
+        : peers.callTool(grant.t3, tool, input);
     }).pipe(
       Effect.timeout("75 seconds"),
       Effect.catchCause(() =>
@@ -176,7 +186,7 @@ export const projectServers = (id: string, config?: string) =>
       mcpServers: rows.map(([name, grant]) => ({
         name,
         summary:
-          ("t3" in grant ? "Linked T3" : "Remote MCP") +
+          (!("t3" in grant) ? "Remote MCP" : grant.server ? "Linked MCP" : "Linked T3") +
           " · " +
           grant.tools.length +
           " read-only tools",

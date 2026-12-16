@@ -1,3 +1,4 @@
+import { nativeCommand } from "../cloud-test/commands.ts";
 import type {
   DurableObjectNamespace,
   DurableObjectStorage,
@@ -74,15 +75,12 @@ export function nativeTests(
     ...host,
     instructions: [
       host.instructions,
-      "At /workspace, run exactly cargo test or node --test as a standalone command for isolated, offline native tests. Only the test output returns. All other commands use the virtual shell.",
+      "At /workspace, run exactly cargo test, node --test, python -m pytest or t3 run NAME (a project task in pyproject.toml under [tool.t3.python]) as a standalone command for isolated, offline native tests. Only the test output returns. Python needs a uv.lock matching its fixed image; a mismatch lists the available versions. Choose tests with testpaths or addopts in pyproject.toml. All other commands use the virtual shell.",
     ].join("\n"),
     run: async (request, signal) => {
-      const command = request.command.trim();
-      if (
-        request.cwd !== "/workspace" ||
-        !["cargo test", "node --test"].includes(command) ||
-        request.stdin
-      )
+      // Models often restate the current directory. Never parse a general shell pipeline.
+      const command = request.command.trim().replace(/^cd[ \t]+\/workspace\/?[ \t]*&&[ \t]*/, "");
+      if (request.cwd !== "/workspace" || !nativeCommand(command) || request.stdin)
         return host.run(request, signal);
       try {
         signal.throwIfAborted();

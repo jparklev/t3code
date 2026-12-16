@@ -76,15 +76,31 @@ machine's T3 environment ID. For example,
 {
   "PROJECT_UUID": {
     "docs": { "url": "https://example.org/mcp", "tools": ["search"] },
+    "data": { "t3": "ENVIRONMENT_ID", "server": "acumen", "tools": ["stats"] },
     "mac": { "t3": "ENVIRONMENT_ID", "tools": ["t3_thread_read"] }
   }
 }
 ```
 
-For linked tools also set `~/.config/t3-cloudflare/tools.json` on the bridge host,
-for example `{"ENVIRONMENT_ID":["t3_thread_read"]}`. Restart older bridges after
-upgrading. The file is reread on each call. This grants access to the named
-tool across the scope of that machine link. Grant it only if that scope is appropriate.
+For linked tools also set `~/.config/t3-cloudflare/tools.json` on the bridge host
+(mode 600). Restart the bridge after upgrading its code. It rereads grants on each call.
+
+```json
+{
+  "mcp": {
+    "PROJECT_UUID": {
+      "acumen": { "url": "http://127.0.0.1:8080/mcp", "tools": ["stats"] }
+    }
+  },
+  "ENVIRONMENT_ID": ["t3_thread_read"]
+}
+```
+
+The `data` grant routes to the bridge for the selected environment. The URL and optional
+`headers` stay on the bridge host. Only tools in both lists are eligible. Loopback refers
+to that host. Use HTTPS elsewhere. The separate `mac` grant above enables a built-in
+T3 tool across the entire machine link. Omit that grant and its environment list
+if you want only project-scoped access.
 The Worker checks the project grant and the server's `readOnlyHint` before calling
 any tool. The hint is self-reported. Use trusted servers that keep secrets out of
 results. T3's `tools.list` shows configured grants. Roots see available tools as
@@ -150,6 +166,36 @@ hourly at minute 17 UTC or on manual dispatch. GitHub can delay scheduled
 workflows. A failed push, including one that needs permission to change a
 workflow, stops the release before deployment. A failed check is recorded
 in the T3 thread. The build gets neither the repository token nor Worker secrets.
+
+### Independent conversations
+
+Ask a root agent to find a design discussion and start a separate investigation.
+`t3_thread_list` searches titles and cloud messages in this project (up to 50 recent
+matches), plus the titles of linked or shared threads. `t3_thread_read` returns
+the latest 12 messages, up to 3,500 characters each. `t3_thread_wait` waits up to
+15 seconds for the latest run. A thread can continue after its caller finishes.
+
+`t3_thread_launch` starts a top-level thread. Cloud Opus starts from the project's
+latest published files and merges its own successful changes. A linked Opus or
+Neon starts in an empty T3 scratch folder under the link's approval settings.
+`t3_thread_send` follows up in an idle project Opus or Neon thread. For either
+operation, reuse the same clientRequestId for retries within a turn. A user or
+schedule can initiate up to ten such operations per turn. A cloud turn started
+by another agent cannot start further threads or delegate. Use delegation below
+for isolated proposals that require review.
+
+For optional read-only access to an existing conversation from another project
+or linked machine, set the `T3_THREAD_SHARES` Worker secret. Give the receiving
+project only the specific references it needs. The example shows a cloud thread.
+Use the linked machine's environment ID for an external thread.
+
+```json
+{
+  "PROJECT_UUID": [
+    { "environmentId": "cloudflare", "threadId": "THREAD_ID", "title": "Design decisions" }
+  ]
+}
+```
 
 ### Delegating from Cloudflare
 
@@ -274,11 +320,27 @@ process running on each machine you want in the pool. Each accepts one test at a
 ```sh
 docker pull rust:1-slim
 docker pull node:24-slim
+docker build --target python -t t3-python:3.13-duckdb1.5.2-v2 cloud-test
 pnpm run machine https://YOUR-WORKER.workers.dev my-mac
 ```
 
-The adapter connects a tools-only Nanocode Hand to its own HandRelay. Only standalone `cargo test` and
-`node --test` commands at `/workspace` trigger a fresh offline container.
+The adapter connects a tools-only Nanocode Hand to its own HandRelay. Standalone `cargo test`,
+`node --test`, `python -m pytest` and `t3 run NAME` at `/workspace` trigger a fresh offline container.
+Define Python tasks in the project's `pyproject.toml`. Each task supplies an argument
+list to Python inside the container. For example, run `t3 run standing` with this table.
+
+```toml
+[tool.t3.python]
+standing = ["-m", "pytest", "-q", "tests/test_v2_views.py", "tests/test_v2_rebuild.py"]
+```
+
+The Python profile uses 3.13.11 and a fixed set of hash-pinned wheels in
+[requirements.txt](cloud-test/requirements.txt), including DuckDB 1.5.2 and pytest 9.0.3.
+The runner checks the project's `uv.lock` for Python and version conflicts with
+the image. It does not install missing packages. Imports outside the profile can
+fail. Build this image on each Hand before using the Python commands. Redeploy
+the build service when the profile changes.
+
 There are no host mounts. Cargo runs offline, so dependencies must be vendored
 or unnecessary. The first request sends the virtual checkout, subsequent
 requests send a manifest and changed contents. Reconnecting clears the cache.

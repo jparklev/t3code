@@ -1,6 +1,7 @@
+import { nativeTests } from "./src/machine.ts";
 import { openRevision, publish } from "./src/revisions.ts";
 import { fork, merge } from "./src/fork.ts";
-import { SqlFileSystem } from "nanocode-ts/bash";
+import { MemoryFileSystem, SqlFileSystem } from "nanocode-ts/bash";
 import { applyEdits, changes, overlay, readTree } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
 import { coordinate } from "./src/delegate.ts";
@@ -778,6 +779,41 @@ it.live(
           { ...row, type: "assistant_message", text: "hello", phase: "final_answer" },
         ],
       );
+      // Exercise the real Nanocode tool host. Another project's thread ID is not a grant.
+      yield* client["orchestration.dispatchCommand"](send(thread.id, "Find our sibling."));
+      const peer = { environmentId: "cloudflare", threadId: sibling };
+      const foreign = all.find((t) => t.projectId !== once.projectId)!;
+      let request = yield* Queue.take(requests);
+      for (const [n, name, args, expected] of [
+        [1, "t3_thread_list", { query: "sibling" }, sibling],
+        [2, "t3_thread_read", peer, "hello"],
+        [3, "t3_thread_wait", peer, "completed"],
+        [4, "t3_thread_read", { ...peer, threadId: foreign.id }, "unavailable in this project"],
+        [
+          5,
+          "t3_thread_send",
+          { ...peer, clientRequestId: "follow", message: "hi" },
+          "Send only to project Opus",
+        ],
+      ] as const) {
+        respond(
+          request.socket,
+          [],
+          [
+            {
+              ...tool,
+              id: "fc_t" + n,
+              call_id: "call_t" + n,
+              name,
+              arguments: JSON.stringify(args),
+            },
+          ],
+        );
+        request = yield* Queue.take(requests);
+        NodeAssert.ok(request.frame.includes(expected), request.frame.slice(-1000));
+      }
+      respond(request.socket);
+      NodeAssert.equal(yield* answer(client, thread.id, 3), "hello");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -936,4 +972,38 @@ it("forks a large workspace lazily and resumes the same proposal after reopening
   } finally {
     db.close();
   }
+});
+
+it("routes standalone project tasks and keeps compound commands virtual", async () => {
+  const fs = MemoryFileSystem.create();
+  await fs.mkdir("/workspace");
+  const ran: string[] = [];
+  const output = { exit_code: 0, stdout: "", stderr: "", truncated: false };
+  const host = nativeTests(
+    {
+      read: async () => null,
+      write: async () => {},
+      remove: async () => {},
+      run: async ({ command }) => {
+        ran.push("virtual:" + command);
+        return output;
+      },
+    },
+    fs,
+    async (command) => {
+      ran.push(command);
+      return { output };
+    },
+  );
+  const signal = new AbortController().signal;
+  const run = (command: string) =>
+    host.run({ command, cwd: "/workspace", timeout_ms: null }, signal);
+  await run("cd /workspace && t3 run standing");
+  await run("t3 run standing; echo no");
+  await run("python -m pytest");
+  NodeAssert.deepEqual(ran, [
+    "t3 run standing",
+    "virtual:t3 run standing; echo no",
+    "python -m pytest",
+  ]);
 });
