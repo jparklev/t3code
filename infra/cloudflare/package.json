@@ -4,6 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "vp test run --config ../../vite.config.ts --dir .",
+    "test:codex": "T3_TEST_CODEX=1 vp test run --config ../../vite.config.ts --dir .",
+    "dev:codex": "node schema.ts && node codex.ts",
     "dev": "node schema.ts && wrangler dev --local --ip 127.0.0.1",
     "build": "node schema.ts && wrangler deploy --dry-run"
   },

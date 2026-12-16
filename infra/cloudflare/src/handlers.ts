@@ -1,4 +1,3 @@
-import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
   CloudflareWsRpcGroup as group,
   DEFAULT_SERVER_SETTINGS,
@@ -11,6 +10,8 @@ import {
   CommandId,
   EventId,
   ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   ProjectReadFileError,
   ProjectWriteFileError,
   OrchestrationDispatchCommandError,
@@ -27,12 +28,10 @@ import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
-import * as Semaphore from "effect/Semaphore";
+import { Turns } from "./turns.ts";
+import { model } from "./agent.ts";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { Bash, SqlFileSystem } from "nanocode-ts/bash";
-import { Sql } from "nanocode-ts/cloudflare";
-import psh from "nanocode-ts/psh.wasm";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
 import { EventStoreV2 } from "../../../apps/server/src/orchestration-v2/EventStore.ts";
 import { ProjectStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectStore.ts";
@@ -53,7 +52,7 @@ function branchArg(name: string) {
   return name;
 }
 
-export const handlers = (storage: DurableObjectStorage) =>
+export const handlers = (enabled: boolean) =>
   group.toLayer(
     Effect.gen(function* () {
       const sink = yield* EventSinkV2;
@@ -61,10 +60,8 @@ export const handlers = (storage: DurableObjectStorage) =>
       const projects = yield* ProjectStoreV2;
       const projections = yield* ProjectionStoreV2;
       const receipts = yield* CommandReceiptStoreV2;
-      const revision = yield* SubscriptionRef.make(0);
-      const changed = SubscriptionRef.update(revision, (n) => n + 1);
-      const serial = (yield* Semaphore.make(1)).withPermit;
-      const db = Sql.create(storage);
+      const turns = yield* Turns;
+      const { revision, changed, serial } = turns;
       const create = Effect.fn("CloudProject.create")(function* (name: string) {
         const now = yield* DateTime.now;
         const projectId = ProjectId.make(SecureRandom.uuidV4Unsafe());
@@ -88,8 +85,16 @@ export const handlers = (storage: DurableObjectStorage) =>
         return { projectId, workspaceRoot };
       });
       const dispatch = Effect.fn("CloudThread.dispatch")(function* (cmd: OrchestrationV2Command) {
+        if (cmd.type !== "thread.create" && cmd.type !== "message.dispatch")
+          return yield* Effect.fail("Unsupported command.");
+        const prior = yield* receipts.getByCommandId(cmd.commandId);
+        if (Option.isSome(prior)) {
+          if (prior.value.threadId !== cmd.threadId || prior.value.commandType !== cmd.type)
+            return yield* Effect.fail("Command ID already used.");
+          return { sequence: prior.value.resultSequence };
+        }
+        if (cmd.type === "message.dispatch") return yield* turns.dispatch(cmd);
         if (
-          cmd.type !== "thread.create" ||
           cmd.worktreePath ||
           cmd.initialMessage ||
           cmd.titleRenamed ||
@@ -113,12 +118,6 @@ export const handlers = (storage: DurableObjectStorage) =>
           createdBy,
           creationSource,
         } = cmd;
-        const prior = yield* receipts.getByCommandId(commandId);
-        if (Option.isSome(prior)) {
-          if (prior.value.threadId !== threadId || prior.value.commandType !== cmd.type)
-            return yield* Effect.fail("Command ID already used.");
-          return { sequence: prior.value.resultSequence };
-        }
         if (Option.isNone(yield* projects.get(projectId)))
           return yield* Effect.fail("Unknown project.");
         if (yield* projections.findThread(threadId))
@@ -213,8 +212,8 @@ export const handlers = (storage: DurableObjectStorage) =>
             .some((p) => !p || p === "." || p === ".." || p === ".git" || p.includes("\0"))
         )
           return yield* Effect.fail("Invalid workspace or file path.");
-        const fs = SqlFileSystem.create(db, { scope: project.value.projectId });
-        return yield* virtualIO(() => Bash.create({ fs, cwd: "/workspace", psh }));
+        if (turns.active()) return yield* Effect.fail("Workspace busy with a Codex turn.");
+        return yield* virtualIO(() => turns.open(project.value.projectId));
       });
       const git = <A>(
         cwd: string,
@@ -262,7 +261,34 @@ export const handlers = (storage: DurableObjectStorage) =>
         keybindingsConfigPath: "/keybindings.json",
         keybindings: [],
         issues: [],
-        providers: [],
+        providers: enabled
+          ? [
+              {
+                instanceId: ProviderInstanceId.make("codex"),
+                driver: ProviderDriverKind.make("codex"),
+                displayName: "Nanocode · Codex",
+                enabled: true,
+                installed: true,
+                version: null,
+                status: "ready",
+                auth: { status: "unknown" },
+                checkedAt: DateTime.formatIso(yield* DateTime.now),
+                supportedRuntimeModes: ["full-access"],
+                supportsTextGeneration: false,
+                models: [
+                  {
+                    slug: model,
+                    name: "Luna",
+                    isDefault: true,
+                    isCustom: false,
+                    capabilities: null,
+                  },
+                ],
+                slashCommands: [],
+                skills: [],
+              },
+            ]
+          : [],
         availableEditors: [],
         observability: {
           logsDirectoryPath: "/logs",

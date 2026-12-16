@@ -1,42 +1,68 @@
-# T3 in a Durable Object
+# T3 and Nanocode in a Durable Object
 
-This experiment runs a single T3 environment inside Cloudflare's local Worker runtime.
-The integration test connects two instances of T3's RPC client, edits files, makes
-commits on two branches, observes a thread creation, restarts the Worker and
-checks the database, command receipt and workspace again.
+One SQLite Durable Object hosts the T3 project and thread stores, the Nanocode
+Codex agent loop, and a separate virtual filesystem per project. The agent
+edits files and runs shell commands and Git inside the Worker. Model inference
+runs at OpenAI.
 
-## Try it
+## Try a real turn
 
-From the repository root with the [T3 prerequisites](../../README.md) installed, run
+Start in the repository root with the [T3 prerequisites](../../README.md) installed.
 
 ```sh
 vp i
 cd infra/cloudflare
 pnpm run test
+pnpm run test:codex
 pnpm run build
 ```
 
-The test creates a temporary database and token. The build runs a Wrangler dry run.
-Neither command needs a Cloudflare account.
+- `test` runs offline with no credentials. It checks the T3 connection, subscriptions,
+  workspace isolation, local Git, command receipts, restart recovery and rejection
+  of model requests when no provider is configured.
+- `test:codex` uses the local ChatGPT sign-in from `CODEX_HOME/auth.json`
+  (default `~/.codex/auth.json`) and consumes two real model turns. It uses a
+  disposable project. The first turn writes and runs a shell program and commits
+  the results. The sending client disconnects after acceptance. A second client
+  sees the reply. After a full Worker restart, the test checks the files, retries
+  the same command, and asks the agent to run the program on new input and recall
+  a codeword. See [protocol.test.ts](protocol.test.ts).
+- `build` runs Wrangler in dry-run mode. It does not deploy anything.
 
-For a persistent local session, create a private `.dev.vars` file here with a random
-`T3_TOKEN` value, then run `pnpm run dev`. Connect to the printed loopback address
-at `/ws` with an `Authorization: Bearer <token>` header. See [the client setup](protocol.test.ts).
-The token grants full access to the one environment. Keep this on loopback.
+## Run a persistent local environment
 
-## What runs where
+Create a private `.dev.vars` in this directory with a random `T3_TOKEN`. Run
+`pnpm run dev:codex` for the local Codex subscription path. [The Node relay](codex.ts)
+keeps the ChatGPT credential in Node and forwards model WebSocket frames over an
+authenticated loopback connection. The relay must stay online during inference.
+It reads the sign-in at startup and does not refresh it.
 
-- At build time, [schema.ts](schema.ts) runs T3's SQLite migrations in memory and
-  extracts the empty orchestration schema. Only fresh databases are supported.
-- At runtime, [the Worker](src/worker.ts) authenticates the WebSocket upgrade.
-  The object owns T3's Effect runtime, SQLite stores, event sink and subscriptions.
-  T3's project planner handles creation. A small command handler emits the
-  initial event for idle threads. Subscribers receive fresh snapshots on changes.
-- [The RPC handlers](src/handlers.ts) map each project to a separate Nanocode
-  SQL filesystem scope in that same object. Local Git runs through Nanocode's
-  WASM shell. Commits require an explicit message and include all files.
+For direct OpenAI Responses API access, put a funded `OPENAI_API_KEY` in
+`.dev.vars` and run `pnpm run dev`. This mode needs no relay. Without a key,
+that command starts the project and Git services alone.
 
-This is a server subset. No pairing flow, web UI hosting, model turns, native
-processes, remotes, machine delegation or WebSocket hibernation are implemented.
-The test exercises the protocol directly. A working desktop connection and a
-deployment on Cloudflare are still unverified.
+Use the T3 RPC client with the printed loopback address at `/ws` and an
+`Authorization: Bearer <token>` header. The token grants full access to the
+environment, including model usage. Keep this prototype on loopback.
+
+## How a turn runs
+
+1. [The Worker](src/worker.ts) authenticates the connection. [The handlers](src/handlers.ts)
+   accept an idle `thread.create`, followed by a plain text `message.dispatch`
+   in `start_immediately` mode. Select `codex`, `gpt-6-luna`, `full-access` and
+   `default`. Full access applies to the virtual workspace.
+2. [The turn service](src/turns.ts) arms a DO alarm and commits the user message,
+   running state and command receipt through T3's event sink. The alarm reads the
+   persisted run independently of the client socket.
+3. [Nanocode](src/agent.ts) uses the T3 run ID as the request ID and a persistent
+   session per thread. The alarm records the answer and terminal run status.
+   Subscribers receive updated snapshots. Replaying a command ID returns its receipt.
+
+[Schema generation](schema.ts) applies T3 migrations to an empty in-memory database
+and extracts the table definitions at build time. Only fresh databases are supported.
+
+This prototype allows one active turn per environment and locks workspace RPCs
+during a turn. It has no pairing or desktop bootstrap, approval prompts, live token
+streaming, cancellation, native processes, remote Git, machine delegation or
+WebSocket hibernation. Recovery after completed turns is tested. Crash recovery
+mid-tool and a deployment on Cloudflare remain unverified.

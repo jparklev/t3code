@@ -1,10 +1,12 @@
 import * as NodeAssert from "node:assert/strict";
 import { it } from "@effect/vitest";
+import { codexRelay } from "./codex.ts";
 import { generate } from "./schema.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   EnvironmentId,
+  MessageId,
   ProviderInstanceId,
   ThreadId,
   type OrchestrationV2Command,
@@ -51,8 +53,43 @@ const connect = Effect.fn("test.connect")(function* (port: number, token: string
   return session.client;
 });
 
+const live = process.env.T3_TEST_CODEX === "1";
+const send = (threadId: ThreadId, text: string) =>
+  ({
+    type: "message.dispatch",
+    threadId,
+    text,
+    commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+    messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+    attachments: [],
+    createdBy: "user",
+    creationSource: "web",
+    dispatchMode: { type: "start_immediately" },
+  }) as const satisfies OrchestrationV2Command;
+
+const answer = Effect.fn("test.answer")(function* (
+  client: Effect.Success<ReturnType<typeof connect>>,
+  threadId: ThreadId,
+  ordinal: number,
+) {
+  const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
+  for (;;) {
+    const update = (yield* pull)[0];
+    NodeAssert.equal(update.kind, "snapshot");
+    const { messages, runs } = update.projection;
+    const run = runs.at(-1);
+    if (!run || run.ordinal < ordinal || run.status === "running") continue;
+    NodeAssert.equal(run.status, "completed");
+    NodeAssert.equal(runs.length, ordinal);
+    NodeAssert.equal(messages.at(-1)?.role, "assistant");
+    return messages.at(-1)?.text ?? "";
+  }
+});
+
 it.live(
-  "T3 session streams live changes and recovers a thread, receipt and Git workspace across workerd restarts",
+  live
+    ? "Nanocode commits a program after dispatch and remembers it after workerd restarts"
+    : "T3 streams changes and recovers a thread, receipt and Git workspace across workerd restarts",
   () =>
     Effect.gen(function* () {
       // Wrangler resolves build aliases from the process working directory.
@@ -68,6 +105,8 @@ it.live(
       const fs = yield* FileSystem.FileSystem;
       const persistTo = yield* fs.makeTempDirectoryScoped();
       const token = SecureRandom.uuidV4Unsafe();
+      const relay = live ? yield* codexRelay : {};
+      const word = SecureRandom.uuidV4Unsafe().slice(0, 8);
       const start = Effect.acquireRelease(
         Effect.promise(() =>
           unstable_dev("src/worker.ts", {
@@ -79,7 +118,7 @@ it.live(
             logLevel: "error",
             persist: true,
             persistTo,
-            vars: { T3_TOKEN: token },
+            vars: { T3_TOKEN: token, ...relay },
             envFiles: [],
             experimental: {
               disableDevRegistry: true,
@@ -91,7 +130,7 @@ it.live(
         ),
         (worker) => Effect.promise(() => worker.stop()),
       );
-      const { cmd, cwd, sequence } = yield* Effect.scoped(
+      const { cmd, cwd, sequence, proof } = yield* Effect.scoped(
         Effect.gen(function* () {
           const worker = yield* start;
           const { port } = worker;
@@ -158,8 +197,8 @@ it.live(
             title: "Durable thread",
             createdBy: "user",
             creationSource: "web",
-            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
-            runtimeMode: "approval-required",
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-luna" },
+            runtimeMode: "full-access",
             interactionMode: "default",
             branch: null,
             worktreePath: null,
@@ -173,7 +212,28 @@ it.live(
           NodeAssert.equal(update.kind, "snapshot");
           NodeAssert.equal(update.snapshot.snapshotSequence, sequence);
           NodeAssert.equal(update.snapshot.threads[0]?.id, cmd.threadId);
-          return { cmd, cwd, sequence };
+          const prompt = send(
+            cmd.threadId,
+            "Remember the codeword " +
+              word +
+              " for later. Never write the codeword to disk. In /workspace write slug.sh, a POSIX shell script that turns its first argument into a lowercase slug. Replace runs of non-alphanumeric characters with one hyphen and trim edge hyphens. Run it with sh on '  Orbit !! 917 ' and 'Blue__Moon' and save the two output lines to results.txt. Commit slug.sh and results.txt locally using git. Reply only with the full commit hash.",
+          );
+          if (!live) {
+            NodeAssert.equal(config.providers.length, 0);
+            NodeAssert.ok(yield* Effect.isFailure(client["orchestration.dispatchCommand"](prompt)));
+            return { cmd, cwd, sequence, proof: undefined };
+          }
+          NodeAssert.equal(config.providers[0]?.models[0]?.slug, cmd.modelSelection.model);
+          const receipt = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const sender = yield* connect(port, token);
+              return yield* sender["orchestration.dispatchCommand"](prompt);
+            }),
+          );
+          const reply = yield* answer(observer, cmd.threadId, 1);
+          const sha = reply.match(/[0-9a-f]{40}/)?.[0];
+          NodeAssert.ok(sha);
+          return { cmd, cwd, sequence, proof: { prompt, receipt, sha } };
         }),
       );
       const { port } = yield* start;
@@ -202,9 +262,43 @@ it.live(
       NodeAssert.equal(shell.kind, "snapshot");
       NodeAssert.equal(shell.snapshot.threads.length, 1);
       NodeAssert.equal(shell.snapshot.projects.length, 2);
-      NodeAssert.equal(shell.snapshot.snapshotSequence, sequence);
+      if (proof) {
+        NodeAssert.deepEqual(
+          yield* client["orchestration.dispatchCommand"](proof.prompt),
+          proof.receipt,
+        );
+        NodeAssert.equal(
+          (yield* client["projects.readFile"]({
+            cwd,
+            relativePath: "results.txt",
+          })).contents.trim(),
+          "orbit-917\nblue-moon",
+        );
+        const script = yield* client["projects.readFile"]({ cwd, relativePath: "slug.sh" });
+        NodeAssert.ok(script.contents.length > 0);
+        NodeAssert.ok(!script.contents.includes(word));
+        yield* client["orchestration.dispatchCommand"](
+          send(
+            cmd.threadId,
+            "Run sh slug.sh '  T3..Is   HERE!! ' and git rev-parse HEAD. Reply with both outputs and the codeword from my previous message.",
+          ),
+        );
+        const reply = yield* answer(client, cmd.threadId, 2);
+        NodeAssert.ok(reply.includes(word));
+        NodeAssert.ok(reply.includes("t3-is-here"));
+        NodeAssert.ok(reply.includes(proof.sha));
+      } else NodeAssert.equal(shell.snapshot.snapshotSequence, sequence);
       NodeAssert.equal((yield* client["vcs.listRefs"]({ cwd })).totalCount, 2);
       yield* client["vcs.switchRef"]({ cwd, refName: "demo" });
+      if (proof)
+        NodeAssert.equal(
+          (yield* client["projects.readFile"]({
+            cwd,
+            relativePath: "results.txt",
+            allowMissing: true,
+          })).exists,
+          false,
+        );
       NodeAssert.equal(
         (yield* client["projects.readFile"]({ cwd, relativePath: "hello.ts" })).contents,
         "second",

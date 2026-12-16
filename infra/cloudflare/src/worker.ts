@@ -20,6 +20,8 @@ import * as ProjectionStore from "../../../apps/server/src/orchestration-v2/Proj
 import * as Receipts from "../../../apps/server/src/orchestration-v2/CommandReceiptStore.ts";
 import ddl from "../schema.json" with { type: "json" };
 import { CloudflareWsRpcGroup as group } from "@t3tools/contracts";
+import { Turns, turnsLayer } from "./turns.ts";
+import type { Inference } from "./agent.ts";
 import { handlers } from "./handlers.ts";
 
 declare const WebSocketPair: typeof import("@cloudflare/workers-types").WebSocketPair;
@@ -27,9 +29,18 @@ declare const WebSocketPair: typeof import("@cloudflare/workers-types").WebSocke
 interface Env {
   ENVIRONMENT: DurableObjectNamespace;
   T3_TOKEN: string;
+  OPENAI_API_KEY?: string;
+  CODEX_RELAY_PORT?: string;
+  CODEX_RELAY_TOKEN?: string;
 }
 
-const runtime = (storage: DurableObjectStorage) => {
+const runtime = (storage: DurableObjectStorage, env: Env) => {
+  const auth: Inference | undefined =
+    env.CODEX_RELAY_PORT && env.CODEX_RELAY_TOKEN
+      ? { port: Number(env.CODEX_RELAY_PORT), token: env.CODEX_RELAY_TOKEN }
+      : env.OPENAI_API_KEY
+        ? { key: env.OPENAI_API_KEY }
+        : undefined;
   storage.transactionSync(() => {
     if (
       storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'orchestration_events'").toArray()
@@ -45,7 +56,8 @@ const runtime = (storage: DurableObjectStorage) => {
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(storage).pipe(
+    handlers(!!auth).pipe(
+      Layer.provideMerge(turnsLayer(storage, auth)),
       Layer.provide(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
     ),
@@ -54,8 +66,11 @@ const runtime = (storage: DurableObjectStorage) => {
 
 export class Environment {
   private readonly services;
-  constructor(ctx: DurableObjectState) {
-    this.services = runtime(ctx.storage);
+  constructor(ctx: DurableObjectState, env: Env) {
+    this.services = runtime(ctx.storage, env);
+  }
+  alarm() {
+    return this.services.runPromise(Effect.flatMap(Turns, (turns) => turns.alarm));
   }
 
   async fetch() {
