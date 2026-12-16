@@ -20,6 +20,7 @@ import psh from "nanocode-ts/psh.wasm";
 import { runAgent, type Inference } from "./agent.ts";
 import { codexSocket, planModel, type Hosted } from "./hosted.ts";
 import { execution } from "./execution.ts";
+import { connectHands } from "./hands.ts";
 import { discoverProjectSkills, resolveInstructions } from "./instructions.ts";
 import { createShell } from "./shell.ts";
 import type { Row } from "./timeline.ts";
@@ -594,10 +595,13 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const progress = async (update: Progress) => {
       await host.progress(job.threadId, job.requestId, update);
     };
-    const native = this.env.T3_ADMIN
-      ? execution(this.env, projectId, base.revision, () => branch.updates())
-      : undefined;
-    const workspace = native ? native.workspace(shell.workspace()) : shell.workspace();
+    const native =
+      this.env.T3_ADMIN || this.env.CLOUD_TEST
+        ? execution(this.env, projectId, base.revision, () => branch.updates())
+        : undefined;
+    const workspace = shell.workspace();
+    const onlineHands = await host.onlineHands().catch(() => []);
+    const hands = onlineHands.length ? await connectHands(this.env.HANDS, onlineHands) : undefined;
     const targets =
       !job.fromAgent &&
       (this.env.T3_PEER ||
@@ -652,6 +656,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         progress,
         delegation: { tools, host: actions },
         projectInstructions,
+        hands,
       });
       if (text === null) return null;
       try {
@@ -679,6 +684,8 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         ok: false,
         text: "Nanocode could not complete the turn (" + cause + "). Check the model connection.",
       };
+    } finally {
+      await hands?.remote.dispose().catch(() => {});
     }
   }
 }

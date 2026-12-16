@@ -21,8 +21,7 @@
     "sync:home": "node sync-home.mjs",
     "history": "node history.mjs",
     "seed": "node seed.mjs",
-    "prepare-env": "node cloud-test/prepare-env.mjs",
-    "machine": "node machine.mjs",
+    "hand": "node hand.mjs",
     "peer": "node peer.ts",
     "updater": "node update.mjs"
   },

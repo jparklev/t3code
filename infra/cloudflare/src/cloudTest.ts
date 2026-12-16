@@ -1,8 +1,8 @@
-// Lazy, ephemeral Cloudflare Containers fallback for isolated offline native tests.
+// Lazy, ephemeral Cloudflare Containers fallback with normal package-install egress.
 import { Container } from "@cloudflare/containers";
 import type { DurableObjectNamespace } from "@cloudflare/workers-types";
 import type { Contracts } from "nanocode-ts";
-import { nativeCommand, validTimeout } from "../cloud-test/commands.ts";
+import { validCommand, validTimeout } from "../cloud-test/commands.ts";
 export type CloudTestNamespace = DurableObjectNamespace<CloudTestContainer>;
 
 const failure = (stderr: string, exitCode = 1, truncated = false): Contracts.ShellOutput => ({
@@ -36,11 +36,11 @@ function parseShellOutput(raw: string): Contracts.ShellOutput | null {
   }
 }
 
-// Ephemeral, offline container DO. Receives no Worker secrets and destroys its microVM after each run.
+// Ephemeral Linux container DO. Receives no Worker secrets and destroys its microVM after each run.
 export class CloudTestContainer extends Container<unknown> {
   override defaultPort = 8080;
   override sleepAfter = "2m";
-  override enableInternet = false;
+  override enableInternet = true;
   override envVars = {};
 
   private queue: Promise<unknown> = Promise.resolve();
@@ -54,7 +54,8 @@ export class CloudTestContainer extends Container<unknown> {
     seconds: number,
     body: ReadableStream<Uint8Array>,
   ): Promise<Contracts.ShellOutput> {
-    if (!nativeCommand(command) || !validTimeout(seconds)) return failure("Invalid native task.");
+    if (!validCommand(command) || !validTimeout(seconds))
+      return failure("Invalid command or timeout.");
     const run = this.queue.then(() => this.execute(command, seconds, body));
     this.queue = run.catch(() => undefined);
     return run;
@@ -67,7 +68,7 @@ export class CloudTestContainer extends Container<unknown> {
   ): Promise<Contracts.ShellOutput> {
     const controller = new AbortController();
     let timedOut = false;
-    // oxlint-disable-next-line effecttsgo/global-timers -- Bound container cold-start and test execution.
+    // oxlint-disable-next-line effecttsgo/global-timers -- Bound container cold-start and command execution.
     const timer = setTimeout(
       () => {
         timedOut = true;
@@ -92,18 +93,24 @@ export class CloudTestContainer extends Container<unknown> {
       if (parsed) return parsed;
       if (!response.ok) {
         return failure(
-          text.trim().slice(0, 512) || `Cloud test runner returned HTTP ${response.status}.`,
+          text.trim().slice(0, 512) || `Cloud container returned HTTP ${response.status}.`,
         );
       }
-      return failure("Cloud test runner returned an invalid response.");
+      return failure("Cloud container returned an invalid response.");
     } catch (error) {
       if (timedOut) {
-        return failure("Cloud test runner timed out.", 124, true);
+        return failure(`Cloud container timed out after ${seconds}s.`, 124, true);
       }
-      return failure(error instanceof Error ? error.message : "Cloud test runner unavailable.");
+      return failure(error instanceof Error ? error.message : "Cloud container unavailable.");
     } finally {
       clearTimeout(timer);
       await this.destroy().catch(() => undefined);
     }
   }
 }
+
+export default {
+  fetch() {
+    return new Response(null, { status: 404 });
+  },
+};

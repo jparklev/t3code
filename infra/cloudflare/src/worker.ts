@@ -7,7 +7,7 @@ import { cloud, cloudNeon, type Delegation } from "./peerRpc.ts";
 import { Releases } from "./releases.ts";
 import { checkoutStream, type NativeJob } from "./checkout.ts";
 
-import { nativeCommand, validTimeout } from "../cloud-test/commands.ts";
+import { validCommand, validTimeout } from "../cloud-test/commands.ts";
 import { Machines, type Hand, type NativeResult } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
 import { Project, TurnRunner, inference, type Answer, type Progress } from "./project.ts";
@@ -230,13 +230,12 @@ export class Environment extends DurableObject<Env> {
       targets: await Effect.runPromise(targets),
     };
   }
+  async onlineHands() {
+    return this.machine.onlineNames();
+  }
   async nativeTest(job: NativeJob): Promise<NativeResult> {
-    if (!nativeCommand(job.command) || !validTimeout(job.timeoutSeconds))
-      throw new Error("Invalid project task.");
-    if (job.target !== "cloudflare") {
-      const result = await this.machine.run(job);
-      if ("output" in result || job.target !== "auto" || !this.env.CLOUD_TEST) return result;
-    }
+    if (!validCommand(job.command) || !validTimeout(job.timeoutSeconds))
+      throw new Error("Invalid command or timeout.");
     if (!this.env.CLOUD_TEST) return { unavailable: "offline" };
     const slot = crypto.getRandomValues(new Uint8Array(1))[0]! % 4;
     const box = this.env.CLOUD_TEST.getByName("test-" + slot);
@@ -275,6 +274,16 @@ export class Environment extends DurableObject<Env> {
       this.bridge(server);
       const upgrade = { status: 101, webSocket: client };
       return new Response(null, upgrade);
+    }
+    if (path === "/machine") {
+      const authHeader = request.headers.get("Authorization");
+      const authorized =
+        (this.env.T3_MACHINE && authHeader === "Bearer " + this.env.T3_MACHINE) ||
+        (this.env.T3_ADMIN && authHeader === "Bearer " + this.env.T3_ADMIN) ||
+        (!this.env.T3_ADMIN && this.env.T3_TOKEN && authHeader === "Bearer " + this.env.T3_TOKEN);
+      if (!authorized || request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+        return new Response(null, { status: 401 });
+      return this.machine.attach(request);
     }
     if (this.env.T3_ADMIN) {
       const history = path.match(/^\/admin\/projects\/([a-f0-9-]{36})\/(revisions|seed)$/);
@@ -338,16 +347,6 @@ export class Environment extends DurableObject<Env> {
         return this.releases.handle(request, (thread, id, result) =>
           this.finish(thread, id, result),
         );
-      }
-      if (path === "/machine/checkout") return this.machine.download(request, this.env.REVISIONS);
-      if (path === "/machine") {
-        if (
-          !this.env.T3_MACHINE ||
-          request.headers.get("Authorization") !== "Bearer " + this.env.T3_MACHINE ||
-          request.headers.get("Upgrade")?.toLowerCase() !== "websocket"
-        )
-          return new Response(null, { status: 401 });
-        return this.machine.attach(request);
       }
       const response = await hosted(
         request,
@@ -446,6 +445,7 @@ export default {
       ![
         "/ws",
         "/peer",
+        "/machine",
         "/api/auth/session",
         "/api/auth/browser-session",
         "/api/orchestration/shell",

@@ -1,24 +1,14 @@
-// Shared by the virtual shell, Hand and Container. Only the isolated runner interprets
-// project configuration. No project string is interpolated into a shell command.
-type NativeCommand = { image: string; argv: string[]; wheels?: boolean };
-export function nativeCommand(command: string): NativeCommand | undefined {
-  if (command === "cargo test")
-    return { image: "rust:1-slim", argv: ["cargo", "test", "--offline"] };
-  if (command === "node --test") return { image: "node:24-slim", argv: ["node", "--test"] };
-  const python = { image: "t3-python:3.13-v4", argv: ["/opt/python/t3-python"] };
-  if (command === "t3 prepare") return { ...python, argv: [...python.argv, "--prepare"] };
-  const task = /^t3 run ([A-Za-z][\w-]{0,63})$/.exec(command)?.[1];
-  if (task || command === "python -m pytest")
-    return { ...python, argv: [...python.argv, ...(task ? [task] : [])], wheels: true };
+// Shared checkout packing and limits for the ephemeral Cloudflare Linux container.
+export function validCommand(command: string): boolean {
+  return command.trim().length > 0 && command.length <= 4096 && !command.includes("\0");
 }
 
 export const checkoutBytes = 128 * 1024 * 1024;
-export const wheelBytes = 256 * 1024 * 1024;
 export const headerBytes = 12 * 1024 * 1024;
-export const downloadBytes = headerBytes + 1 + checkoutBytes + wheelBytes;
+export const downloadBytes = headerBytes + 1 + checkoutBytes;
 export const checkoutFiles = 50_000;
 export function validTimeout(value: number) {
-  return Number.isInteger(value) && value >= 30 && value <= 900;
+  return Number.isInteger(value) && value >= 10 && value <= 900;
 }
 export type Pack = {
   hash: string;
@@ -27,8 +17,7 @@ export type Pack = {
 };
 export type Header = { packs: Pack[]; removed: string[] };
 
-// The manifest precedes raw concatenated packs on both transports. Verify the entire
-// checkout before materializing it. Only the trusted host ever handles the download.
+// The manifest precedes raw concatenated packs. Verify every pack before materializing.
 export async function unpack(bytes: Uint8Array, cache?: Map<string, Uint8Array>) {
   const end = bytes.indexOf(10);
   if (end < 1 || end > headerBytes || bytes.length > downloadBytes)
@@ -42,7 +31,7 @@ export async function unpack(bytes: Uint8Array, cache?: Map<string, Uint8Array>)
   for (const { files: entries, hash, cached } of packs) {
     const size = entries.reduce((n, e) => n + e.size, 0);
     total += size;
-    if (!Number.isSafeInteger(size) || size < 0 || total > checkoutBytes + wheelBytes)
+    if (!Number.isSafeInteger(size) || size < 0 || total > checkoutBytes)
       throw new Error("Checkout exceeds its size limit.");
     const data = cached ? cache?.get(hash) : bytes.subarray(offset, offset + size);
     if (!cached) offset += size;

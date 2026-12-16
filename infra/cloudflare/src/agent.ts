@@ -3,6 +3,7 @@ import type { ModelSelection } from "@t3tools/contracts";
 import type { Progress } from "./project.ts";
 import { timeline } from "./timeline.ts";
 import { reasoning } from "./models.ts";
+import type { AttachedHands } from "./hands.ts";
 import * as Effect from "effect/Effect";
 import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
 import { AgentRuntime, HostCells, type Contracts } from "nanocode-ts";
@@ -208,6 +209,7 @@ export async function runAgent(input: {
   progress: (update: Progress) => Promise<void>;
   delegation?: { tools: Contracts.HostTool[]; host: ToolHost };
   projectInstructions?: string | undefined;
+  hands?: AttachedHands | undefined;
 }) {
   const claude = "opus" in input.inference || "claudePlan" in input.inference;
   const neon = "neon" in input.inference || "neonPlan" in input.inference;
@@ -251,6 +253,7 @@ export async function runAgent(input: {
         : subscription
           ? "https://chatgpt.com/backend-api/codex"
           : api;
+    const attachedHands = !neon && input.hands?.attached.length ? input.hands : undefined;
     await runtime.open(
       {
         provider,
@@ -290,15 +293,17 @@ export async function runAgent(input: {
               code_mode: !!cells,
               // Delegated tasks take minutes. The default yields to the model every 10 seconds.
               ...(cells ? { cell_yield_ms: 600_000 } : {}),
-              hands: false,
             }
           : {}),
+        hands: !!attachedHands,
+        ...(attachedHands ? { attached_hands: attachedHands.attached } : {}),
         host_cells: !!cells,
         subagents: false,
         ...(input.delegation ? { tools: input.delegation.tools } : {}),
       },
       {
         workspace: input.workspace,
+        ...(attachedHands ? { remote: attachedHands.remote } : {}),
         ...(input.delegation ? { tools: queue?.host ?? input.delegation.host } : {}),
         ...(cells ? { cells } : {}),
         ...transport(input.inference),

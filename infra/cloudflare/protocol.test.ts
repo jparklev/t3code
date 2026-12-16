@@ -1,9 +1,9 @@
-import { unpack } from "./cloud-test/commands.ts";
-import { checkoutStream, prepare as prepareWheels } from "./src/checkout.ts";
-import { Machines, nativeTests } from "./src/machine.ts";
+import { unpack, validCommand } from "./cloud-test/commands.ts";
+import { checkoutStream } from "./src/checkout.ts";
+import { Machines } from "./src/machine.ts";
 import { cloud } from "./src/peerRpc.ts";
 import { inventory } from "./src/resources.ts";
-import { digest, openRevision, publish } from "./src/revisions.ts";
+import { openRevision, publish } from "./src/revisions.ts";
 import { fork, merge, listing } from "./src/fork.ts";
 import { MemoryFileSystem, SqlFileSystem } from "nanocode-ts/bash";
 import { mountHome, PROJECT_DOC_SEPARATOR, resolveInstructions } from "./src/instructions.ts";
@@ -30,8 +30,11 @@ import {
   type ScheduledTaskUpsertInput,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as DateTime from "effect/DateTime";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -1086,8 +1089,8 @@ it.effect("keeps Hand and T3 link grants apart when one computer has both", () =
       [
         ["workspace", "project", "online", "full-access", "files"],
         ["container", "cloudflare", "offline", "isolated", "commands"],
-        ["machine", "lab-1", "online", "isolated", "commands"],
-        ["machine", "old", "offline", "isolated", "commands"],
+        ["machine", "lab-1", "online", "full-access", "files,commands"],
+        ["machine", "old", "offline", "full-access", "files,commands"],
         ["agent", "env-lab", "online", "approval-required", "tasks,project-files,threads"],
         ["agent", "env-reader", "online", "read-only", "threads"],
         ["agent", "env-down", "offline", "approval-required", "tasks,project-files,threads"],
@@ -1305,101 +1308,79 @@ it("forks a large workspace lazily and resumes the same proposal after reopening
   }
 });
 
-it("prepares only the lock's public PyPI wheels and sends them to matching Python jobs", async () => {
-  const bytes = (text: string) => new TextEncoder().encode(text);
-  const objects = new Map<string, Uint8Array>();
-  const bucket = {
-    head: async (key: string) => ({ size: objects.get(key)!.length }),
-    put: async (key: string, data: string) => objects.set(key, bytes(data)),
-    get: async (key: string) => {
-      const data = objects.get(key);
-      return data ? Object.assign(new Response(Buffer.from(data)), { size: data.length }) : null;
-    },
-  };
-  const wheel = bytes("wheel");
-  const hash = await digest(wheel);
-  objects.set("wheel/" + hash, wheel);
-  const run = async (host: string) => {
-    const path = "ab/cd/" + "e".repeat(60) + "/tiny-1-py3-none-any.whl";
-    const lock = bytes(
-      `    { url = "https://${host}/packages/${path}", hash = "sha256:${hash}", size = 5 },\n`,
-    );
-    const pack = {
-      hash: await digest(lock),
-      files: [{ path: "uv.lock", mode: 0o644, size: lock.length }],
-    };
-    objects.set("native/lock", lock);
-    const job = {
-      projectId: "test",
-      revision: null,
-      target: "auto",
-      timeoutSeconds: 300,
-      overlay: { key: "native/lock", pack, removed: [] },
-    };
-    await NodeAssert.rejects(
-      checkoutStream(bucket, {
-        ...job,
-        command: "python -m pytest",
-        overlay: { ...job.overlay, removed: [".t3-wheels/tiny-1-py3-none-any.whl"] },
-      }),
-      /Cannot remove prepared/,
-    );
-    const none = { wheels: [], missing: ["tiny: no wheel"] };
-    const stdout = JSON.stringify({ amd64: { wheels: [hash], missing: [] }, arm64: none });
-    const result = await prepareWheels(
-      bucket as never,
-      { ...job, command: "t3 prepare" },
-      { target: "test", output: { exit_code: 0, stdout, stderr: "", truncated: false } },
-    );
-    const paths = async (command: string, arch?: string) => {
-      const stream = await checkoutStream(bucket, { ...job, command }, new Set(), arch);
-      const { files } = await unpack(new Uint8Array(await new Response(stream).arrayBuffer()));
-      return Array.from(files, (file) => file.path);
-    };
-    return { output: "output" in result ? result.output : null, paths };
-  };
-  const foreign = await run("files.pythonhosted.org.example.com");
-  NodeAssert.equal(foreign.output?.exit_code, 1);
-  NodeAssert.deepEqual(await foreign.paths("python -m pytest"), ["uv.lock"]);
-  const { output, paths } = await run("files.pythonhosted.org");
-  NodeAssert.equal(output?.exit_code, 0);
-  NodeAssert.match(output!.stderr, /arm64 unsupported/);
-  const ready = ["uv.lock", ".t3-wheels/tiny-1-py3-none-any.whl"];
-  NodeAssert.deepEqual(await paths("t3 run standing"), ready);
-  NodeAssert.deepEqual(await paths("t3 run standing", "arm64"), ["uv.lock"]);
-  NodeAssert.deepEqual(await paths("node --test"), ["uv.lock"]);
+it("accepts arbitrary shell commands for ephemeral cloud container runs", () => {
+  NodeAssert.equal(validCommand("uv run pytest -q"), true);
+  NodeAssert.equal(validCommand("pnpm test && cargo test"), true);
+  NodeAssert.equal(validCommand(""), false);
+  NodeAssert.equal(validCommand("   "), false);
+  NodeAssert.equal(validCommand("echo hi\0bad"), false);
 });
 
-it("routes standalone project tasks and keeps compound commands virtual", async () => {
-  const ran: string[] = [];
-  const output = { exit_code: 0, stdout: "", stderr: "", truncated: false };
-  const host = nativeTests(
-    {
-      read: async () => null,
-      write: async () => {},
-      remove: async () => {},
-      run: async ({ command }) => {
-        ran.push("virtual:" + command);
-        return output;
-      },
-    },
-    async (command) => {
-      ran.push(command);
-      return { output, target: "test" };
-    },
-  );
-  const signal = new AbortController().signal;
-  const run = (command: string) =>
-    host.run({ command, cwd: "/workspace", timeout_ms: null }, signal);
-  await run("cd /workspace && t3 run standing");
-  await run("t3 run standing; echo no");
-  await run("python -m pytest");
-  NodeAssert.deepEqual(ran, [
-    "t3 run standing",
-    "virtual:t3 run standing; echo no",
-    "python -m pytest",
-  ]);
-});
+it.live("attaches a real Nanocode Hand over WSS and reports it online in project resources", () =>
+  Effect.gen(function* () {
+    const { start, token } = yield* prepare({});
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+    const { projectId } = yield* client["projects.createNew"]({ name: "Hands test" });
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const handle = yield* spawner.spawn(
+      ChildProcess.make(
+        process.execPath,
+        [path.join(import.meta.dirname, "hand.mjs"), `http://127.0.0.1:${worker.port}`, "lab-test"],
+        {
+          env: {
+            ...process.env,
+            T3CODE_HAND_TOKEN: token,
+            T3CODE_HAND_ROOTS: root,
+            T3CODE_HAND_CWD: root,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      ),
+    );
+    const stderrFiber = yield* handle.stderr.pipe(
+      Stream.decodeText(),
+      Stream.mkString,
+      Effect.forkChild,
+    );
+    let sawAttached = false;
+    yield* handle.stdout.pipe(
+      Stream.decodeText(),
+      Stream.tap((chunk) =>
+        Effect.sync(() => {
+          if (chunk.includes("attached")) sawAttached = true;
+        }),
+      ),
+      Stream.takeUntil((chunk) => chunk.includes("attached")),
+      Stream.runDrain,
+      Effect.timeout("15 seconds"),
+    );
+    if (!sawAttached) {
+      const err = yield* Fiber.join(stderrFiber).pipe(Effect.timeoutOption("2 seconds"));
+      NodeAssert.fail(`Hand never attached. stderr=${Option.getOrElse(err, () => "")}`);
+    }
+    const hand = yield* client["cloudProject.resources"]({ projectId }).pipe(
+      Effect.map((resources) =>
+        resources.targets.find((t) => t.kind === "machine" && t.id === "lab-test"),
+      ),
+      Effect.filterOrFail((target) => target?.status === "online"),
+      Effect.retry({ times: 50 }),
+    );
+    NodeAssert.deepEqual(hand, {
+      kind: "machine",
+      id: "lab-test",
+      label: "lab-test",
+      status: "online",
+      access: "full-access",
+      capabilities: ["files", "commands"],
+      models: [],
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.live("advertises Antigravity Neon alongside Claude when T3_NEON is configured", () =>
   Effect.gen(function* () {

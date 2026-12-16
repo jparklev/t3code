@@ -101,7 +101,7 @@ export async function execute(
         : "This is a standalone investigation in an empty workspace. Only the answer returns."),
     inference: childInference,
     ...(native ? { delegation: { tools: native.tools, host: { call: native.call } } } : {}),
-    workspace: native ? native.workspace(shell.workspace()) : shell.workspace(),
+    workspace: shell.workspace(),
     progress: async (update) => host.progress(task.threadId, task.threadId, update),
     projectInstructions,
   });

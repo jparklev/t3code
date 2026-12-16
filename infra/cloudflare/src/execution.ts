@@ -1,10 +1,9 @@
 import type { Contracts } from "nanocode-ts";
-import { nativeCommand, validTimeout } from "../cloud-test/commands.ts";
+import { validCommand, validTimeout } from "../cloud-test/commands.ts";
 import type { Env } from "./worker.ts";
-import { prepare, withOverlay } from "./checkout.ts";
+import { withOverlay } from "./checkout.ts";
 import type { Update } from "./fork.ts";
-
-import { nativeTests } from "./machine.ts";
+import type { NativeResult } from "./machine.ts";
 
 export function execution(
   env: Env,
@@ -13,69 +12,61 @@ export function execution(
   updates: () => Promise<Pick<Update, "path" | "after" | "mode">[]>,
 ) {
   const host = env.ENVIRONMENT.getByName("default");
-  const run = async (command: string, target?: string, timeoutSeconds?: number) => {
-    if (!nativeCommand(command)) throw new Error("Use a standalone project task or test command.");
-    if (!target || !timeoutSeconds) {
+  const run = async (command: string, timeoutSeconds?: number) => {
+    if (!validCommand(command)) throw new Error("Command must be a non-empty shell string.");
+    if (!timeoutSeconds) {
       const defaults = await host.execution(projectId);
-      target ??= defaults.target;
-      timeoutSeconds ??= defaults.timeoutSeconds;
+      timeoutSeconds = defaults.timeoutSeconds;
     }
-    const job = { projectId, revision, command, target, timeoutSeconds };
-    return withOverlay(env.REVISIONS, await updates(), async (overlay) => {
-      const full = overlay ? { ...job, overlay } : job;
-      const result = await host.nativeTest(full);
-      return command === "t3 prepare" ? prepare(env.REVISIONS, full, result) : result;
-    });
+    const job = { projectId, revision, command, target: "cloudflare", timeoutSeconds };
+    return withOverlay<NativeResult>(
+      env.REVISIONS,
+      await updates(),
+      (overlay) => host.nativeTest(overlay ? { ...job, overlay } : job) as Promise<NativeResult>,
+    );
   };
   const tools: Contracts.HostTool[] = [
     {
       name: "execution_targets",
       effect: "idempotent",
       description:
-        "List where this project's work can go, with live status, access and capabilities, plus the default run_project target and timeout. The workspace is this project's Durable Object: use your own virtual shell there for ordinary file, search, Git and scripting work. Pass a container or machine id to run_project for native dependencies. Pass an agent id to delegate_task or t3_thread_launch, if you have those tools, never to run_project. One computer can be both a machine and an agent. These are separate grants. An online machine can still lack the image a command needs. Then use auto or cloudflare.",
+        "List available execution targets with live status: attached Nanocode Hands (direct execution on your machines), the ephemeral Cloudflare Linux container (fallback with Node, uv/Python, Rust, git, and normal package-install egress), and linked T3 environments for agent delegation.",
       parameters: { type: "object", properties: {}, additionalProperties: false },
     },
     {
       name: "run_project",
       effect: "idempotent",
       description:
-        "Run an isolated offline job on this revision plus current edits. Only output returns. Use auto for an available machine then a fresh Cloudflare container, cloudflare to start a container directly, or a machine id from execution_targets. A named target never falls back. Run t3 prepare once per uv.lock to cache hash-verified public PyPI wheels for later offline jobs on any supported target. Other commands: t3 run NAME from [tool.t3.python] in pyproject.toml, python -m pytest, node --test, cargo test. Use 30–900 seconds. Prefer the project defaults unless the work needs a particular target or duration. Parallelize independent jobs when useful.",
+        "Run any shell command inside a fresh ephemeral Cloudflare Linux container (Node 24, uv/Python, Rust/Cargo, git, normal package-install egress) on this revision plus current edits. Use attached Nanocode Hands directly in Code Mode when your own machine is online; use run_project as an isolated fallback when Hands are offline.",
       parameters: {
         type: "object",
         properties: {
           command: { type: "string" },
-          target: { type: "string" },
-          timeoutSeconds: { type: "integer", minimum: 30, maximum: 900 },
+          timeoutSeconds: { type: "integer", minimum: 10, maximum: 900 },
         },
-        required: ["command", "target", "timeoutSeconds"],
+        required: ["command"],
         additionalProperties: false,
       },
     },
   ];
   return {
     tools,
-    workspace: (workspace: Contracts.WorkspaceHost) => nativeTests(workspace, run),
     async call(name: string, input: unknown) {
       if (name === "execution_targets") return host.inventory(projectId);
       if (name !== "run_project") return { error: "Unknown project tool." };
-      const { command, target, timeoutSeconds } = (input ?? {}) as Record<string, unknown>;
+      const { command, timeoutSeconds } = (input ?? {}) as Record<string, unknown>;
       if (
         typeof command !== "string" ||
-        !nativeCommand(command) ||
-        typeof target !== "string" ||
-        !/^(?:[\w.-]{1,64})$/.test(target) ||
-        typeof timeoutSeconds !== "number" ||
-        !validTimeout(timeoutSeconds)
+        !validCommand(command) ||
+        (timeoutSeconds !== undefined &&
+          (typeof timeoutSeconds !== "number" || !validTimeout(timeoutSeconds)))
       )
-        return { error: "Expected a project command, target and 30–900 second timeout." };
+        return { error: "Expected a shell command and an optional 10–900 second timeout." };
       try {
-        const result = await run(command, target, timeoutSeconds);
+        const result = await run(command, timeoutSeconds as number | undefined);
         return "output" in result
           ? { target: result.target, ...result.output }
-          : {
-              error:
-                "Target " + target + " is " + result.unavailable + ". Refresh execution_targets.",
-            };
+          : { error: `Cloudflare container is ${result.unavailable}.` };
       } catch (error) {
         return { error: error instanceof Error ? error.message : "Execution unavailable." };
       }

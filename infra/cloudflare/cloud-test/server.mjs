@@ -1,15 +1,13 @@
-// Ephemeral offline test runner service for Cloudflare Containers.
-import { nativeCommand, validTimeout, unpack, downloadBytes } from "./commands.ts";
+// Ephemeral Linux container runner for Cloudflare Containers (with normal package-install egress).
+import { validCommand, validTimeout, unpack, downloadBytes } from "./commands.ts";
 import * as NodeChildProcess from "node:child_process";
-
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 const PORT = Number(process.env.PORT || "8080") || 8080;
-const MAX_OUTPUT_BYTES = 65_536;
-
+const MAX_OUTPUT_BYTES = 128_000;
 const KILL_GRACE_MS = 2_000;
 const NOBODY_UID = 65534;
 const NOBODY_GID = 65534;
@@ -86,17 +84,17 @@ function killProcessGroup(pid, signal) {
   }
 }
 
-function runTestJob(target, files, abortSignal, seconds) {
-  const [bin, ...args] = target;
-  const runDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cloud-test-"));
+function runShellJob(command, files, abortSignal, seconds) {
+  const runDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cloud-run-"));
   const workDir = NodePath.join(runDir, "work");
   const homeDir = NodePath.join(runDir, "home");
   const tmpDir = NodePath.join(runDir, "tmp");
   const cargoHomeDir = NodePath.join(runDir, "cargo");
   const targetDir = NodePath.join(runDir, "target");
+  const uvCacheDir = NodePath.join(runDir, "uv-cache");
 
   try {
-    for (const dir of [workDir, homeDir, tmpDir, cargoHomeDir, targetDir]) {
+    for (const dir of [workDir, homeDir, tmpDir, cargoHomeDir, targetDir, uvCacheDir]) {
       NodeFS.mkdirSync(dir, { mode: 0o700 });
     }
     const workPrefix = workDir + NodePath.sep;
@@ -121,155 +119,124 @@ function runTestJob(target, files, abortSignal, seconds) {
       let timedOut = false;
       let settled = false;
 
-      const env = {
-        PATH: "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        HOME: homeDir,
-        TMPDIR: tmpDir,
-        CARGO_HOME: cargoHomeDir,
-        CARGO_TARGET_DIR: targetDir,
-        CARGO_NET_OFFLINE: "true",
-        RUSTUP_HOME: "/usr/local/rustup",
-        NO_COLOR: "1",
-        RUST_BACKTRACE: "0",
-      };
-
-      const spawnOptions = {
+      const child = NodeChildProcess.spawn("bash", ["-lc", command], {
         cwd: workDir,
-        env,
-        shell: false,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
         ...(dropPrivileges ? { uid: NOBODY_UID, gid: NOBODY_GID } : {}),
-      };
+        env: {
+          PATH: "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          HOME: homeDir,
+          TMPDIR: tmpDir,
+          CARGO_HOME: cargoHomeDir,
+          CARGO_TARGET_DIR: targetDir,
+          UV_CACHE_DIR: uvCacheDir,
+          UV_PYTHON_INSTALL_DIR: NodePath.join(homeDir, ".local/share/uv/python"),
+          NPM_CONFIG_CACHE: NodePath.join(homeDir, ".npm"),
+          COREPACK_HOME: NodePath.join(homeDir, ".corepack"),
+          TERM: "dumb",
+        },
+      });
 
-      const child = NodeChildProcess.spawn(bin, args, spawnOptions);
-
-      let killTimer;
       const finish = (result) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeoutTimer);
-        clearTimeout(killTimer);
+        if (killTimer) clearTimeout(killTimer);
         abortSignal.removeEventListener("abort", onAbort);
-        killProcessGroup(child.pid, "SIGKILL");
-        try {
-          NodeFS.rmSync(runDir, { recursive: true, force: true });
-        } catch {
-          // Best-effort cleanup; container VM is also destroyed after this request.
-        }
+        NodeFS.rmSync(runDir, { recursive: true, force: true });
         resolve(result);
       };
 
+      let killTimer;
+      const stop = () => {
+        killProcessGroup(child.pid, "SIGTERM");
+        killTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), KILL_GRACE_MS);
+      };
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        truncated = true;
+        stop();
+      }, seconds * 1000);
       const onAbort = () => {
-        killProcessGroup(child.pid, "SIGKILL");
-        finish(failure("Native test request aborted.", 1, false));
+        truncated = true;
+        stop();
       };
       abortSignal.addEventListener("abort", onAbort, { once: true });
 
-      const timeoutTimer = setTimeout(() => {
-        timedOut = true;
-        killProcessGroup(child.pid, "SIGTERM");
-        killTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), KILL_GRACE_MS);
-      }, seconds * 1000);
-
-      const collect = (chunks) => (chunk) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        const remaining = MAX_OUTPUT_BYTES - totalOutput;
-        if (remaining <= 0) {
+      const append = (chunks, chunk) => {
+        if (totalOutput >= MAX_OUTPUT_BYTES) {
           truncated = true;
           return;
         }
-        if (buf.length > remaining) {
-          chunks.push(buf.subarray(0, remaining));
+        const room = MAX_OUTPUT_BYTES - totalOutput;
+        if (chunk.length > room) {
+          chunks.push(chunk.subarray(0, room));
           totalOutput = MAX_OUTPUT_BYTES;
           truncated = true;
           return;
         }
-        chunks.push(buf);
-        totalOutput += buf.length;
+        chunks.push(chunk);
+        totalOutput += chunk.length;
       };
 
-      child.stdout.on("data", collect(stdoutChunks));
-      child.stderr.on("data", collect(stderrChunks));
-
-      child.on("error", (error) => {
-        finish(failure(error instanceof Error ? error.message : "Failed to start test runner."));
-      });
-
-      child.on("close", (code, sig) => {
+      child.stdout.on("data", (chunk) => append(stdoutChunks, chunk));
+      child.stderr.on("data", (chunk) => append(stderrChunks, chunk));
+      child.on("error", (error) => finish(failure(error.message)));
+      child.on("close", (code, signal) => {
         const stdout = Buffer.concat(stdoutChunks).toString("utf8");
         let stderr = Buffer.concat(stderrChunks).toString("utf8");
         if (timedOut) {
-          const note = "Native test timed out after " + seconds + "s.";
-          stderr = stderr ? `${stderr}\n${note}` : note;
-          finish({ stdout, stderr, exit_code: 124, truncated: true });
-          return;
+          stderr = `${stderr}${stderr ? "\n" : ""}Command timed out after ${seconds}s.`;
+        } else if (signal) {
+          stderr = `${stderr}${stderr ? "\n" : ""}Command terminated by signal ${signal}.`;
         }
-        const exitCode = typeof code === "number" ? code : sig ? 128 : 1;
-        finish({ stdout, stderr, exit_code: exitCode, truncated });
+        finish({ stdout, stderr, exit_code: code ?? 1, truncated });
       });
     });
   } catch (error) {
-    try {
-      NodeFS.rmSync(runDir, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup error on early validation failure.
-    }
+    NodeFS.rmSync(runDir, { recursive: true, force: true });
     throw error;
   }
 }
 
 const server = NodeHttp.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", "http://runner.internal");
-  if (
-    req.method === "GET" &&
-    (url.pathname === "/" || url.pathname === "/ping" || url.pathname === "/health")
-  ) {
-    res.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" });
-    res.end("ok");
+  if (req.method === "GET" && req.url === "/health") {
+    json(res, 200, { ok: true });
     return;
   }
-  if (req.method !== "POST" || url.pathname !== "/run") {
+  if (req.method !== "POST" || req.url !== "/run") {
     json(res, 404, failure("Not found."));
     return;
   }
   if (busy) {
-    json(res, 409, failure("Cloud test runner busy."));
+    json(res, 409, failure("Container busy."));
+    return;
+  }
+  const command = typeof req.headers["x-command"] === "string" ? req.headers["x-command"] : "";
+  const seconds = Number(req.headers["x-timeout"] ?? "0");
+  if (!validCommand(command) || !validTimeout(seconds)) {
+    json(res, 400, failure("Invalid command or timeout."));
     return;
   }
   busy = true;
   const controller = new AbortController();
-  res.on("close", () => {
+  req.on("close", () => {
     if (!res.writableEnded) controller.abort();
   });
   try {
-    const target = nativeCommand(req.headers["x-command"]);
-    const seconds = Number(req.headers["x-timeout"]);
-    if (!target || !validTimeout(seconds))
-      return json(res, 400, failure("Unknown command or invalid timeout."));
-    const { files } = await unpack(await readBody(req));
-    if (controller.signal.aborted) return;
-    const output = await runTestJob(target.argv, files, controller.signal, seconds);
-    if (!res.writableEnded) json(res, 200, output);
+    const body = await readBody(req);
+    const { files } = await unpack(body);
+    const output = await runShellJob(command, files, controller.signal, seconds);
+    json(res, 200, output);
   } catch (error) {
-    const status = typeof error?.status === "number" ? error.status : 500;
-    const message = error instanceof Error ? error.message : "Cloud test execution failed.";
-    if (!res.writableEnded) json(res, status, failure(message));
+    const status = typeof error?.status === "number" ? error.status : 400;
+    json(res, status, failure(error instanceof Error ? error.message : "Container run failed."));
   } finally {
     busy = false;
   }
 });
 
-server.requestTimeout = 120_000;
-server.headersTimeout = 10_000;
-
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`cloud-test runner listening on :${PORT}`);
+  console.log(`Cloud container runner listening on ${PORT}`);
 });
-
-for (const signal of ["SIGTERM", "SIGINT"]) {
-  process.on(signal, () => {
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 1_000).unref();
-  });
-}

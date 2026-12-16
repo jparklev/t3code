@@ -15,7 +15,7 @@ import { ProjectStoreV2 } from "../../../apps/server/src/orchestration-v2/Projec
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { catalog, toolKey } from "./connectors.ts";
 import type { Hand } from "./machine.ts";
-import { cloud, type Target } from "./peerRpc.ts";
+import { cloud, cloudNeon, type Target } from "./peerRpc.ts";
 import type { Peers } from "./peers.ts";
 import { configuredShares, sameThread, type Ref } from "./threads.ts";
 import type { Turns } from "./turns.ts";
@@ -76,7 +76,10 @@ const agent = (
 // listed from their own grants and never matched up, even when their names are the same.
 export const inventory = Effect.fn("CloudProject.inventory")(function* (
   projectId: string,
-  env: Pick<Env, "CLOUD_TEST" | "T3_OPUS">,
+  env: Pick<
+    Env,
+    "CLOUD_TEST" | "T3_OPUS" | "T3_NEON" | "T3_ADMIN" | "T3_CLAUDE_PLAN" | "T3_ANTIGRAVITY_PLAN"
+  >,
   peers: Pick<Peers, "links" | "targets">,
   hands: () => Promise<Hand[]>,
 ) {
@@ -84,6 +87,10 @@ export const inventory = Effect.fn("CloudProject.inventory")(function* (
     Effect.timeout("5 seconds"),
     Effect.orElseSucceed((): Hand[] => []),
   );
+  const cloudModels = [
+    ...(env.T3_OPUS || (env.T3_ADMIN && env.T3_CLAUDE_PLAN === "1") ? [cloud] : []),
+    ...(env.T3_NEON || (env.T3_ADMIN && env.T3_ANTIGRAVITY_PLAN === "1") ? [cloudNeon] : []),
+  ];
   return [
     {
       kind: "workspace",
@@ -108,11 +115,11 @@ export const inventory = Effect.fn("CloudProject.inventory")(function* (
       id: name,
       label: name,
       status,
-      access: "isolated",
-      capabilities: ["commands"],
+      access: "full-access",
+      capabilities: ["files", "commands"],
       models: [],
     })),
-    ...(env.T3_OPUS ? [agent(cloud, "online", "isolated", [cloud])] : []),
+    ...(cloudModels.length ? [agent(cloud, "online", "isolated", cloudModels)] : []),
     ...peers
       .links()
       .filter((link) => link.environmentId !== cloud.environmentId)
@@ -131,7 +138,17 @@ export const inventory = Effect.fn("CloudProject.inventory")(function* (
 
 export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
   storage: DurableObjectStorage,
-  env: Pick<Env, "T3_CONNECTORS" | "T3_THREAD_SHARES" | "CLOUD_TEST" | "T3_OPUS">,
+  env: Pick<
+    Env,
+    | "T3_CONNECTORS"
+    | "T3_THREAD_SHARES"
+    | "CLOUD_TEST"
+    | "T3_OPUS"
+    | "T3_NEON"
+    | "T3_ADMIN"
+    | "T3_CLAUDE_PLAN"
+    | "T3_ANTIGRAVITY_PLAN"
+  >,
   peers: Peers,
   hands: () => Promise<Hand[]>,
 ) {
