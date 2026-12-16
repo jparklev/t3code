@@ -1,7 +1,9 @@
 import { unpack } from "./cloud-test/commands.ts";
-import { checkoutStream } from "./src/checkout.ts";
-import { nativeTests } from "./src/machine.ts";
-import { openRevision, publish } from "./src/revisions.ts";
+import { checkoutStream, prepare as prepareWheels } from "./src/checkout.ts";
+import { Machines, nativeTests } from "./src/machine.ts";
+import { cloud } from "./src/peerRpc.ts";
+import { inventory } from "./src/resources.ts";
+import { digest, openRevision, publish } from "./src/revisions.ts";
 import { fork, merge, listing } from "./src/fork.ts";
 import { SqlFileSystem } from "nanocode-ts/bash";
 import { applyEdits, changes, overlay } from "./src/proposal.ts";
@@ -947,9 +949,13 @@ it.live("keeps project shares, grants, run defaults and file history across rest
           ],
         },
       ],
-      links: [],
       execution: { target: "cloudflare", timeoutSeconds: 900 },
-      machines: [],
+      targets: yield* inventory(
+        projectId,
+        {},
+        { links: () => [], targets: () => [] },
+        async () => [],
+      ),
     });
     const grant = (tools: string[], enabled: boolean) =>
       client["cloudProject.updateResources"]({
@@ -986,6 +992,54 @@ it.live("keeps project shares, grants, run defaults and file history across rest
     yield* restore(second.current, first.current);
     NodeAssert.equal(yield* contents, "second");
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps Hand and T3 link grants apart when one computer has both", () =>
+  Effect.gen(function* () {
+    const connected: Record<string, string[]> = { "lab-1": ["lab-1"], old: [] };
+    const machines = new Machines(
+      {
+        kv: { list: () => Object.keys(connected).map((name) => ["machine:" + name, true]) },
+      } as never,
+      {
+        getByName: (name: string) => ({ status: async () => ({ hands: connected[name] }) }),
+      } as never,
+    );
+    const date = yield* DateTime.now;
+    const link = (id: string, access: "full-access" | "read-only", up = true) => ({
+      environmentId: EnvironmentId.make(id),
+      label: "lab-1",
+      urls: [],
+      access,
+      linkedAt: date,
+      expiresAt: date,
+      lastReachedAt: null,
+      lastError: null,
+      status: up ? ("reachable" as const) : ("unreachable" as const),
+    });
+    const links = [
+      link("env-lab", "full-access"),
+      link("env-reader", "read-only"),
+      link("env-down", "full-access", false),
+    ];
+    const peers = {
+      links: () => links,
+      targets: () => links.map(({ environmentId }) => ({ ...cloud, environmentId })),
+    };
+    const targets = yield* inventory("project", {}, peers, () => machines.hands());
+    NodeAssert.deepEqual(
+      targets.map((t) => [t.kind, t.id, t.status, t.access, t.capabilities.join()]),
+      [
+        ["workspace", "project", "online", "full-access", "files"],
+        ["container", "cloudflare", "offline", "isolated", "commands"],
+        ["machine", "lab-1", "online", "isolated", "commands"],
+        ["machine", "old", "offline", "isolated", "commands"],
+        ["agent", "env-lab", "online", "approval-required", "tasks,project-files,threads"],
+        ["agent", "env-reader", "online", "read-only", "threads"],
+        ["agent", "env-down", "offline", "approval-required", "tasks,project-files,threads"],
+      ],
+    );
+  }),
 );
 
 it("coordinates linked children once, reuses outcomes and blocks dependents on failure", async () => {
@@ -1118,14 +1172,7 @@ it("forks a large workspace lazily and resumes the same proposal after reopening
     const bucket = {
       async get(key: string) {
         const data = objects.get(key.replace("v1/test/", ""));
-        return data
-          ? {
-              size: data.length,
-              async arrayBuffer() {
-                return new Uint8Array(data).buffer;
-              },
-            }
-          : null;
+        return data ? Object.assign(new Response(Buffer.from(data)), { size: data.length }) : null;
       },
     };
     const job = {
@@ -1202,6 +1249,71 @@ it("forks a large workspace lazily and resumes the same proposal after reopening
   } finally {
     db.close();
   }
+});
+
+it("prepares only the lock's public PyPI wheels and sends them to matching Python jobs", async () => {
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  const objects = new Map<string, Uint8Array>();
+  const bucket = {
+    head: async (key: string) => ({ size: objects.get(key)!.length }),
+    put: async (key: string, data: string) => objects.set(key, bytes(data)),
+    get: async (key: string) => {
+      const data = objects.get(key);
+      return data ? Object.assign(new Response(Buffer.from(data)), { size: data.length }) : null;
+    },
+  };
+  const wheel = bytes("wheel");
+  const hash = await digest(wheel);
+  objects.set("wheel/" + hash, wheel);
+  const run = async (host: string) => {
+    const path = "ab/cd/" + "e".repeat(60) + "/tiny-1-py3-none-any.whl";
+    const lock = bytes(
+      `    { url = "https://${host}/packages/${path}", hash = "sha256:${hash}", size = 5 },\n`,
+    );
+    const pack = {
+      hash: await digest(lock),
+      files: [{ path: "uv.lock", mode: 0o644, size: lock.length }],
+    };
+    objects.set("native/lock", lock);
+    const job = {
+      projectId: "test",
+      revision: null,
+      target: "auto",
+      timeoutSeconds: 300,
+      overlay: { key: "native/lock", pack, removed: [] },
+    };
+    await NodeAssert.rejects(
+      checkoutStream(bucket, {
+        ...job,
+        command: "python -m pytest",
+        overlay: { ...job.overlay, removed: [".t3-wheels/tiny-1-py3-none-any.whl"] },
+      }),
+      /Cannot remove prepared/,
+    );
+    const none = { wheels: [], missing: ["tiny: no wheel"] };
+    const stdout = JSON.stringify({ amd64: { wheels: [hash], missing: [] }, arm64: none });
+    const result = await prepareWheels(
+      bucket as never,
+      { ...job, command: "t3 prepare" },
+      { target: "test", output: { exit_code: 0, stdout, stderr: "", truncated: false } },
+    );
+    const paths = async (command: string, arch?: string) => {
+      const stream = await checkoutStream(bucket, { ...job, command }, new Set(), arch);
+      const { files } = await unpack(new Uint8Array(await new Response(stream).arrayBuffer()));
+      return Array.from(files, (file) => file.path);
+    };
+    return { output: "output" in result ? result.output : null, paths };
+  };
+  const foreign = await run("files.pythonhosted.org.example.com");
+  NodeAssert.equal(foreign.output?.exit_code, 1);
+  NodeAssert.deepEqual(await foreign.paths("python -m pytest"), ["uv.lock"]);
+  const { output, paths } = await run("files.pythonhosted.org");
+  NodeAssert.equal(output?.exit_code, 0);
+  NodeAssert.match(output!.stderr, /arm64 unsupported/);
+  const ready = ["uv.lock", ".t3-wheels/tiny-1-py3-none-any.whl"];
+  NodeAssert.deepEqual(await paths("t3 run standing"), ready);
+  NodeAssert.deepEqual(await paths("t3 run standing", "arm64"), ["uv.lock"]);
+  NodeAssert.deepEqual(await paths("node --test"), ["uv.lock"]);
 });
 
 it("routes standalone project tasks and keeps compound commands virtual", async () => {

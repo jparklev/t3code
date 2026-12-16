@@ -1,5 +1,5 @@
 import { connectors, callConnector } from "./connectors.ts";
-import { disabledTools, projectRevisions, executionDefaults } from "./resources.ts";
+import { disabledTools, projectRevisions, executionDefaults, inventory } from "./resources.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
 import { cloud, type Delegation } from "./peerRpc.ts";
@@ -7,13 +7,14 @@ import { Releases } from "./releases.ts";
 import { checkoutStream, type NativeJob } from "./checkout.ts";
 
 import { nativeCommand, validTimeout } from "../cloud-test/commands.ts";
-import { Machines, type NativeResult } from "./machine.ts";
+import { Machines, type Hand, type NativeResult } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
 import { Project, TurnRunner, inference, type Answer, type Progress } from "./project.ts";
 export { Project, TurnRunner };
 export { HandRelay } from "nanocode-ts/cloudflare";
 import type {
   DurableObjectState,
+  WebSocket as PeerSocket,
   DurableObjectNamespace,
   DurableObjectStorage,
   Request,
@@ -77,7 +78,7 @@ const runtime = (
   env: Env,
   releases: Releases,
   peers: Peers,
-  machines: () => Promise<string[]>,
+  hands: () => Promise<Hand[]>,
 ) => {
   const instances = Object.keys(inference(env));
   storage.transactionSync(() => {
@@ -95,7 +96,7 @@ const runtime = (
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, machines).pipe(
+    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, hands).pipe(
       Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
@@ -106,6 +107,7 @@ const runtime = (
 export class Environment extends DurableObject<Env> {
   private readonly releases;
   private readonly peers;
+  private readonly bridges = new Map<PeerSocket, { events: EventTarget; close: () => void }>();
   private readonly machine;
   private readonly services;
   private readonly storage;
@@ -117,8 +119,47 @@ export class Environment extends DurableObject<Env> {
     this.machine = new Machines(ctx.storage, env.HANDS);
     this.peers = new Peers(ctx.storage);
     this.services = runtime(ctx.storage, env, this.releases, this.peers, () =>
-      this.machine.available(),
+      this.machine.hands(),
     );
+    const bridges = ctx.getWebSockets("peer").filter((ws) => ws.readyState === 1);
+    // A deploy can discard a bridge without running its close handler.
+    const live = new Set(bridges.map((ws) => ws.deserializeAttachment()));
+    for (const [id] of ctx.storage.kv.list({ prefix: "bridge:" }))
+      if (!live.has(id)) ctx.storage.kv.delete(id);
+    for (const ws of bridges) this.bridge(ws);
+  }
+
+  // Cloudflare delivers hibernating socket events to the object instead of the socket.
+  // Keep Effect's RPC protocol and rebuild only its in-memory transport on wake.
+  private bridge(ws: PeerSocket) {
+    const events = Object.assign(new EventTarget(), {
+      readyState: ws.readyState,
+      send: (data: string | Uint8Array<ArrayBuffer>) => ws.send(data),
+      close: () => ws.close(),
+    });
+    const socket = Effect.runSync(
+      Socket.fromWebSocket(Effect.succeed(events), { disableReconnects: true }),
+    );
+    const fiber = Effect.runFork(
+      this.peers.connect(socket, ws).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            this.bridges.delete(ws);
+            ws.close();
+          }),
+        ),
+      ),
+    );
+    this.bridges.set(ws, { events, close: () => Effect.runFork(Fiber.interrupt(fiber)) });
+  }
+  override webSocketMessage(ws: PeerSocket, data: string | ArrayBuffer) {
+    this.bridges.get(ws)?.events.dispatchEvent(Object.assign(new Event("message"), { data }));
+  }
+  override webSocketClose(ws: PeerSocket) {
+    this.bridges.get(ws)?.close();
+  }
+  override webSocketError(ws: PeerSocket) {
+    this.webSocketClose(ws);
   }
   async connectors(projectId: string) {
     const off = disabledTools(this.storage, projectId);
@@ -162,10 +203,15 @@ export class Environment extends DurableObject<Env> {
     );
   }
   async execution(projectId: string) {
+    return executionDefaults(this.storage, projectId);
+  }
+  async inventory(projectId: string) {
+    const targets = this.peers
+      .refresh()
+      .pipe(Effect.andThen(inventory(projectId, this.env, this.peers, () => this.machine.hands())));
     return {
-      ...executionDefaults(this.storage, projectId),
-      machines: await this.machine.available(),
-      cloud: !!this.env.CLOUD_TEST,
+      execution: await this.execution(projectId),
+      targets: await Effect.runPromise(targets),
     };
   }
   async nativeTest(job: NativeJob): Promise<NativeResult> {
@@ -209,14 +255,8 @@ export class Environment extends DurableObject<Env> {
       )
         return new Response(null, { status: 401 });
       const { 0: client, 1: server } = new WebSocketPair();
-      server.accept();
-      const socket = await Effect.runPromise(
-        Socket.fromWebSocket(Effect.succeed(server), { disableReconnects: true }),
-      );
-      const fiber = Effect.runFork(
-        this.peers.connect(socket).pipe(Effect.ensuring(Effect.sync(() => server.close()))),
-      );
-      server.addEventListener("close", () => Effect.runFork(Fiber.interrupt(fiber)));
+      this.ctx.acceptWebSocket(server, ["peer"]);
+      this.bridge(server);
       const upgrade = { status: 101, webSocket: client };
       return new Response(null, upgrade);
     }

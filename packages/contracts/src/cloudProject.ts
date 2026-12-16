@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 import { Rpc, RpcGroup } from "effect/rpc";
 
 import { EnvironmentId, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { EnvironmentAuthorizationError } from "./auth.ts";
+import { AuthMcpClientAccess, EnvironmentAuthorizationError } from "./auth.ts";
 
 /** Served only where `cloudProjectResources` is advertised; the stock server has none of these. */
 export const CLOUD_PROJECT_WS_METHODS = {
@@ -19,7 +19,7 @@ const threadRef = { environmentId: EnvironmentId, threadId: ThreadId };
 const ShareTitle = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 
 export const CloudProjectExecution = Schema.Struct({
-  /** `auto`, `cloudflare`, or the name of a connected machine. */
+  /** `auto`, or the id of a target with the `commands` capability. */
   target: Schema.String.check(Schema.isPattern(/^[\w.-]{1,64}$/)),
   timeoutSeconds: Schema.Int.check(
     Schema.isBetween({ minimum: CLOUD_PROJECT_TIMEOUT.min, maximum: CLOUD_PROJECT_TIMEOUT.max }),
@@ -44,13 +44,31 @@ export const CloudProjectConnector = Schema.Struct({
 });
 export type CloudProjectConnector = typeof CloudProjectConnector.Type;
 
+/**
+ * One place a project's work can go. Ids are unique only within a kind. A computer that runs both
+ * a Hand and a linked T3 server is a `machine` and an `agent`, because neither grant implies the
+ * other.
+ */
+export const CloudProjectTarget = Schema.Struct({
+  kind: Schema.Literals(["workspace", "container", "machine", "agent"]),
+  id: Schema.String,
+  label: Schema.String,
+  status: Schema.Literals(["online", "busy", "offline"]),
+  /** What work there may touch. `isolated` work gets a private copy of the project's files. */
+  access: Schema.Literals([...AuthMcpClientAccess.literals, "isolated"]),
+  capabilities: Schema.Array(
+    Schema.Literals(["files", "commands", "tasks", "project-files", "threads"]),
+  ),
+  /** Models an agent target accepts tasks for. */
+  models: Schema.Array(Schema.String),
+});
+export type CloudProjectTarget = typeof CloudProjectTarget.Type;
+
 export const CloudProjectResources = Schema.Struct({
   threadShares: Schema.Array(CloudProjectThreadShare),
   connectors: Schema.Array(CloudProjectConnector),
-  /** Linked T3 environments that are online now. */
-  links: Schema.Array(Schema.Struct({ environmentId: EnvironmentId, label: Schema.String })),
   execution: CloudProjectExecution,
-  machines: Schema.Array(Schema.String),
+  targets: Schema.Array(CloudProjectTarget),
 });
 export type CloudProjectResources = typeof CloudProjectResources.Type;
 

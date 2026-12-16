@@ -9,13 +9,7 @@ import * as NodeUtil from "node:util";
 import { Hand, Remote } from "nanocode-ts";
 import WebSocket from "ws";
 
-import {
-  nativeCommand,
-  validTimeout,
-  unpack,
-  checkoutBytes,
-  headerBytes,
-} from "./cloud-test/commands.ts";
+import { nativeCommand, validTimeout, unpack, downloadBytes } from "./cloud-test/commands.ts";
 const token = NodeFS.readFileSync(
   NodePath.join(NodeOS.homedir(), ".config/t3-cloudflare/machine"),
   "utf8",
@@ -38,11 +32,24 @@ async function test(job, signal) {
   if (!target || !validTimeout(seconds) || !/^[-a-f0-9]{36}$/.test(ticket))
     throw new Error("Invalid test job");
   const { image, argv } = target;
+  // A Hand may have only the Node and Rust images. Let another target take this job.
+  const inspected = await execFile("docker", [
+    "image",
+    "inspect",
+    "--format",
+    "{{.Architecture}}",
+    image,
+  ]).catch(() => null);
+  if (!inspected) return { unavailable: "offline" };
   const response = await fetch(new URL("/machine/checkout", base), {
     method: "POST",
     redirect: "error",
     signal,
-    headers: { Authorization: "Bearer " + ticket, "Content-Type": "application/json" },
+    headers: {
+      Authorization: "Bearer " + ticket,
+      "Content-Type": "application/json",
+      "X-Arch": inspected.stdout.trim(),
+    },
     body: JSON.stringify([...cache.keys()]),
   });
   if (!response.ok) throw new Error("Checkout unavailable");
@@ -50,7 +57,7 @@ async function test(job, signal) {
   let length = 0;
   for await (const piece of response.body) {
     length += piece.length;
-    if (length > checkoutBytes + headerBytes + 1) throw new Error("Checkout too large");
+    if (length > downloadBytes) throw new Error("Checkout too large");
     pieces.push(piece);
   }
   const { files, cache: next } = await unpack(Buffer.concat(pieces), cache);
@@ -121,9 +128,6 @@ async function test(job, signal) {
     });
     const result = await running.catch((error) => error);
     const code = result instanceof Error ? result.code : 0;
-    // A Hand may have only the Node and Rust images. Let another target take this job.
-    if (code === 125 && /No such image|Unable to find image/i.test(result.stderr))
-      return { unavailable: "offline" };
     const exited = typeof code === "number";
     // Killing the Docker client can leave its container running.
     if (!exited) await execFile("docker", ["rm", "-f", container]).catch(() => {});

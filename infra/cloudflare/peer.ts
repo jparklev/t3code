@@ -155,10 +155,13 @@ const run = Effect.gen(function* () {
           const handlers = PeerRpc.toLayer(
             PeerRpc.of({
               discover: () =>
-                Effect.succeed({
-                  links: machines.map((m) => ({ ...m, urls: [], lastError: null })),
-                  targets,
-                }),
+                links.list.pipe(
+                  Effect.orElseSucceed(() => machines),
+                  Effect.map((current) => ({
+                    links: current.map((m) => ({ ...m, urls: [], lastError: null })),
+                    targets,
+                  })),
+                ),
               launch: Effect.fn("Peer.launch")(function* ({
                 input,
                 requestId,
@@ -373,6 +376,26 @@ const run = Effect.gen(function* () {
             headers: { Authorization: "Bearer " + token },
             handshakeTimeout: 10000,
           });
+          // A WebSocket control ping keeps NAT mappings alive without waking the Worker.
+          let alive = true;
+          ws.on("pong", () => {
+            alive = true;
+          });
+          yield* Effect.forkScoped(
+            Effect.forever(
+              Effect.sleep("30 seconds").pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    if (!alive) ws.terminate();
+                    else if (ws.readyState === WebSocket.OPEN) {
+                      alive = false;
+                      ws.ping();
+                    }
+                  }),
+                ),
+              ),
+            ),
+          );
           const closed = new Promise<void>((resolve) => ws.once("close", () => resolve()));
           const socket = yield* Socket.fromWebSocket(Effect.succeed(ws), {
             disableReconnects: true,
@@ -399,7 +422,7 @@ const run = Effect.gen(function* () {
           );
         });
         return yield* Effect.forever(
-          serve.pipe(Effect.ignoreCause, Effect.andThen(Effect.sleep("5 seconds"))),
+          serve.pipe(Effect.scoped, Effect.ignoreCause, Effect.andThen(Effect.sleep("5 seconds"))),
         );
       }).pipe(
         Effect.provide(

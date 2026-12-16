@@ -7,6 +7,7 @@ import {
   type CloudProjectChange,
   type CloudProjectConnector,
   type CloudProjectResources,
+  type CloudProjectTarget,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
@@ -23,6 +24,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatDateTimeTimestamp } from "../../timestampFormat";
+import { accessConfig } from "../auth/ConnectAgentSurface";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -44,6 +46,28 @@ const KIND_LABELS: Record<CloudProjectConnector["kind"], string | Msg> = {
   "linked-mcp": msg("Local data or MCP server"),
   "linked-t3": msg("T3 Code tools"),
 };
+const TARGET_KINDS: Record<CloudProjectTarget["kind"], string | Msg> = {
+  workspace: msg("Durable Object"),
+  container: msg("Container"),
+  machine: msg({ context: "a computer that runs native commands" })`Hand`,
+  agent: msg("T3 agent"),
+};
+const CAPABILITIES: Record<CloudProjectTarget["capabilities"][number], string | Msg> = {
+  files: msg("edits files, virtual shell and Git"),
+  commands: msg("runs native commands"),
+  tasks: msg("takes tasks"),
+  "project-files": msg("receives project files"),
+  threads: msg("can share threads"),
+};
+const STATUSES: Record<
+  CloudProjectTarget["status"],
+  { label: string | Msg; variant: "success" | "warning" | "outline" }
+> = {
+  online: { label: msg("Online"), variant: "success" },
+  busy: { label: msg({ context: "machine status" })`Busy`, variant: "warning" },
+  offline: { label: msg("Offline"), variant: "outline" },
+};
+const PRIVATE_COPY = msg("Private copy");
 const TIMEOUT_STEP_SECONDS = 30;
 const PICKER_LIMIT = 50;
 
@@ -122,22 +146,33 @@ function CloudProject({ member }: { member: SidebarProjectGroupMember }) {
     );
   }
 
-  const { execution, machines, connectors, threadShares, links } = resources;
+  const { execution, targets, connectors, threadShares } = resources;
   const disabled = saving || !canOperate;
   const environmentLabel = (id: string) =>
     id === environmentId
       ? (member.environmentLabel ?? id)
-      : (links.find((link) => link.environmentId === id)?.label ?? gt`Offline machine`);
-  const targets = ["auto", "cloudflare", ...machines];
-  if (!targets.includes(execution.target)) targets.push(execution.target);
-  const targetLabel = (target: string) =>
-    target === "auto"
-      ? gt`Automatic`
-      : target === "cloudflare"
-        ? "Cloudflare"
-        : machines.includes(target)
-          ? target
-          : gt`${{ machine: target }} (offline)`;
+      : (targets.find((target) => target.kind === "agent" && target.id === id)?.label ??
+        gt`Offline machine`);
+  const runners = new Map(
+    targets
+      .filter(({ capabilities }) => capabilities.includes("commands"))
+      .map((target) => [target.id, target]),
+  );
+  const choices = [
+    ...new Set([
+      "auto",
+      ...[...runners.values()].filter(({ status }) => status !== "offline").map(({ id }) => id),
+      execution.target,
+    ]),
+  ];
+  const choiceLabel = (id: string) => {
+    if (id === "auto") return gt`Automatic`;
+    const target = runners.get(id);
+    const label = target?.label ?? id;
+    return target === undefined || target.status === "offline"
+      ? gt`${{ machine: label }} (offline)`
+      : label;
+  };
 
   return (
     <SettingsSection
@@ -163,12 +198,12 @@ function CloudProject({ member }: { member: SidebarProjectGroupMember }) {
             }}
           >
             <SelectTrigger size="sm" aria-label={gt`Run native commands on`}>
-              <SelectValue>{targetLabel(execution.target)}</SelectValue>
+              <SelectValue>{choiceLabel(execution.target)}</SelectValue>
             </SelectTrigger>
             <SelectPopup align="end" alignItemWithTrigger={false}>
-              {targets.map((target) => (
-                <SelectItem key={target} hideIndicator value={target}>
-                  {targetLabel(target)}
+              {choices.map((id) => (
+                <SelectItem key={id} hideIndicator value={id}>
+                  {choiceLabel(id)}
                 </SelectItem>
               ))}
             </SelectPopup>
@@ -202,6 +237,21 @@ function CloudProject({ member }: { member: SidebarProjectGroupMember }) {
           </fieldset>
         }
       />
+      <SettingsRow
+        title={gt`Compute and agents`}
+        description={gt`Where this project can send work. Linking a T3 agent does not let the project run commands on its computer.`}
+        control={
+          <Button size="xs" variant="ghost" disabled={query.isPending} onClick={query.refresh}>
+            <T>Refresh</T>
+          </Button>
+        }
+      >
+        <ul className="space-y-1 py-2">
+          {targets.map((target) => (
+            <TargetRow key={JSON.stringify([target.kind, target.id])} target={target} />
+          ))}
+        </ul>
+      </SettingsRow>
       <SettingsRow
         title={gt`Shared threads`}
         description={gt`Agents here can read these threads but cannot write to them.`}
@@ -277,6 +327,34 @@ function CloudProject({ member }: { member: SidebarProjectGroupMember }) {
   );
 }
 
+function TargetRow({ target }: { target: CloudProjectTarget }) {
+  const m = useMessages();
+  const { kind, label, access, capabilities, models } = target;
+  const status = STATUSES[target.status];
+  return (
+    <li className="flex min-h-7 items-center gap-3 text-xs">
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate" dir="auto">
+          {label}
+        </span>
+        <span className="text-muted-foreground">
+          {[
+            m(TARGET_KINDS[kind]),
+            ...capabilities.map((capability) => m(CAPABILITIES[capability])),
+            ...models,
+          ].join(" · ")}
+        </span>
+      </span>
+      <span className="shrink-0 text-muted-foreground">
+        {m(access === "isolated" ? PRIVATE_COPY : accessConfig[access].label)}
+      </span>
+      <Badge size="sm" variant={status.variant}>
+        {m(status.label)}
+      </Badge>
+    </li>
+  );
+}
+
 function ConnectorRow({
   connector,
   source,
@@ -347,7 +425,9 @@ function ThreadSharePicker({
   // Thread rows change while agents stream, so they are read only while the list is open.
   const shells = useVisibleThreadShells(open);
   const labels = new Map<string, string>(
-    resources.links.map((link) => [link.environmentId, link.label]),
+    resources.targets
+      .filter((target) => target.kind === "agent")
+      .map((target) => [target.id, target.label]),
   );
   labels.set(member.environmentId, member.environmentLabel ?? member.environmentId);
   const shared = new Set(resources.threadShares.map(refKey));

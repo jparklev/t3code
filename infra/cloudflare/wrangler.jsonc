@@ -47,12 +47,12 @@
           {
             "name": "PLANS",
             "class_name": "PlanVault",
-            "script_name": "nanocode-cloudflare-durable",
+            "script_name": "t3-codex",
           },
           {
             "name": "RELAY",
             "class_name": "RelayContainer",
-            "script_name": "nanocode-cloudflare-durable",
+            "script_name": "t3-codex",
           },
         ],
       },

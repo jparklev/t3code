@@ -10,6 +10,8 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import * as Duration from "effect/Duration";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,9 +20,10 @@ import * as Schedule from "effect/Schedule";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { RpcClient, RpcSerialization, type RpcClientError } from "effect/rpc";
 import { Socket } from "effect/socket";
-import type { DurableObjectStorage } from "@cloudflare/workers-types";
+import type { DurableObjectStorage, WebSocket as PeerSocket } from "@cloudflare/workers-types";
 import {
   PeerRpc,
+  Discovery,
   type Target,
   type Files,
   type Replacements,
@@ -31,6 +34,7 @@ import {
 } from "./peerRpc.ts";
 import { environment } from "./browser.ts";
 
+const discovery = Schema.toCodecJson(Discovery);
 type Client = RpcClient.FromGroup<typeof PeerRpc, RpcClientError.RpcClientError>;
 const key = (ref: PeerLinkThreadInput) =>
   "child:" + JSON.stringify([ref.environmentId, ref.threadId]);
@@ -52,11 +56,26 @@ export class Peers {
   constructor(storage: DurableObjectStorage) {
     this.storage = storage;
   }
-  connect(socket: Socket.Socket) {
+  connect(socket: Socket.Socket, peer?: PeerSocket) {
     const routes = this.routes;
+    const kv = this.storage.kv;
     return Effect.gen(function* () {
       const client = yield* RpcClient.make(PeerRpc);
-      const { links, targets } = yield* client.discover().pipe(Effect.timeout("15 seconds"));
+      // Keep a reference on the socket. Inventories can exceed the 2 KiB attachment limit.
+      const saved: string | undefined = peer?.deserializeAttachment();
+      const record = saved && kv.get(saved);
+      const catalog = record
+        ? yield* Schema.decodeUnknownEffect(discovery)(record)
+        : yield* client.discover().pipe(Effect.timeout("15 seconds"));
+      if (peer) {
+        const id = saved || "bridge:" + SecureRandom.uuidV4Unsafe();
+        if (!record) {
+          kv.put(id, yield* Schema.encodeEffect(discovery)(catalog));
+          peer.serializeAttachment(id);
+        }
+        yield* Effect.addFinalizer(() => Effect.sync(() => kv.delete(id)));
+      }
+      const { links, targets } = catalog;
       for (const link of links)
         routes.set(link.environmentId, {
           client,
@@ -73,7 +92,7 @@ export class Peers {
       Effect.provide(
         RpcClient.layerProtocolSocket({
           retryTransientErrors: false,
-          pingInterval: "15 seconds",
+          pingInterval: peer ? Duration.infinity : "15 seconds",
           pingTimeout: "45 seconds",
         }).pipe(
           Layer.provide(RpcSerialization.layerJson),
@@ -81,6 +100,29 @@ export class Peers {
         ),
       ),
       Effect.scoped,
+    );
+  }
+  // A link can drop while its bridge stays connected, so ask each bridge again.
+  refresh() {
+    const { routes } = this;
+    const clients = new Set(Array.from(routes.values(), (r) => r.client));
+    return Effect.forEach(
+      clients,
+      (client) =>
+        client.discover().pipe(
+          Effect.timeout("5 seconds"),
+          Effect.map(({ links }) => links),
+          Effect.orElseSucceed((): PeerLinkSummary[] => []),
+          Effect.map((links) => {
+            for (const [id, route] of routes)
+              if (route.client === client)
+                route.link = links.find((link) => link.environmentId === id) ?? {
+                  ...route.link,
+                  status: "unreachable",
+                };
+          }),
+        ),
+      { concurrency: "unbounded", discard: true },
     );
   }
   links() {

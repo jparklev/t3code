@@ -21,11 +21,15 @@ the Anthropic Messages API when enabled.
 
 ## Use Cloudflare from T3 Code desktop
 
-This is a private, single-user environment. The hosted configuration in
-[wrangler.jsonc](wrangler.jsonc) binds to an existing Nanocode PlanVault and
-RelayContainer in the same account. Set both script names to your deployment,
-sign in to Codex in Nanocode as `owner`, and enable Worker Loader. The Worker
-uses those bindings for subscription inference. No desktop auth file is uploaded.
+This is a private, single-user environment. The T3 Worker uses two internal services.
+`t3-codex` owns Nanocode's PlanVault and on-demand relay. `t3-native-tests` runs
+isolated containers. Neither service needs a public route. Enable Worker Loader
+and use a Wrangler account with Containers and R2.
+
+For the vault, create `~/.config/t3-cloudflare/subscription.json` (mode 600)
+with a `PLAN_SECRET` string generated from at least 32 random bytes. Keep it
+stable and backed up. Changing it makes existing sign-ins unreadable. The
+device flow signs in the owner directly, without uploading a desktop auth file.
 
 From this directory, with dependencies installed and Wrangler signed in, create
 `~/.config/t3-cloudflare/admin.json` (mode 600) with a random `T3_ADMIN` string.
@@ -34,10 +38,15 @@ random `T3_MACHINE` string. Keep these secrets stable across deploys.
 
 ```sh
 pnpm exec wrangler r2 bucket create t3-nanocode-revisions  # once, keep private
-pnpm run deploy:build  # once, and when the isolated test service changes
-pnpm run deploy:hosted
+pnpm run deploy:all
+pnpm run pair https://YOUR-WORKER.workers.dev --codex
 pnpm run pair https://YOUR-WORKER.workers.dev
 ```
+
+For routine updates, `deploy:hosted` replaces only the main Worker. Use
+`deploy:subscription` for changes to the vault or relay and `deploy:build` for
+the native test image. Both container builds require Docker. The scheduled
+updater replaces only the main Worker.
 
 Pairing opens T3 Code (Nightly) on macOS. Pass a different app name as the
 second argument if needed. Confirm within two minutes. A new pairing replaces
@@ -64,6 +73,8 @@ on their existing provider before the client enables provider switching.
 In T3 web or desktop, open the project's settings and find **Cloud project**.
 Share single threads read-only, turn configured MCP tools on or off, and choose
 the default machine and time limit (30 to 900 seconds) for native commands.
+**Refresh** checks the same target inventory that agents read with `execution_targets`.
+A T3 link and a native runner on the same machine have separate permissions.
 **File history** lists checkpoints and can restore one.
 
 Worker secrets set the outer limit. The panel can narrow `T3_CONNECTORS` grants
@@ -340,7 +351,7 @@ process running on each machine you want in the pool. Each accepts one test at a
 docker pull rust:1-slim
 docker pull node:24-slim
 node cloud-test/prepare-env.mjs /path/to/trusted/python/project
-docker build --target python -t t3-python:3.13-v3 cloud-test
+docker build --target python -t t3-python:3.13-v4 cloud-test
 pnpm run machine https://YOUR-WORKER.workers.dev my-mac
 ```
 
@@ -354,12 +365,25 @@ list to Python inside the container. For example, run `t3 run standing` with thi
 standing = ["-m", "pytest", "-q", "tests/test_v2_views.py", "tests/test_v2_rebuild.py"]
 ```
 
-Stage trusted Python projects before building. Each SHA-256 of `uv.lock` selects
+Run `t3 prepare` as a standalone command once for each `uv.lock`. An offline
+job selects wheels for Linux arm64 and amd64. The Worker downloads them from
+`files.pythonhosted.org`, checks each hash from the lock and stores them in R2. Later Python
+jobs with the same lock use them in any project or thread and on any
+supported target. Each job installs into its own temporary environment. This
+needs no image rebuild. All groups and extras are included. The project itself
+isn't installed. Every package needs a public PyPI wheel for Python 3.13.11.
+Source builds, Git packages and private indexes fail by name. Each architecture
+allows 400 wheels and 256 MiB.
+
+Staging is optional. `prepare-env.mjs` builds an environment into the image
+for a trusted project with larger or source-only dependencies, or to skip the
+install in each job. Each SHA-256 of `uv.lock` selects
 an environment under `/opt/python/envs`. The image build uses Python 3.13.11 and
 `uv sync --frozen --all-groups --all-extras --no-install-local`. The build can
 execute dependency installers. Keep secrets out of manifests. The ignored staging
 directory is local. Repeat staging on other builders. Use `pnpm run deploy:build`
-for the Cloudflare image. Unstaged locks can use the smaller default profile in
+for the Cloudflare image. A built environment takes priority over stored wheels. Without
+either, jobs use the smaller default profile in
 [requirements.txt](cloud-test/requirements.txt) if versions agree. Other imports
 may fail. Jobs cannot install over the network.
 
@@ -474,6 +498,6 @@ Other schema changes need an explicit migration.
 
 Workspace RPCs lock during a turn in that project. Git status omits line counts.
 Some stock controls remain visible for unsupported features, including native
-terminals, worktrees, remote Git and cancellation. Desktop and peer connections keep the environment
-active. The Hand relay supports WebSocket hibernation. The hosted subscription
-relay is shared with Nanocode and used only for Codex inference. An interrupted tool with external effects may run more than once.
+terminals, worktrees, remote Git and cancellation. Desktop connections with live RPC subscriptions keep the environment active.
+Peer bridges and the Hand relay support WebSocket hibernation. The Codex relay
+shuts down after two idle minutes. An interrupted tool with external effects may run more than once.

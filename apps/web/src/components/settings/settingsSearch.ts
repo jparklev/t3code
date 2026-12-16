@@ -1567,7 +1567,9 @@ const SETTINGS_SEARCH_ITEMS = [
     scope: "project",
     cloudProjectOnly: true,
     searchTerms: [
-      msg("cloudflare share threads mcp servers data machine time limit file history restore"),
+      msg(
+        "cloudflare share threads mcp servers data machine agent container status time limit file history restore",
+      ),
     ],
   },
   {

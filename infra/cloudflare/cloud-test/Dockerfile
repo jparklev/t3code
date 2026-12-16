@@ -19,6 +19,7 @@ FROM rust:1-slim
 
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=python /opt/python /opt/python
+COPY --from=python /usr/local/bin/uv /usr/local/bin/uv
 
 RUN chmod go-w /usr/local/cargo /usr/local/cargo/bin /usr/local/rustup \
   && mkdir -p /app \

@@ -72,11 +72,21 @@ export async function hosted(
   const deny = () => new Response(null, { status: 401 });
   const hash = (value: string) => digest(env.T3_ADMIN + ":" + value);
   const kv = storage.kv;
+  if (admin && path === "/admin/codex") {
+    const vault = plans(env, account);
+    let { codex } = await vault.status();
+    // Starting device login replaces a credential. Never do that for a signed-in owner.
+    if (request.method === "POST" && (codex.state === "signed_out" || codex.state === "expired")) {
+      const login = await vault.signIn({ provider: "codex" });
+      if (login.provider === "codex") codex = login.status;
+    }
+    return ok(codex.state === "pending" ? codex : { state: codex.state });
+  }
   if (admin && path === "/admin/status") {
     const grant = kv.get<Grant>("desktop");
     return ok({
       machines,
-      codex: await plans(env, account).signedIn("codex"),
+      codex: (await plans(env, account).status()).codex.state === "authenticated",
       paired: !!grant && grant.expires > now,
       connectedAt: kv.get("connectedAt"),
     });

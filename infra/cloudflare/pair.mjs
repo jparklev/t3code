@@ -1,3 +1,4 @@
+import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -10,13 +11,29 @@ const { T3_ADMIN } = JSON.parse(
 );
 if (base.protocol !== "https:" || !T3_ADMIN)
   throw new Error("Expected the HTTPS Worker origin and T3_ADMIN.");
-const response = await fetch(new URL("/admin/pair", base), {
-  method: "POST",
-  redirect: "error",
-  headers: { authorization: "Bearer " + T3_ADMIN },
-});
-if (!response.ok) throw new Error("Pairing failed (" + response.status + ")");
-const { token } = await response.json();
+async function admin(path, method = "POST") {
+  const response = await fetch(new URL(path, base), {
+    method,
+    redirect: "error",
+    headers: { authorization: "Bearer " + T3_ADMIN },
+  });
+  if (!response.ok) throw new Error("Request failed (" + response.status + ")");
+  return response.json();
+}
+if (process.argv[3] === "--codex") {
+  let status = await admin("/admin/codex");
+  if (status.state === "pending") {
+    console.log("Visit", status.verification_url, "and enter", status.user_code);
+    while (status.state === "pending") {
+      await NodeTimersPromises.setTimeout(Math.max(1000, status.poll_after_ms));
+      status = await admin("/admin/codex", "GET");
+    }
+  }
+  if (status.state !== "authenticated") throw new Error("Codex login expired.");
+  console.log("Codex is signed in.");
+  process.exit(0);
+}
+const { token } = await admin("/admin/pair");
 if (!token) throw new Error("Missing pairing token");
 const result = NodeChildProcess.spawnSync(
   "open",

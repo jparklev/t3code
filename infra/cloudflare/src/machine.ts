@@ -15,6 +15,8 @@ export type NativeResult =
   | { output: Contracts.ShellOutput; target: string }
   | { unavailable: "offline" | "busy" | "lost" };
 
+export type Hand = { name: string; status: "online" | "busy" | "offline" };
+
 const unavailable = {
   offline: "Native test machine offline.",
   busy: "Native test machines busy.",
@@ -36,7 +38,7 @@ export function nativeTests(
     ...host,
     instructions: [
       host.instructions,
-      "At /workspace, run exactly cargo test, node --test, python -m pytest or t3 run NAME (a project task in pyproject.toml under [tool.t3.python]) as a standalone command for isolated, offline native tests. Only the test output returns. Python uses the prepared environment matching uv.lock when available. Use run_project to pick a specific machine or timeout. Choose tests with testpaths or addopts in pyproject.toml. All other commands use the virtual shell.",
+      "At /workspace, run exactly cargo test, node --test, python -m pytest, t3 run NAME (a project task in pyproject.toml under [tool.t3.python]) or t3 prepare as a standalone command for isolated, offline native tests. Only the test output returns. Python needs an environment matching uv.lock. If a job reports none, run t3 prepare once: it stores the lock's public PyPI wheels, and later Python jobs with that uv.lock reuse them on any machine, in any thread. It cannot build source, Git or private packages. Run it again after uv.lock changes. Use run_project to pick a specific machine or timeout. Choose tests with testpaths or addopts in pyproject.toml. All other commands use the virtual shell.",
     ].join("\n"),
     run: async (request, signal) => {
       // Models often restate the current directory. Never parse a general shell pipeline.
@@ -80,16 +82,19 @@ export class Machines {
     this.storage.kv.put("machine:" + name, true);
     return this.relays.getByName(name).fetch(relayUrl("hand"), { headers: wire });
   }
-  async available() {
-    const hands = await Promise.all(
+  async hands(): Promise<Hand[]> {
+    return Promise.all(
       this.names().map(async (name) => {
-        return (await this.relays.getByName(name).status()).hands.length ? name : null;
+        const { hands } = await this.relays.getByName(name).status();
+        return {
+          name,
+          status: !hands.length ? "offline" : this.busy.has(name) ? "busy" : "online",
+        };
       }),
     );
-    return hands.filter((name) => name !== null);
   }
   async connected() {
-    return (await this.available()).length;
+    return (await this.hands()).filter(({ status }) => status !== "offline").length;
   }
   async download(request: WorkerRequest, bucket: R2Bucket) {
     const token = request.headers.get("Authorization")?.slice(7) ?? "";
@@ -99,9 +104,12 @@ export class Machines {
     const cached = await request.json<string[]>();
     if (!Array.isArray(cached) || cached.length > 50_000)
       return new Response(null, { status: 400 });
-    return new Response(await checkoutStream(bucket, job, new Set(cached)), {
-      headers: { "Cache-Control": "no-store" },
-    });
+    return new Response(
+      await checkoutStream(bucket, job, new Set(cached), request.headers.get("X-Arch") ?? ""),
+      {
+        headers: { "Cache-Control": "no-store" },
+      },
+    );
   }
   async run(job: NativeJob): Promise<NativeResult> {
     let reason: "offline" | "busy" = "offline";

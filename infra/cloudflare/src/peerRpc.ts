@@ -82,9 +82,13 @@ export const McpCall = Schema.Struct({
   input: Schema.Record(Schema.String, Schema.Unknown),
 });
 const ref = Schema.Struct({ environmentId: EnvironmentId, ...Child.fields });
+export const Discovery = Schema.Struct({
+  links: Schema.Array(PeerLinkSummary),
+  targets: Schema.Array(Target),
+});
 export const PeerRpc = RpcGroup.make(
   Rpc.make("discover", {
-    success: Schema.Struct({ links: Schema.Array(PeerLinkSummary), targets: Schema.Array(Target) }),
+    success: Discovery,
   }),
   Rpc.make("launch", {
     payload: {

@@ -11,6 +11,8 @@
     "dev:codex": "node schema.ts && node codex.ts",
     "dev": "node schema.ts && wrangler dev --local --ip 127.0.0.1",
     "build": "node schema.ts && wrangler deploy --dry-run",
+    "deploy:all": "pnpm run deploy:subscription && pnpm run deploy:build && pnpm run deploy:hosted",
+    "deploy:subscription": "wrangler deploy -c wrangler.subscription.jsonc --secrets-file \"$HOME/.config/t3-cloudflare/subscription.json\"",
     "deploy:build": "wrangler deploy -c wrangler.build.jsonc",
     "deploy:hosted": "node schema.ts && wrangler deploy -e hosted --secrets-file \"$HOME/.config/t3-cloudflare/admin.json\"",
     "pair": "node pair.mjs",

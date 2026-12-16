@@ -1,19 +1,21 @@
 // Shared by the virtual shell, Hand and Container. Only the isolated runner interprets
 // project configuration. No project string is interpolated into a shell command.
-export function nativeCommand(command: string) {
+type NativeCommand = { image: string; argv: string[]; wheels?: boolean };
+export function nativeCommand(command: string): NativeCommand | undefined {
   if (command === "cargo test")
     return { image: "rust:1-slim", argv: ["cargo", "test", "--offline"] };
   if (command === "node --test") return { image: "node:24-slim", argv: ["node", "--test"] };
+  const python = { image: "t3-python:3.13-v4", argv: ["/opt/python/t3-python"] };
+  if (command === "t3 prepare") return { ...python, argv: [...python.argv, "--prepare"] };
   const task = /^t3 run ([A-Za-z][\w-]{0,63})$/.exec(command)?.[1];
   if (task || command === "python -m pytest")
-    return {
-      image: "t3-python:3.13-v3",
-      argv: ["/opt/python/t3-python", ...(task ? [task] : [])],
-    };
+    return { ...python, argv: [...python.argv, ...(task ? [task] : [])], wheels: true };
 }
 
 export const checkoutBytes = 128 * 1024 * 1024;
+export const wheelBytes = 256 * 1024 * 1024;
 export const headerBytes = 12 * 1024 * 1024;
+export const downloadBytes = headerBytes + 1 + checkoutBytes + wheelBytes;
 export const checkoutFiles = 50_000;
 export function validTimeout(value: number) {
   return Number.isInteger(value) && value >= 30 && value <= 900;
@@ -29,7 +31,7 @@ export type Header = { packs: Pack[]; removed: string[] };
 // checkout before materializing it. Only the trusted host ever handles the download.
 export async function unpack(bytes: Uint8Array, cache?: Map<string, Uint8Array>) {
   const end = bytes.indexOf(10);
-  if (end < 1 || end > headerBytes || bytes.length > end + 1 + checkoutBytes)
+  if (end < 1 || end > headerBytes || bytes.length > downloadBytes)
     throw new Error("Invalid checkout size.");
   const { packs, removed }: Header = JSON.parse(new TextDecoder().decode(bytes.subarray(0, end)));
   const hidden = new Set(removed);
@@ -40,8 +42,8 @@ export async function unpack(bytes: Uint8Array, cache?: Map<string, Uint8Array>)
   for (const { files: entries, hash, cached } of packs) {
     const size = entries.reduce((n, e) => n + e.size, 0);
     total += size;
-    if (!Number.isSafeInteger(size) || size < 0 || total > checkoutBytes)
-      throw new Error("Checkout exceeds 128 MiB.");
+    if (!Number.isSafeInteger(size) || size < 0 || total > checkoutBytes + wheelBytes)
+      throw new Error("Checkout exceeds its size limit.");
     const data = cached ? cache?.get(hash) : bytes.subarray(offset, offset + size);
     if (!cached) offset += size;
     if (!data || data.length !== size) throw new Error("Missing checkout pack.");

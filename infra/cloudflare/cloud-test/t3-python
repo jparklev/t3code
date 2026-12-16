@@ -1,15 +1,70 @@
 #!/opt/python/venv/bin/python -I
-# Run a project task or pytest with the environment built from this exact uv.lock. Without one,
-# use the default packages once the lock agrees with them.
+# Run a project task or pytest with the environment built from this exact uv.lock, or with the
+# wheels `t3 prepare` stored for it. Without either, use the default packages once the lock
+# agrees with them. --prepare only prints the wheels each architecture needs.
+import glob
 import hashlib
+import json
 import os
 import platform
+import shutil
+import subprocess
 import sys
 import tomllib
 from importlib.metadata import distributions
+from itertools import batched
 
+from packaging.markers import default_environment
+from packaging.pylock import PackageWheel, Pylock, PylockSelectError, PylockValidationError
 from packaging.specifiers import SpecifierSet
+from packaging.tags import compatible_tags, cpython_tags
 from packaging.utils import canonicalize_name
+
+WHEELS = ".t3-wheels"
+
+
+def uv(*args):
+    # By default uv sizes these pools from the host's CPUs.
+    limits = {"TOKIO_WORKER_THREADS": "2", "RAYON_NUM_THREADS": "2", "UV_CONCURRENT_INSTALLS": "2"}
+    result = subprocess.run(
+        ["uv", *args, "--offline", "--no-cache", "--quiet"],
+        capture_output=True, text=True, env={**os.environ, **limits},
+    )  # fmt: skip
+    if result.returncode:
+        sys.exit(f"uv {args[0]} failed. Nothing was run.\n{result.stderr.strip()}")
+    return result.stdout
+
+
+def plan(lock, machine, oldest):
+    """The wheels this lock needs on one Linux architecture, and what has no usable wheel."""
+    glibc = int(platform.libc_ver()[1].split(".")[1])
+    legacy = {17: "manylinux2014", 12: "manylinux2010", 5: "manylinux1"}
+    platforms = []
+    for minor in range(glibc, oldest - 1, -1):
+        platforms.append(f"manylinux_2_{minor}_{machine}")
+        if minor in legacy:
+            platforms.append(f"{legacy[minor]}_{machine}")
+    platforms.append(f"linux_{machine}")
+    version = sys.version_info[:2]
+    tags = [
+        *cpython_tags(version, platforms=platforms),
+        *compatible_tags(version, f"cp{version[0]}{version[1]}", platforms),
+    ]
+    wheels, missing = [], []
+    try:
+        for package, source in lock.select(
+            environment={**default_environment(), "platform_machine": machine}, tags=tags
+        ):
+            if isinstance(source, PackageWheel) and "sha256" in source.hashes:
+                wheels.append(source.hashes["sha256"])
+            else:
+                missing.append(
+                    f"{package.name}: uv.lock has no wheel for this Python and architecture"
+                )
+    except PylockSelectError as error:
+        missing.append(str(error))
+    return {"wheels": wheels, "missing": missing}
+
 
 try:
     with open("uv.lock", "rb") as file:
@@ -19,7 +74,30 @@ except (OSError, ValueError) as error:
     sys.exit(f"Python tasks need a readable uv.lock at /workspace: {error}")
 digest = hashlib.sha256(raw).hexdigest()
 executable = f"/opt/python/envs/{digest}/bin/python"
-if not os.path.exists(executable):
+if sys.argv[1:] == ["--prepare"]:
+    if os.path.exists(executable):
+        print(json.dumps({"baked": True}))
+        sys.exit()
+    exported = uv(
+        "export", "--frozen", "--all-packages", "--all-groups", "--all-extras", "--no-emit-local",
+        "--format", "pylock.toml", "--python", sys.executable,
+    )  # fmt: skip
+    try:
+        pylock = Pylock.from_dict({"packages": [], **tomllib.loads(exported)})
+    except PylockValidationError as error:
+        sys.exit(f"t3 prepare needs a hash for every wheel in uv.lock: {error}")
+    print(json.dumps({"arm64": plan(pylock, "aarch64", 17), "amd64": plan(pylock, "x86_64", 5)}))
+    sys.exit()
+wheels = glob.glob(f"{WHEELS}/*.whl")
+if not os.path.exists(executable) and wheels:
+    env = os.path.expanduser("~/.t3-env")
+    executable = f"{env}/bin/python"
+    uv("venv", "--no-config", "--python", sys.executable, env)
+    # uv starts threads per wheel, so a large lock at once would hit the container's process limit.
+    install = ["pip", "install", "--no-config", "--no-index", "--no-deps", "--python", executable]
+    for batch in batched(wheels, 16):
+        uv(*install, *batch)
+elif not os.path.exists(executable):
     executable = sys.executable
     image = {canonicalize_name(d.name): d.version for d in distributions()}
     python = platform.python_version()
@@ -41,8 +119,13 @@ if not os.path.exists(executable):
             f"No environment for uv.lock {digest}, and the default packages differ. Nothing was run.\n  "
             + "\n  ".join(wrong)
             + f"\nAvailable: python=={python}, {available}"
+            + "\nRun t3 prepare to fetch this lock's wheels from PyPI, then retry."
         )
-    print(f"No environment for uv.lock {digest}. Using the default packages.", file=sys.stderr)
+    print(
+        f"No environment for uv.lock {digest}. Using the default packages. Run t3 prepare for the exact ones.",
+        file=sys.stderr,
+    )
+shutil.rmtree(WHEELS, ignore_errors=True)
 os.environ["PATH"] = os.path.dirname(executable) + ":" + os.environ["PATH"]
 args = ["-m", "pytest"]
 if len(sys.argv) > 1:

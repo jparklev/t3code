@@ -1,6 +1,7 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { projectServers } from "./connectors.ts";
 import { disabledTools, makeResources, projectRevisions } from "./resources.ts";
+import type { Hand } from "./machine.ts";
 import type { Env } from "./worker.ts";
 import { proposalKey } from "./proposal.ts";
 import {
@@ -94,7 +95,7 @@ export const handlers = (
   linked: boolean,
   storage: DurableObjectStorage,
   env: Env,
-  machines: () => Promise<string[]>,
+  hands: () => Promise<Hand[]>,
 ) =>
   group.toLayer(
     Effect.gen(function* () {
@@ -105,7 +106,7 @@ export const handlers = (
       const receipts = yield* CommandReceiptStoreV2;
       const turns = yield* Turns;
       const { revision, changed, serial, schedule } = turns;
-      const resources = yield* makeResources(storage, env, turns.peers, machines);
+      const resources = yield* makeResources(storage, env, turns.peers, hands);
       const revisions = Effect.fn("CloudProject.revisions")(function* (
         projectId: ProjectId,
         restore?: { revision: string; expected: string },

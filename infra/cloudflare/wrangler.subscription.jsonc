@@ -1,0 +1,25 @@
+{
+  "name": "t3-codex",
+  "main": "src/subscription.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "containers": [
+    {
+      "class_name": "RelayContainer",
+      "image": "./node_modules/nanocode-ts/relay.Dockerfile",
+      "instance_type": "lite",
+      "max_instances": 2,
+    },
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "PLANS", "class_name": "PlanVault" },
+      { "name": "RELAY", "class_name": "RelayContainer" },
+    ],
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["PlanVault", "RelayContainer"] },
+    { "tag": "v2", "new_sqlite_classes": ["ArchivedSession"] },
+  ],
+}

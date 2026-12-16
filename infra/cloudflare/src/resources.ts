@@ -6,6 +6,7 @@ import {
   type CloudProjectChange,
   type CloudProjectExecution,
   type CloudProjectResources,
+  type CloudProjectTarget,
   type ProjectId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -13,7 +14,8 @@ import * as Option from "effect/Option";
 import { ProjectStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectStore.ts";
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { catalog, toolKey } from "./connectors.ts";
-import { cloud } from "./peerRpc.ts";
+import type { Hand } from "./machine.ts";
+import { cloud, type Target } from "./peerRpc.ts";
 import type { Peers } from "./peers.ts";
 import { configuredShares, sameThread, type Ref } from "./threads.ts";
 import type { Turns } from "./turns.ts";
@@ -50,29 +52,98 @@ export const threadShares = (storage: DurableObjectStorage, projectId: string, c
 
 const unreachable = () => new CloudProjectError({ message: "Could not reach this project." });
 const fail = (message: string) => Effect.fail(new CloudProjectError({ message }));
-const reserved = ["auto", cloud.environmentId as string];
+
+const agent = (
+  { environmentId, label }: Pick<Target, "environmentId" | "label">,
+  status: CloudProjectTarget["status"],
+  access: CloudProjectTarget["access"],
+  targets: readonly Target[],
+): CloudProjectTarget => ({
+  kind: "agent",
+  id: environmentId,
+  label,
+  status,
+  access,
+  capabilities: [
+    ...(targets.length ? (["tasks"] as const) : []),
+    ...(targets.some((t) => t.projectFiles) ? (["project-files"] as const) : []),
+    "threads",
+  ],
+  models: targets.map((t) => t.modelSelection.model),
+});
+
+// The one list behind execution_targets and the project's settings. Hands and T3 links are
+// listed from their own grants and never matched up, even when their names are the same.
+export const inventory = Effect.fn("CloudProject.inventory")(function* (
+  projectId: string,
+  env: Pick<Env, "CLOUD_TEST" | "T3_OPUS">,
+  peers: Pick<Peers, "links" | "targets">,
+  hands: () => Promise<Hand[]>,
+) {
+  const machines = yield* Effect.tryPromise({ try: hands, catch: unreachable }).pipe(
+    Effect.timeout("5 seconds"),
+    Effect.orElseSucceed((): Hand[] => []),
+  );
+  return [
+    {
+      kind: "workspace",
+      id: projectId,
+      label: "Project workspace",
+      status: "online",
+      access: "full-access",
+      capabilities: ["files"],
+      models: [],
+    },
+    {
+      kind: "container",
+      id: "cloudflare",
+      label: "Cloudflare container",
+      status: env.CLOUD_TEST ? "online" : "offline",
+      access: "isolated",
+      capabilities: ["commands"],
+      models: [],
+    },
+    ...machines.map(({ name, status }): CloudProjectTarget => ({
+      kind: "machine",
+      id: name,
+      label: name,
+      status,
+      access: "isolated",
+      capabilities: ["commands"],
+      models: [],
+    })),
+    ...(env.T3_OPUS ? [agent(cloud, "online", "isolated", [cloud])] : []),
+    ...peers
+      .links()
+      .filter((link) => link.environmentId !== cloud.environmentId)
+      .map((link) => {
+        const readOnly = link.access === "read-only";
+        return agent(
+          link,
+          link.status === "reachable" ? "online" : "offline",
+          // The bridge starts every thread supervised, whatever more the link allows.
+          readOnly ? "read-only" : "approval-required",
+          readOnly ? [] : peers.targets().filter((t) => t.environmentId === link.environmentId),
+        );
+      }),
+  ] satisfies CloudProjectTarget[];
+});
 
 export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
   storage: DurableObjectStorage,
-  env: Pick<Env, "T3_CONNECTORS" | "T3_THREAD_SHARES">,
+  env: Pick<Env, "T3_CONNECTORS" | "T3_THREAD_SHARES" | "CLOUD_TEST" | "T3_OPUS">,
   peers: Peers,
-  available: () => Promise<string[]>,
+  hands: () => Promise<Hand[]>,
 ) {
   const projects = yield* ProjectStoreV2;
   const projections = yield* ProjectionStoreV2;
-  const machines = Effect.tryPromise({ try: available, catch: unreachable }).pipe(
-    Effect.timeout("5 seconds"),
-    Effect.orElseSucceed((): string[] => []),
-    Effect.map((names) => names.filter((name) => !reserved.includes(name))),
-  );
   const known = Effect.fn("CloudProject.known")(function* (projectId: ProjectId) {
     if (Option.isNone(yield* projects.get(projectId).pipe(Effect.orDie)))
       return yield* fail("Unknown project.");
   });
 
-  const read = Effect.fn("CloudProject.resources")(function* (projectId: ProjectId) {
+  const snapshot = Effect.fn("CloudProject.snapshot")(function* (projectId: ProjectId) {
     yield* known(projectId);
-    const names = yield* machines;
     const connectors = yield* catalog(projectId, env.T3_CONNECTORS);
     const { off, execution } = saved(storage, projectId);
     return {
@@ -84,11 +155,11 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
           enabled: !off.includes(toolKey(connector.name, name)),
         })),
       })),
-      links: peers.links().map(({ environmentId, label }) => ({ environmentId, label })),
       execution,
-      machines: names,
+      targets: yield* inventory(projectId, env, peers, hands),
     } satisfies CloudProjectResources;
   });
+  const read = (projectId: ProjectId) => peers.refresh().pipe(Effect.andThen(snapshot(projectId)));
 
   // The title comes from the thread where this host holds it. A linked thread must be readable now.
   const resolve = Effect.fn("CloudProject.resolveThread")(function* (
@@ -158,12 +229,17 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
       case "set-execution": {
         const { target, timeoutSeconds } = change;
         const current = executionDefaults(storage, projectId).target;
-        if (target !== current && ![...reserved, ...(yield* machines)].includes(target))
+        if (
+          ![current, "auto", "cloudflare"].includes(target) &&
+          !(yield* inventory(projectId, env, peers, hands)).some(
+            ({ kind, id, status }) => kind === "machine" && id === target && status !== "offline",
+          )
+        )
           return yield* fail("That machine is not connected.");
         save(() => ({ execution: { target, timeoutSeconds } }));
       }
     }
-    return yield* read(projectId);
+    return yield* snapshot(projectId);
   });
   return { read, apply };
 });

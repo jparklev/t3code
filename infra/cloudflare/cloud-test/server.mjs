@@ -1,5 +1,5 @@
 // Ephemeral offline test runner service for Cloudflare Containers.
-import { nativeCommand, validTimeout, unpack, headerBytes, checkoutBytes } from "./commands.ts";
+import { nativeCommand, validTimeout, unpack, downloadBytes } from "./commands.ts";
 import * as NodeChildProcess from "node:child_process";
 
 import * as NodeFS from "node:fs";
@@ -8,7 +8,6 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 const PORT = Number(process.env.PORT || "8080") || 8080;
-const MAX_BODY_BYTES = checkoutBytes + headerBytes + 1;
 const MAX_OUTPUT_BYTES = 65_536;
 
 const KILL_GRACE_MS = 2_000;
@@ -35,7 +34,7 @@ function failure(stderr, exitCode = 1, truncated = false) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const contentLength = Number(req.headers["content-length"] ?? "0");
-    if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    if (Number.isFinite(contentLength) && contentLength > downloadBytes) {
       reject(Object.assign(new Error("Checkout too large."), { status: 413 }));
       req.resume();
       return;
@@ -46,7 +45,7 @@ function readBody(req) {
     req.on("data", (chunk) => {
       if (done) return;
       bytes += chunk.length;
-      if (bytes > MAX_BODY_BYTES) {
+      if (bytes > downloadBytes) {
         done = true;
         reject(Object.assign(new Error("Checkout too large."), { status: 413 }));
         req.resume();
