@@ -4,6 +4,7 @@ import { Bash, SqlFileSystem } from "nanocode-ts/bash";
 import { Sql } from "nanocode-ts/cloudflare";
 import psh from "nanocode-ts/psh.wasm";
 import { runAgent } from "./agent.ts";
+import { openRevision } from "./revisions.ts";
 import { fork } from "./fork.ts";
 import { cloud } from "./peerRpc.ts";
 import { nativeTests } from "./machine.ts";
@@ -36,17 +37,22 @@ export async function execute(
   storage: DurableObjectStorage,
   task: Assignment,
   signal: AbortSignal,
+  store: SqlFileSystem.BlobStore,
 ): Promise<ChildResult> {
   if (!env.T3_OPUS) throw new Error("Cloud Opus is unavailable.");
   const { kv } = storage;
   const sql = Sql.create(storage);
-  const parent = env.PROJECT.getByName(task.projectId);
-  const source = task.needs ? await parent.source(task.parentRun, task.id, task.needs) : null;
-  const workspace = source
-    ? await fork(sql, task.threadId, source, async (path) =>
-        parent.sourceFile(task.parentRun, task.id, path),
-      )
-    : null;
+  let workspace;
+  if (task.needs) {
+    // Once seeded, both prerequisite edits and local changes live in child SQLite.
+    const base = kv.get<string>("baseRevision");
+    const { revision, edits } = base
+      ? { revision: base, edits: [] }
+      : await env.PROJECT.getByName(task.projectId).source(task.parentRun, task.id, task.needs);
+    const { files, read } = await openRevision(store, revision, edits);
+    workspace = await fork(sql, task.threadId, files, read);
+    if (!base) kv.put("baseRevision", revision);
+  }
   const fs = workspace?.fs ?? SqlFileSystem.create(sql, { scope: task.threadId });
   const shell = await Bash.create({ fs, cwd: "/workspace", psh });
   const host = env.ENVIRONMENT.getByName("default");

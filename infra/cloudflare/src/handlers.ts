@@ -34,8 +34,8 @@ import * as Result from "effect/Result";
 import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
 import { auth, environment } from "./browser.ts";
 import { releaseTask } from "./releases.ts";
-import { threadCreated, Turns } from "./turns.ts";
-import { model, models, reasoning } from "./models.ts";
+import { selectionEvents, threadCreated, Turns } from "./turns.ts";
+import { provider, reasoning } from "./models.ts";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
@@ -82,7 +82,7 @@ export const makeShellReader = Effect.gen(function* () {
   });
 });
 
-export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
+export const handlers = (instances: readonly string[], remote: boolean, linked: boolean) =>
   group.toLayer(
     Effect.gen(function* () {
       const sink = yield* EventSinkV2;
@@ -119,8 +119,13 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
             projectId,
             title: name,
             workspaceRoot,
-            ...(enabled
-              ? { defaultModelSelection: { instanceId: ProviderInstanceId.make("codex"), model } }
+            ...(instances[0]
+              ? {
+                  defaultModelSelection: {
+                    instanceId: ProviderInstanceId.make(instances[0]),
+                    model: provider(instances[0]).models[0]!.slug,
+                  },
+                }
               : {}),
           },
           state: { project: undefined, workspaceOwner: undefined },
@@ -276,13 +281,14 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
               },
             };
           } else if (cmd.type === "thread.model-selection.set") {
-            if (!enabled || !reasoning(cmd.modelSelection))
-              return yield* Effect.fail("Unsupported Codex model or reasoning level.");
-            update = {
-              ...event,
-              type: "thread.model-selection-updated",
-              payload: { ...thread, modelSelection: cmd.modelSelection, updatedAt: now },
-            };
+            if (
+              !instances.includes(cmd.modelSelection.instanceId) ||
+              !reasoning(cmd.modelSelection)
+            )
+              return yield* Effect.fail("Unsupported model or reasoning level.");
+            const [selected, ...rest] = selectionEvents(thread, cmd.modelSelection, now);
+            update = selected;
+            extra.push(...rest);
           } else {
             const visited = DateTime.makeUnsafe(cmd.visitedAt);
             const lastVisitedAt =
@@ -329,8 +335,11 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
         if (yield* projections.findThread(threadId))
           return yield* Effect.fail("Thread already exists.");
         const now = yield* DateTime.now;
-        if (!reasoning(cmd.modelSelection))
-          return yield* Effect.fail("Unsupported Codex model or reasoning level.");
+        if (
+          (instances.length && !instances.includes(cmd.modelSelection.instanceId)) ||
+          !reasoning(cmd.modelSelection)
+        )
+          return yield* Effect.fail("Unsupported model or reasoning level.");
         const creation = threadCreated(cmd, now);
         if (cmd.initialMessage)
           return yield* turns.dispatch(
@@ -393,7 +402,7 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
         )
           return yield* Effect.fail("Invalid workspace or file path.");
         if (turns.active(project.value.projectId))
-          return yield* Effect.fail("Workspace busy with a Codex turn.");
+          return yield* Effect.fail("Workspace busy with a turn.");
         return yield* virtualIO(() => turns.open(project.value.projectId));
       });
       const git = <A>(
@@ -447,6 +456,7 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
             },
           };
         });
+      const checkedAt = DateTime.formatIso(yield* DateTime.now);
       const config: ServerConfig = {
         environment,
         auth: remote
@@ -458,26 +468,21 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
         keybindingsConfigPath: "/keybindings.json",
         keybindings: [],
         issues: [],
-        providers: enabled
-          ? [
-              {
-                instanceId: ProviderInstanceId.make("codex"),
-                driver: ProviderDriverKind.make("codex"),
-                displayName: "Nanocode · Codex",
-                enabled: true,
-                installed: true,
-                version: null,
-                status: "ready",
-                auth: { status: "unknown" },
-                checkedAt: DateTime.formatIso(yield* DateTime.now),
-                supportedRuntimeModes: ["full-access"],
-                supportsTextGeneration: false,
-                models,
-                slashCommands: [],
-                skills: [],
-              },
-            ]
-          : [],
+        providers: instances.map((instance) => ({
+          ...provider(instance),
+          instanceId: ProviderInstanceId.make(instance),
+          driver: ProviderDriverKind.make(instance),
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "unknown" },
+          checkedAt,
+          supportedRuntimeModes: ["full-access"],
+          supportsTextGeneration: false,
+          slashCommands: [],
+          skills: [],
+        })),
         availableEditors: [],
         observability: {
           logsDirectoryPath: "/logs",

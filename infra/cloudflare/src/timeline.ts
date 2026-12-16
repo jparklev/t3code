@@ -28,7 +28,7 @@ function toolRow(cell: Tool.Cell, args: unknown): Row {
     status: cell.status === "yielded" ? ("completed" as const) : cell.status,
     ...(cell.status === "running" ? {} : { output }),
   };
-  if (cell.tool === "exec_command")
+  if (cell.name === "run")
     return {
       ...base,
       type: "command",

@@ -51,6 +51,7 @@ export interface Env extends Partial<Hosted> {
   ENVIRONMENT: DurableObjectNamespace<Environment>;
   RUNNER: import("@cloudflare/workers-types").Service<TurnRunner>;
   PROJECT: DurableObjectNamespace<Project>;
+  REVISIONS: import("@cloudflare/workers-types").R2Bucket;
   CLOUD_TEST?: CloudTestNamespace;
   HANDS: DurableObjectNamespace;
   T3_PEER?: string;
@@ -65,7 +66,7 @@ export interface Env extends Partial<Hosted> {
 }
 
 const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases, peers: Peers) => {
-  const enabled = !!inference(env);
+  const instances = Object.keys(inference(env));
   storage.transactionSync(() => {
     if (
       storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'orchestration_events'").toArray()
@@ -81,8 +82,8 @@ const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases, pe
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(enabled, !!env.T3_ADMIN, !!env.T3_PEER).pipe(
-      Layer.provideMerge(turnsLayer(storage, env, enabled, releases, peers)),
+    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER).pipe(
+      Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
     ),

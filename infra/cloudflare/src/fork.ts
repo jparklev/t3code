@@ -15,7 +15,7 @@ const maxEditBytes = 128 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const jsonBytes = (value: unknown) => encoder.encode(JSON.stringify(value)).length;
-export const excluded = (name: string) =>
+const excluded = (name: string) =>
   /^(\.git|node_modules|target)$/i.test(name) || /^\.env/i.test(name);
 
 function text(path: string, data: Uint8Array) {
@@ -34,7 +34,7 @@ function checkEdits(edits: Edit[]) {
 }
 
 // One listing per level. SqlFileSystem answers the lstat calls from that listing.
-async function walk(fs: FileSystem.FileSystem, onLink: (path: string) => void) {
+export async function listing(fs: FileSystem.FileSystem, onLink: (path: string) => void) {
   const files: Manifest = [];
   let dirs = [""];
   while (dirs.length) {
@@ -58,6 +58,7 @@ async function walk(fs: FileSystem.FileSystem, onLink: (path: string) => void) {
     }
     dirs = next;
   }
+  if (jsonBytes(files) > maxManifestBytes) throw new Error("Project listing exceeds 6 MiB.");
   return files;
 }
 
@@ -70,16 +71,18 @@ function directories(files: Manifest) {
 }
 
 // Skips links. A child that adds a file at a link's path gets a conflict when the parent applies it.
-export async function manifest(
-  fs: FileSystem.FileSystem,
+export async function withEdits(
+  base: Manifest,
   prerequisiteEdits: Edit[][],
+  read: (path: string) => Promise<Uint8Array>,
 ): Promise<Manifest> {
-  const files = new Map((await walk(fs, () => {})).map((file) => [file.path, file]));
+  if (!prerequisiteEdits.length) return base;
+  const files = new Map(base.map((file) => [file.path, file]));
   for (const edits of prerequisiteEdits) {
     checkEdits(edits);
     for (const { path, before, after } of edits) {
       const file = files.get(path);
-      const actual = file ? (file.text ?? text(path, await fs.read(root + "/" + path))) : null;
+      const actual = file ? (file.text ?? text(path, await read(path))) : null;
       if (actual !== before && actual !== after)
         throw new Error("Conflicting prerequisite edits to " + path);
       if (after === null) files.delete(path);
@@ -112,7 +115,7 @@ export async function fork(
     prime() {},
     async read(path: string, size: number) {
       const data = await read(path);
-      if (data.length !== size) throw new Error("Parent changed at " + path);
+      if (data.length !== size) throw new Error("Unexpected snapshot size at " + path);
       return data;
     },
   };
@@ -195,7 +198,7 @@ export async function fork(
         throw new Error("Proposals cannot contain links: " + path);
       };
       const sizes = async (tree: FileSystem.FileSystem) =>
-        new Map((await walk(tree, refuse)).map((file) => [file.path, file]));
+        new Map((await listing(tree, refuse)).map((file) => [file.path, file]));
       const [before, after] = [await sizes(base), await sizes(fs)];
       const [baseSources, ownSources] = [await sourcesOf(baseScope), await sourcesOf(scope)];
       const edits: Edit[] = [];

@@ -6,8 +6,9 @@ Git checkout, files and Nanocode sessions. Each thread has its own conversation.
 Independent projects can run at the same time. One writer owns a checkout at a time.
 
 A Worker service runs the agent loop and accesses project storage by RPC. Ordinary
-shell commands and Git stay virtual. Codex handles parent turns. Cloud children
-use the Anthropic Messages API when enabled.
+shell commands and Git stay virtual. Choose Codex or Claude Opus 5.5 for the
+parent in T3. Either can coordinate a batch of children. Cloud children use
+the Anthropic Messages API when enabled.
 
 ## Use Cloudflare from T3 Code desktop
 
@@ -23,6 +24,7 @@ Only the deployment machine needs this file. For native tests add a separate
 random `T3_MACHINE` string. Keep these secrets stable across deploys.
 
 ```sh
+pnpm exec wrangler r2 bucket create t3-nanocode-revisions  # once, keep private
 pnpm run deploy:build  # once, and when the isolated test service changes
 pnpm run deploy:hosted
 pnpm run pair https://YOUR-WORKER.workers.dev
@@ -36,13 +38,22 @@ desktop and native test process reconnect after the Worker restarts.
 
 Use **Current checkout**, **Full access**, and default interaction mode.
 Luna remains the project default. GPT-6.3 Astra offers Persistent under
-Reasoning. Changing model or reasoning starts a new Nanocode session in
-the same T3 thread with up to 32,000 characters of recent completed dialogue.
+Reasoning. With `T3_OPUS` configured, choose **Nanocode · Claude** for
+Opus 5.5, including scheduled work. Opus calls tools directly. Hosted Codex
+can also use JavaScript Code Mode cells. Changing model or reasoning starts
+a new Nanocode session in the same T3 thread with up to 32,000 characters
+of recent completed dialogue.
 The Durable Object keeps the transcript and checkout. New turns stream
 commentary, commands, Code Mode cells, tool output and the final reply into
 the T3 timeline. Codex subscription turns request public reasoning summaries.
 Some turns have none. API-key turns omit reasoning. Tool input and output
-are each clipped to 16,000 characters.
+are each clipped to 16,000 characters. Older threads may need one more turn
+on their existing provider before the client enables provider switching.
+
+Desktop MCP settings and account credentials stay with their T3 environment.
+The Worker has no general-purpose MCP client. The peer bridge can start and
+follow tasks on authorized machines. Those agents use their own tools and
+permissions. Check those permissions before delegating sensitive work.
 
 ### Scheduled tasks
 
@@ -122,22 +133,37 @@ and 128 KiB including original text.
 #### Cloudflare children
 
 Set the optional Worker secret `T3_OPUS` to an Anthropic API key. This enables
-metered Claude Opus 5.5 for delegated work, including scheduled turns. The
-parent stays on Codex. No linked machine is required. Remove the secret to
-disable this target. Keep the secret out of the checkout and deployment logs.
+metered Claude Opus 5.5 for parents and children, including scheduled turns.
+No linked machine is required. Remove the secret to disable both uses.
+Keep the secret out of the checkout and deployment logs.
 
 Each child has a separate Durable Object in the project namespace, a Nanocode
 session and a private SQL filesystem. T3 displays its thread and tool activity.
 The child can edit its virtual files directly. Only proposed text changes
 return. Send follow-ups to the parent. Children cannot delegate again.
 
-Cloud snapshots carry a listing of paths, sizes, modes and prerequisite
-changes, up to 50,000 files or 6 MiB of JSON. Nanocode loads file contents
-from the parent on demand. A change to the parent checkout invalidates
-outstanding reads for that batch. Parent symlinks, `.git`, `.env*`,
-`node_modules` and `target` are omitted. Whole-tree searches can still exhaust
-the Worker subrequest budget. Native tests have their own checkout limits.
-This path uses Durable Object SQLite and needs no object storage bucket.
+#### Shared project revisions
+
+The first project delegation after a checkout change publishes a revision to
+the private `REVISIONS` R2 bucket. The live checkout and virtual Git stay in
+project SQLite. Ordinary chat and empty-workspace delegations skip publication.
+Local Wrangler uses its own emulated bucket.
+
+A revision is the SHA-256 digest of a sorted index of paths, modes, sizes and
+content hashes. The Worker groups adjacent files into packs of up to
+1 MiB or 1,024 files. A larger file gets its own pack. Nanocode’s R2 store writes packs
+before the index, verifies hashes on read, and reuses existing objects within
+each project. Each Board batch pins one revision. Cloud children read packs
+on demand and keep their own changes in SQLite. Linked machines receive a
+bounded text copy from the same revision.
+
+The listing is limited to 50,000 files and 6 MiB of JSON. Cloud snapshots
+skip symlinks, `.git`, `.env*`, `node_modules` and `target`. Keep secrets out
+of all other files too. Uncommitted files are included. Published revisions
+persist in R2, including after file deletion. There is no automatic garbage
+collection or restore UI. The first publication reads the whole eligible
+tree. Very large trees can exhaust Worker memory or subrequest limits.
+Native tests have their own checkout limits.
 
 #### Linked T3 agents
 

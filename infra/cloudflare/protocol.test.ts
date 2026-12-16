@@ -1,4 +1,5 @@
-import { fork, manifest } from "./src/fork.ts";
+import { openRevision, publish } from "./src/revisions.ts";
+import { fork } from "./src/fork.ts";
 import { SqlFileSystem } from "nanocode-ts/bash";
 import { applyEdits, changes, overlay, readTree } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
@@ -500,6 +501,8 @@ it.live(
       const { start, token } = yield* prepare({
         CODEX_RELAY_PORT: String(address.port),
         CODEX_RELAY_TOKEN: "test",
+        // Enables the provider. No Claude turn runs here.
+        T3_OPUS: "test",
       });
       const once = yield* Effect.scoped(
         Effect.gen(function* () {
@@ -630,17 +633,47 @@ it.live(
       NodeAssert.equal(runs.length, 1);
       NodeAssert.equal(messages[0]?.scheduledTaskId, once.id);
       NodeAssert.equal(messages[1]?.text, "hello");
-      const modelSelection = {
-        instanceId: ProviderInstanceId.make("codex"),
-        model: "gpt-6.3-astra",
-        options: [{ id: "reasoningEffort", value: "persistent" }],
-      };
-      yield* client["orchestration.dispatchCommand"]({
-        type: "thread.model-selection.set",
-        threadId: thread.id,
-        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
-        modelSelection,
-      });
+      const { providers } = yield* client["server.getConfig"]({});
+      NodeAssert.deepEqual(
+        providers.map((p) => [p.instanceId, p.models[0]?.slug]),
+        [
+          ["codex", "gpt-6-luna"],
+          ["claudeAgent", "claude-opus-5-5"],
+        ],
+      );
+      // A started thread can move to Opus and back. Codex then gets the earlier dialogue.
+      for (const modelSelection of [
+        {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-5-5",
+          options: [{ id: "effort", value: "high" }],
+        },
+        {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6.3-astra",
+          options: [{ id: "reasoningEffort", value: "persistent" }],
+        },
+      ]) {
+        const projection: typeof snapshot = yield* client["orchestration.getThreadProjection"]({
+          threadId: thread.id,
+        });
+        const active = projection.providerThreads.find(
+          (t) => t.id === projection.thread.activeProviderThreadId,
+        );
+        NodeAssert.equal(active?.appThreadId, thread.id);
+        NodeAssert.equal(active?.providerInstanceId, projection.thread.modelSelection.instanceId);
+        yield* client["orchestration.dispatchCommand"]({
+          type: "thread.model-selection.set",
+          threadId: thread.id,
+          commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+          modelSelection,
+        });
+        const moved: typeof snapshot = yield* client["orchestration.getThreadProjection"]({
+          threadId: thread.id,
+        });
+        NodeAssert.deepEqual(moved.thread.modelSelection, modelSelection);
+        NodeAssert.equal(moved.thread.providerInstanceId, modelSelection.instanceId);
+      }
       yield* client["orchestration.dispatchCommand"]({
         type: "message.dispatch",
         threadId: thread.id,
@@ -793,25 +826,45 @@ it("forks a large workspace lazily and resumes the same proposal after reopening
       })),
     );
     await fs.write("/workspace/.env", bytes("excluded"));
-    const snapshot = await manifest(fs, [
+    const objects = new Map<string, Uint8Array>();
+    const reads: string[] = [];
+    const store = {
+      async put(key: string, data: Uint8Array) {
+        objects.set(key, data);
+      },
+      async get(key: string) {
+        reads.push(key);
+        return objects.get(key) ?? null;
+      },
+    };
+    const base = await publish(store, fs);
+    NodeAssert.equal(objects.size, 3);
+    NodeAssert.equal(await publish(store, fs), base);
+    await fs.write("/workspace/file1099", bytes("z".repeat(1024)));
+    const next = await publish(store, fs);
+    NodeAssert.notEqual(next, base);
+    NodeAssert.equal(objects.size, 5);
+    const { files, read } = await openRevision(store, base, [
       [{ path: "dependency", before: null, after: "from sibling" }],
     ]);
-    NodeAssert.equal(snapshot.length, 1101);
-    const reads: string[] = [];
-    const read = async (path: string) => {
-      reads.push(path);
-      return fs.read("/workspace/" + path);
-    };
-    const child = await fork(db, "child", snapshot, read);
+    NodeAssert.equal(files.length, 1101);
+    const child = await fork(db, "child", files, read);
     NodeAssert.deepEqual(await child.fs.read("/workspace/dependency"), bytes("from sibling"));
-    NodeAssert.deepEqual(reads, []);
+    NodeAssert.deepEqual(reads, ["revision/" + base]);
     await child.fs.write("/workspace/file1099", bytes("mine"));
     const resumed = await fork(db, "child", [], read);
     NodeAssert.deepEqual(await resumed.changes(), [
       { path: "file1099", before: "x".repeat(1024), after: "mine" },
     ]);
-    NodeAssert.deepEqual(reads, ["file1099"]);
-    NodeAssert.equal((await fs.read("/workspace/file1099")).length, 1024);
+    NodeAssert.equal(reads.length, 2);
+    const latest = await openRevision(store, next, []);
+    NodeAssert.deepEqual(await latest.read("file1099"), bytes("z".repeat(1024)));
+    await NodeAssert.rejects(() => latest.read(".env"));
+    const edits = await resumed.changes();
+    await NodeAssert.rejects(() => applyEdits(fs, edits), /Parent changed/);
+    objects.delete(reads[1]!);
+    const broken = await openRevision(store, base, []);
+    await NodeAssert.rejects(() => broken.read("file1099"), /Missing or damaged/);
   } finally {
     db.close();
   }

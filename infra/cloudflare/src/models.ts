@@ -1,25 +1,43 @@
 import { models as nanocode } from "nanocode-ts/models";
 import { Plans } from "nanocode-ts/client";
 import type { ModelSelection, ServerProviderModel } from "@t3tools/contracts";
+import { cloud } from "./peerRpc.ts";
 
-// Intersection of the pinned Codex WASM catalog and the subscription models.
-export const model = "gpt-6-luna";
-const catalog = nanocode.harnesses
-  .find((h) => h.id === "codex")!
-  .models.filter((entry) => entry.id !== "gpt-6.1-sol" && Plans.serves("codex", entry.id))
-  .sort((a, b) => Number(b.id === model) - Number(a.id === model));
+const catalog = (harness: string) => nanocode.harnesses.find((h) => h.id === harness)!.models;
+const luna = "gpt-6-luna";
 
-export const models: ServerProviderModel[] = catalog.map(
-  ({ id: slug, name, effort: currentValue, efforts }) => ({
+// T3 provider instances, with each default model first.
+const providers: Record<
+  string,
+  { displayName: string; option: string; catalog: ReturnType<typeof catalog> }
+> = {
+  codex: {
+    displayName: "Nanocode · Codex",
+    option: "reasoningEffort",
+    // Intersection of the pinned Codex WASM catalog and the subscription models.
+    catalog: catalog("codex")
+      .filter((entry) => entry.id !== "gpt-6.1-sol" && Plans.serves("codex", entry.id))
+      .sort((a, b) => Number(b.id === luna) - Number(a.id === luna)),
+  },
+  [cloud.modelSelection.instanceId]: {
+    displayName: "Nanocode · Claude",
+    option: "effort",
+    catalog: catalog("claude").filter((entry) => entry.id === cloud.modelSelection.model),
+  },
+};
+
+export const provider = (instance: string) => {
+  const { displayName, option, catalog } = providers[instance]!;
+  const models = catalog.map(({ id: slug, name, effort: currentValue, efforts }, i) => ({
     slug,
     name,
-    isDefault: slug === model,
+    isDefault: i === 0,
     isCustom: false,
     capabilities: {
       optionDescriptors: [
         {
-          type: "select",
-          id: "reasoningEffort",
+          type: "select" as const,
+          id: option,
           label: "Reasoning",
           currentValue,
           options: efforts
@@ -32,13 +50,14 @@ export const models: ServerProviderModel[] = catalog.map(
         },
       ],
     },
-  }),
-);
+  })) satisfies ServerProviderModel[];
+  return { displayName, models };
+};
 
 export function reasoning(selection: ModelSelection) {
-  const entry = catalog.find((m) => m.id === selection.model);
-  if (!entry || selection.instanceId !== "codex") return;
-  const effort =
-    selection.options?.find((option) => option.id === "reasoningEffort")?.value ?? entry.effort;
+  const provider = providers[selection.instanceId];
+  const entry = provider?.catalog.find((m) => m.id === selection.model);
+  if (!provider || !entry) return;
+  const effort = selection.options?.find((o) => o.id === provider.option)?.value ?? entry.effort;
   return entry.efforts.find((value) => value !== "none" && value === effort);
 }

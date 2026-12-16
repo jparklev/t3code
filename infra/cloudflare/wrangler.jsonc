@@ -1,5 +1,6 @@
 {
   "name": "t3-environment",
+  "r2_buckets": [{ "binding": "REVISIONS", "bucket_name": "t3-nanocode-revisions" }],
   "main": "src/worker.ts",
   "services": [{ "binding": "RUNNER", "service": "t3-environment", "entrypoint": "TurnRunner" }],
   "compatibility_date": "2026-10-01",
@@ -26,6 +27,7 @@
   "env": {
     "hosted": {
       "name": "t3-nanocode",
+      "r2_buckets": [{ "binding": "REVISIONS", "bucket_name": "t3-nanocode-revisions" }],
       "services": [{ "binding": "RUNNER", "service": "t3-nanocode", "entrypoint": "TurnRunner" }],
       "limits": { "cpu_ms": 300000 },
       "worker_loaders": [{ "binding": "LOADER" }],
@@ -56,6 +58,7 @@
       },
     },
     "ui": {
+      "r2_buckets": [{ "binding": "REVISIONS", "bucket_name": "t3-nanocode-revisions" }],
       "services": [
         { "binding": "RUNNER", "service": "t3-environment-ui", "entrypoint": "TurnRunner" },
       ],

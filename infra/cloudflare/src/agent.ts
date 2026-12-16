@@ -16,7 +16,7 @@ export type Inference =
       connect: () => Promise<Response>;
     }
   | { key: string }
-  | { opus: string; signal: AbortSignal }
+  | { opus: string; signal?: AbortSignal }
   | { port: number; token: string };
 
 // Ask for public reasoning summaries, as T3's Codex adapter does. Nanocode reports raw reasoning
@@ -55,7 +55,7 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
   if ("opus" in auth)
     return {
       dispatch(request, signal) {
-        if (request.endpoint !== anthropic) throw new Error("Unexpected child model endpoint");
+        if (request.endpoint !== anthropic) throw new Error("Unexpected model endpoint");
         const headers = new Headers(request.headers);
         headers.set("x-api-key", auth.opus);
         // oxlint-disable-next-line effecttsgo/global-fetch -- Nanocode reads the streaming Messages response.
@@ -63,7 +63,7 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
           method: "POST",
           headers,
           body: request.body as NonNullable<RequestInit["body"]>,
-          signal: AbortSignal.any([auth.signal, signal]),
+          signal: auth.signal ? AbortSignal.any([auth.signal, signal]) : signal,
           redirect: "manual",
         });
       },
@@ -156,7 +156,7 @@ export async function runAgent(input: {
         provider: claude ? "claude" : "codex",
         model: input.selection.model,
         // The WASM catalog includes ultra and persistent ahead of the SDK declarations.
-        ...(claude ? {} : { thinking: reasoning(input.selection) as Contracts.Thinking }),
+        thinking: reasoning(input.selection) as Contracts.Thinking,
         subscription,
         endpoint: claude ? anthropic : subscription ? "https://chatgpt.com/backend-api/codex" : api,
         session_id: input.session,
@@ -167,8 +167,10 @@ export async function runAgent(input: {
         ...(claude
           ? {
               claude_orchestration: "direct" as const,
-              instructions:
-                "You are Claude Opus 5.5, a coding agent in a private Nanocode workspace on Cloudflare. Work only on the T3 task. Use the provided filesystem and shell tools in /workspace. Do not delegate, commit or publish. T3 returns a proposal for human review.",
+              // Only a root turn can delegate.
+              instructions: input.delegation
+                ? "You are Claude Opus 5.5, a coding agent in a T3 project on Cloudflare. Use the provided filesystem and shell tools in /workspace. Shell commands and Git are virtual."
+                : "You are Claude Opus 5.5, a coding agent in a private Nanocode workspace on Cloudflare. Work only on the T3 task. Use the provided filesystem and shell tools in /workspace. Do not delegate, commit or publish. T3 returns a proposal for human review.",
               code_mode: false,
               hands: false,
             }

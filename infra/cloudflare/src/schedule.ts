@@ -25,8 +25,10 @@ const prefix = "scheduled-task:";
 const maxInterval = 366 * 24 * 60 * 60 * 1000;
 
 export const supported = (
+  instances: readonly string[],
   target: Pick<ScheduledTask, "modelSelection" | "runtimeMode" | "interactionMode">,
 ) =>
+  instances.includes(target.modelSelection.instanceId) &&
   !!reasoning(target.modelSelection) &&
   target.runtimeMode === "full-access" &&
   target.interactionMode === "default";
@@ -46,6 +48,7 @@ function nextRunAt(
 // Callers hold the environment permit, so no turn starts or ends during these operations.
 export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { message: string }, R>(
   storage: DurableObjectStorage,
+  instances: readonly string[],
   turns: {
     active: (projectId: string) => boolean;
     pending: () => boolean;
@@ -99,8 +102,8 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
       return yield* Effect.fail(
         "Scheduled tasks here run in the current checkout, and wait for the active turn. Gate scripts are not supported.",
       );
-    if (!supported(input))
-      return yield* Effect.fail("Select Nanocode Codex in full-access, default mode.");
+    if (!supported(instances, input))
+      return yield* Effect.fail("Select an available model in full-access, default mode.");
     if (Option.isNone(yield* projects.get(input.projectId)))
       return yield* Effect.fail("Unknown project.");
     const now = yield* DateTime.now;

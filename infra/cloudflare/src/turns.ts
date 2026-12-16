@@ -4,6 +4,7 @@ import { cloud, type Delegation } from "./peerRpc.ts";
 import { releaseTask, type Releases } from "./releases.ts";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
+  ProviderDriverKind,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
@@ -35,6 +36,7 @@ import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
+import { modelSelectionsEqual } from "../../../packages/shared/src/model.ts";
 import { reasoning } from "./models.ts";
 
 import { makeSchedule, supported } from "./schedule.ts";
@@ -90,6 +92,60 @@ export const threadCreated = (
     lastVisitedAt: null,
   },
 });
+
+// T3 clients let a started thread change provider only if its active provider thread
+// matches the selected instance. Each thread has one, which follows the selection.
+export const selectionEvents = (
+  thread: ThreadCreated["payload"],
+  selection: OrchestrationV2Run["modelSelection"],
+  now: DateTime.Utc,
+) => {
+  const { id: threadId, createdAt } = thread;
+  const { instanceId } = selection;
+  const event = { threadId, occurredAt: now };
+  return [
+    {
+      ...event,
+      id: EventId.make(uuid()),
+      type:
+        thread.providerInstanceId === instanceId
+          ? "thread.model-selection-updated"
+          : "thread.provider-switched",
+      payload: {
+        ...thread,
+        providerInstanceId: instanceId,
+        modelSelection: selection,
+        updatedAt: now,
+      },
+    },
+    {
+      ...event,
+      id: EventId.make(uuid()),
+      type: "provider-thread.updated",
+      payload: {
+        id: ProviderThreadId.make(threadId),
+        driver: ProviderDriverKind.make(instanceId),
+        providerInstanceId: instanceId,
+        providerSessionId: null,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: null,
+        lastRunOrdinal: null,
+        handoffIds: [],
+        forkedFrom: null,
+        pendingBackgroundTasks: [],
+        contextUsage: null,
+        nativeMetadata: null,
+        goal: null,
+        createdAt,
+        updatedAt: now,
+      },
+    },
+  ] as const satisfies OrchestrationV2DomainEvent[];
+};
 
 function newRun(
   threadId: ThreadId,
@@ -306,7 +362,7 @@ function rowEvents(
 const make = Effect.fn("Turns.make")(function* (
   storage: DurableObjectStorage,
   env: Env,
-  enabled: boolean,
+  instances: readonly string[],
   releases: Releases,
   peers: Peers,
 ) {
@@ -328,7 +384,7 @@ const make = Effect.fn("Turns.make")(function* (
   const active = (id: string) => running().some((row) => row.project_id === id);
   const pending = () => running().filter((row) => !storage.kv.get("dispatched:" + row.run_id));
   const dispatch = Effect.fn("Turns.dispatch")(function* (cmd: Dispatch, creation?: ThreadCreated) {
-    if (!enabled) return yield* Effect.fail("No Codex connection configured.");
+    if (!instances.length) return yield* Effect.fail("No model connection configured.");
     if (
       cmd.dispatchMode.type !== "start_immediately" ||
       cmd.attachments.length ||
@@ -349,8 +405,8 @@ const make = Effect.fn("Turns.make")(function* (
     if (thread.lineage.relationshipToParent === "subagent")
       return yield* Effect.fail("Send follow-ups to the parent thread.");
     const selection = cmd.modelSelection ?? thread.modelSelection;
-    if (!supported({ ...thread, modelSelection: selection }))
-      return yield* Effect.fail("Select Nanocode Codex in full-access, default mode.");
+    if (!supported(instances, { ...thread, modelSelection: selection }))
+      return yield* Effect.fail("Select an available model in full-access, default mode.");
     if (active(thread.projectId))
       return yield* Effect.fail("This project already has an active turn.");
     if (
@@ -372,7 +428,11 @@ const make = Effect.fn("Turns.make")(function* (
       now,
       creation ? 1 : (yield* projections.getRunCount(threadId)) + 1,
     );
-    const opening: OrchestrationV2DomainEvent[] = creation ? [creation] : [];
+    const selected =
+      thread.activeProviderThreadId && modelSelectionsEqual(thread.modelSelection, selection)
+        ? []
+        : selectionEvents(thread, selection, now);
+    const opening: OrchestrationV2DomainEvent[] = [...(creation ? [creation] : []), ...selected];
     if (thread.settledOverride !== null)
       opening.push({
         id: EventId.make(uuid()),
@@ -380,7 +440,8 @@ const make = Effect.fn("Turns.make")(function* (
         occurredAt: now,
         type: "thread.unsettled",
         payload: {
-          ...thread,
+          ...(selected[0]?.payload ?? thread),
+          activeProviderThreadId: ProviderThreadId.make(threadId),
           settledOverride: null,
           settledAt: null,
           unsettledAt: thread.settledOverride === "active" ? (thread.unsettledAt ?? null) : now,
@@ -410,7 +471,7 @@ const make = Effect.fn("Turns.make")(function* (
     yield* changed;
     return { sequence: receipt.resultSequence };
   });
-  const schedule = yield* makeSchedule(storage, {
+  const schedule = yield* makeSchedule(storage, instances, {
     active,
     pending: () => pending().length > 0,
     changed,
@@ -815,7 +876,7 @@ export class Turns extends Context.Service<Turns, Effect.Success<ReturnType<type
 export const turnsLayer = (
   storage: DurableObjectStorage,
   env: Env,
-  enabled: boolean,
+  instances: readonly string[],
   releases: Releases,
   peers: Peers,
-) => Layer.effect(Turns, make(storage, env, enabled, releases, peers));
+) => Layer.effect(Turns, make(storage, env, instances, releases, peers));

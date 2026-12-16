@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { Board, type Contracts } from "nanocode-ts";
+import type { Board, Contracts } from "nanocode-ts";
 import { Delegation, type Target } from "./peerRpc.ts";
 
 const Plan = Schema.Struct({
@@ -94,11 +94,8 @@ export async function coordinate(
 }
 
 export function delegation(
-  wasm: WebAssembly.Module,
-  sql: Contracts.SqlHost,
   targets: readonly Target[],
-  runId: string,
-  launch: Launch,
+  run: (call: string, input: unknown) => Promise<unknown>,
 ) {
   if (!targets.length) return;
   const inventory = targets.map((t) => ({
@@ -160,17 +157,7 @@ export function delegation(
     async call(name, input, signal, context) {
       signal.throwIfAborted();
       if (name !== tool.name || context.subagent) return { error: "Invalid delegation." };
-      const board = await Board.open({
-        module: wasm,
-        sql,
-        scope: "agents",
-        actor: "agent:coordinator",
-      });
-      try {
-        return await coordinate(board, "delegate:" + runId + ":" + context.call_id, input, launch);
-      } finally {
-        await board.close();
-      }
+      return run(context.call_id, input);
     },
   };
   return { tool, host };
