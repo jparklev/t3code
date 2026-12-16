@@ -211,10 +211,7 @@ export class Peers {
   }
 }
 
-export function childEvents(
-  task: OrchestrationV2Subagent,
-  ordinal: number,
-): OrchestrationV2DomainEvent[] {
+export function childEvents(task: OrchestrationV2Subagent): OrchestrationV2DomainEvent[] {
   const {
     threadId,
     runId,
@@ -271,7 +268,7 @@ export function childEvents(
         subagentId: task.id,
         id: TurnItemId.make("item:" + task.id),
         parentItemId: null,
-        ordinal,
+        ordinal: 0,
         title,
         updatedAt,
         origin,

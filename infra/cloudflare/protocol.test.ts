@@ -340,6 +340,14 @@ it.live(
         NodeAssert.ok(reply.includes(word), JSON.stringify({ word, reply }));
         NodeAssert.ok(reply.includes("t3-is-here"));
         NodeAssert.ok(reply.includes(proof.sha));
+        const completed = yield* client["orchestration.getThreadProjection"]({
+          threadId: cmd.threadId,
+        });
+        const timeline = completed.turnItems
+          .filter((item) => item.runId === completed.runs.at(-1)?.id)
+          .toSorted((a, b) => a.ordinal - b.ordinal);
+        NodeAssert.ok(timeline.some((item) => item.type === "command_execution"));
+        NodeAssert.equal(timeline.at(-1)?.type, "assistant_message");
       } else NodeAssert.equal(shell.snapshot.snapshotSequence, sequence);
       const settle = {
         type: "thread.settle",

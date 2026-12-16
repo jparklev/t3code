@@ -185,7 +185,7 @@ function messageEvents(
         providerTurnId: null,
         nativeItemRef: null,
         parentItemId: null,
-        ordinal: input ? 1 : 1000000,
+        ordinal: 0, // T3 assigns the position when the event is committed.
         status: streaming ? "running" : "completed",
         title: null,
         startedAt: at,
@@ -420,19 +420,6 @@ const make = Effect.fn("Turns.make")(function* (
       yield* schedule.arm;
     }),
   );
-  // Commands and children share the timeline. Keep their place across updates,
-  // with the assistant's final message reserved at the end.
-  const activityOrdinal = (runId: RunId, itemId: string) =>
-    storage.sql
-      .exec<{ ordinal: number }>(
-        `SELECT COALESCE(
-       (SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?),
-       (SELECT MAX(ordinal)+1 FROM orchestration_v2_projection_turn_items WHERE run_id=? AND ordinal<1000000),
-       2) AS ordinal`,
-        itemId,
-        runId,
-      )
-      .one().ordinal;
   const progress = (id: string, requestId: string, update: Progress) =>
     serial(
       Effect.gen(function* () {
@@ -463,7 +450,7 @@ const make = Effect.fn("Turns.make")(function* (
                       providerTurnId: ProviderTurnId.make(runId),
                       nativeItemRef: null,
                       parentItemId: null,
-                      ordinal: activityOrdinal(runId, runId + ":command:" + update.index),
+                      ordinal: 0,
                       title: null,
                       startedAt: DateTime.makeUnsafe(update.started),
                       completedAt: update.exit === undefined ? null : now,
@@ -492,6 +479,8 @@ const make = Effect.fn("Turns.make")(function* (
         const now = yield* DateTime.now;
         yield* sink
           .write({
+            // Text can start streaming before the first child or command appears.
+            moveTurnItemToEnd: TurnItemId.make("item:answer:" + runId),
             events: [
               ...providerEvents(run, now, answer.ok ? "completed" : "failed"),
               ...messageEvents(run, answer.text, now),
@@ -542,8 +531,7 @@ const make = Effect.fn("Turns.make")(function* (
     return yield* peers.delegate(run, thread.title, callId, input, previous, (task) =>
       serial(
         Effect.gen(function* () {
-          const ordinal = activityOrdinal(run.id, "item:" + task.id);
-          yield* sink.write({ events: childEvents(task, ordinal) });
+          yield* sink.write({ events: childEvents(task) });
           yield* changed;
         }),
       ),
