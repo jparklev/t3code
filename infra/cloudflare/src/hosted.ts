@@ -117,7 +117,8 @@ export async function hosted(
         return ok(await vault.complete({ provider, code: body.code }));
       }
       const status = (await vault.status())[provider];
-      if (status.state === "authenticated") return ok({ state: status.state });
+      if (status.state === "authenticated" || status.state === "unavailable")
+        return ok({ state: status.state });
       return ok(await vault.signIn({ provider }));
     }
     const status = (await vault.status())[provider];

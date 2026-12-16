@@ -89,7 +89,7 @@ function bwrapArgs(workdir, command) {
   for (const root of roots) {
     if (NodeFS.existsSync(root)) args.push("--bind", root, root);
   }
-  args.push("--chdir", workdir, "bash", "-lc", command);
+  args.push("--chdir", workdir, "bash", "-c", command);
   return args;
 }
 
@@ -167,8 +167,8 @@ const workspace = {
     const [bin, args] = useBwrap
       ? ["bwrap", bwrapArgs(workdir, request.command)]
       : useSeatbelt
-        ? ["sandbox-exec", ["-p", seatbeltProfile(), "bash", "-lc", request.command]]
-        : ["bash", ["-lc", request.command]];
+        ? ["sandbox-exec", ["-p", seatbeltProfile(), "bash", "-c", request.command]]
+        : ["bash", ["-c", request.command]];
     try {
       const { stdout, stderr } = await execFile(bin, args, {
         cwd: workdir,
