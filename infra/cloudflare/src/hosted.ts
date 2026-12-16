@@ -1,0 +1,139 @@
+import type { Env as LoaderEnv } from "nanocode-ts/cloudflare/loader-cells";
+import type {
+  DurableObjectNamespace,
+  DurableObjectStorage,
+  Request as WorkerRequest,
+} from "@cloudflare/workers-types";
+import {
+  AuthAccessTokenType,
+  AuthEnvironmentBootstrapTokenType,
+  AuthTokenExchangeGrantType,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import { Egress } from "nanocode-ts/plans/cloudflare";
+import { relay } from "nanocode-ts/plans/cloudflare/container";
+import { auth, permissions } from "./browser.ts";
+
+export interface Hosted extends LoaderEnv {
+  PLANS: DurableObjectNamespace;
+  RELAY: Parameters<typeof relay>[0];
+  T3_ADMIN: string;
+}
+
+const plans = Egress.durable<Hosted>((env) => env.PLANS);
+const gateway = Egress.binding<Hosted>({ plans, relay: (env) => relay(env.RELAY) });
+const account = "owner";
+
+// Only this fixed vault and the Codex socket are accessible to the runtime.
+export function codexSocket(env: Hosted) {
+  const binding = gateway(env);
+  return () =>
+    binding.fetch(
+      new Request("https://egress.internal/socket", {
+        headers: {
+          upgrade: "websocket",
+          "x-nanocode-socket": JSON.stringify({
+            provider: "codex",
+            authority: { account_id: account },
+            headers: [["OpenAI-Beta", "responses_websockets=2026-02-06"]],
+          }),
+        },
+      }),
+    );
+}
+
+const digest = async (s: string) => {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(bytes), (n) => n.toString(16).padStart(2, "0")).join("");
+};
+type Grant = { hash: string; expires: number };
+const uuid = SecureRandom.uuidV4Unsafe;
+
+// This private environment has one desktop. Pairing another replaces the grant.
+export async function hosted(
+  request: WorkerRequest,
+  storage: DurableObjectStorage,
+  env: Hosted,
+  machine: boolean,
+) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const authorization = request.headers.get("Authorization");
+  const admin = authorization === "Bearer " + env.T3_ADMIN;
+  const now = DateTime.toEpochMillis(DateTime.nowUnsafe());
+  const ok = (value: unknown) => Response.json(value, { headers: { "Cache-Control": "no-store" } });
+  const deny = () => new Response(null, { status: 401 });
+  const hash = (value: string) => digest(env.T3_ADMIN + ":" + value);
+  const kv = storage.kv;
+  if (admin && path === "/admin/status") {
+    const grant = kv.get<Grant>("desktop");
+    return ok({
+      machine,
+      lastRequest: kv.get("lastRequest"),
+      codex: await plans(env, account).signedIn("codex"),
+      paired: !!grant && grant.expires > now,
+      connectedAt: kv.get("connectedAt"),
+    });
+  }
+  if (admin && path === "/admin/pair" && request.method === "POST") {
+    const token = uuid();
+    kv.put("pair", { hash: await hash(token), expires: now + 120000 });
+    return ok({ token });
+  }
+  if (path === "/oauth/token" && request.method === "POST") {
+    const form = new URLSearchParams(await request.text());
+    if (
+      form.get("subject_token_type") !== AuthEnvironmentBootstrapTokenType ||
+      form.get("grant_type") !== AuthTokenExchangeGrantType ||
+      form.get("requested_token_type") !== AuthAccessTokenType ||
+      form.has("scope")
+    )
+      return deny();
+    const token = uuid();
+    const expires = 30 * 86400;
+    const grant = { hash: await hash(token), expires: now + expires * 1000 };
+    const candidate = await hash(form.get("subject_token") ?? "");
+    const pair = kv.get<Grant>("pair");
+    if (!pair || pair.expires <= now || pair.hash !== candidate) return deny();
+    kv.delete("pair");
+    kv.delete("ticket");
+    kv.delete("connectedAt");
+    kv.put("desktop", grant);
+    return ok({
+      access_token: token,
+      issued_token_type: AuthAccessTokenType,
+      token_type: "Bearer",
+      expires_in: expires,
+      scope: permissions.permissions.join(" "),
+    });
+  }
+  if (admin) return;
+  const ticket = path === "/ws" && url.searchParams.get("wsTicket");
+  const token = ticket || (authorization?.startsWith("Bearer ") && authorization.slice(7));
+  if (!token) return deny();
+  const candidate = await hash(token);
+  const grant = kv.get<Grant>(ticket ? "ticket" : "desktop");
+  if (!grant || grant.expires <= now || grant.hash !== candidate) return deny();
+  if (path === "/api/auth/session")
+    return ok({
+      authenticated: true,
+      auth: { ...auth, policy: "remote-reachable", sessionMethods: ["bearer-access-token"] },
+      ...permissions,
+      sessionMethod: "bearer-access-token",
+      expiresAt: DateTime.formatIso(DateTime.makeUnsafe(grant.expires)),
+    });
+  if (
+    request.method === "POST" &&
+    ["/api/auth/websocket-ticket", "/api/auth/websocket-ticket/rpc"].includes(path)
+  ) {
+    const ticket = uuid();
+    const expires = Math.min(now + 30000, grant.expires);
+    kv.put("ticket", { hash: await hash(ticket), expires });
+    return ok({ ticket, expiresAt: DateTime.formatIso(DateTime.makeUnsafe(expires)) });
+  }
+  if (path === "/ws" && request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+    if (ticket) kv.delete("ticket");
+    kv.put("connectedAt", now);
+  }
+}

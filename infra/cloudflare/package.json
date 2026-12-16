@@ -10,7 +10,10 @@
     "start:ui": "node schema.ts && node codex.ts --ui",
     "dev:codex": "node schema.ts && node codex.ts",
     "dev": "node schema.ts && wrangler dev --local --ip 127.0.0.1",
-    "build": "node schema.ts && wrangler deploy --dry-run"
+    "build": "node schema.ts && wrangler deploy --dry-run",
+    "deploy:hosted": "node schema.ts && wrangler deploy -e hosted --secrets-file \"$HOME/.config/t3-cloudflare/admin.json\"",
+    "pair": "node pair.mjs",
+    "machine": "node machine.mjs"
   },
   "dependencies": {
     "@effect/sql-sqlite-do": "catalog:",

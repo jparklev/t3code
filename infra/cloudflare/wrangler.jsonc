@@ -13,6 +13,28 @@
   "durable_objects": { "bindings": [{ "name": "ENVIRONMENT", "class_name": "Environment" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Environment"] }],
   "env": {
+    "hosted": {
+      "name": "t3-nanocode",
+      "worker_loaders": [{ "binding": "LOADER" }],
+      "workers_dev": true,
+      "preview_urls": false,
+      "durable_objects": {
+        "code_update_strategy": { "mode": "immediate" },
+        "bindings": [
+          { "name": "ENVIRONMENT", "class_name": "Environment" },
+          {
+            "name": "PLANS",
+            "class_name": "PlanVault",
+            "script_name": "nanocode-cloudflare-durable",
+          },
+          {
+            "name": "RELAY",
+            "class_name": "RelayContainer",
+            "script_name": "nanocode-cloudflare-durable",
+          },
+        ],
+      },
+    },
     "ui": {
       "assets": {
         "directory": "../../apps/web/dist",

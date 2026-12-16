@@ -10,15 +10,19 @@ import {
   ProviderInstanceId,
   ThreadId,
   type OrchestrationV2Command,
+  type ScheduledTask,
+  type ScheduledTaskUpsertInput,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
+import * as DateTime from "effect/DateTime";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 import * as Socket from "effect/socket/Socket";
 import { unstable_dev } from "wrangler";
-import WebSocket from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import { PrimaryConnectionTarget } from "../../packages/client-runtime/src/connection/model.ts";
 import * as Session from "../../packages/client-runtime/src/rpc/session.ts";
 
@@ -51,6 +55,46 @@ const connect = Effect.fn("test.connect")(function* (port: number, token: string
   yield* session.ready;
   yield* session.probe;
   return session.client;
+});
+
+const prepare = Effect.fn("test.prepare")(function* (vars: Record<string, string>) {
+  // Wrangler resolves build aliases from the process working directory.
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      const previous = process.cwd();
+      process.chdir(import.meta.dirname);
+      return previous;
+    }),
+    (previous) => Effect.sync(() => process.chdir(previous)),
+  );
+  yield* generate;
+  const fs = yield* FileSystem.FileSystem;
+  const persistTo = yield* fs.makeTempDirectoryScoped();
+  const token = SecureRandom.uuidV4Unsafe();
+  const start = Effect.acquireRelease(
+    Effect.promise(() =>
+      unstable_dev("src/worker.ts", {
+        config: "wrangler.jsonc",
+        ip: "127.0.0.1",
+        port: 0,
+        inspectorPort: 0,
+        local: true,
+        logLevel: "error",
+        persist: true,
+        persistTo,
+        vars: { T3_TOKEN: token, ...vars },
+        envFiles: [],
+        experimental: {
+          disableDevRegistry: true,
+          disableExperimentalWarning: true,
+          watch: false,
+          showInteractiveDevSession: false,
+        },
+      }),
+    ),
+    (worker) => Effect.promise(() => worker.stop()),
+  );
+  return { start, token };
 });
 
 const live = process.env.T3_TEST_CODEX === "1";
@@ -92,45 +136,10 @@ it.live(
     : "T3 streams changes and recovers a thread, receipt and Git workspace across workerd restarts",
   () =>
     Effect.gen(function* () {
-      // Wrangler resolves build aliases from the process working directory.
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          const previous = process.cwd();
-          process.chdir(import.meta.dirname);
-          return previous;
-        }),
-        (previous) => Effect.sync(() => process.chdir(previous)),
-      );
-      yield* generate;
-      const fs = yield* FileSystem.FileSystem;
-      const persistTo = yield* fs.makeTempDirectoryScoped();
-      const token = SecureRandom.uuidV4Unsafe();
       const pairing = SecureRandom.uuidV4Unsafe();
       const relay = live ? yield* codexRelay : {};
       const word = SecureRandom.uuidV4Unsafe().slice(0, 8);
-      const start = Effect.acquireRelease(
-        Effect.promise(() =>
-          unstable_dev("src/worker.ts", {
-            config: "wrangler.jsonc",
-            ip: "127.0.0.1",
-            port: 0,
-            inspectorPort: 0,
-            local: true,
-            logLevel: "error",
-            persist: true,
-            persistTo,
-            vars: { T3_TOKEN: token, T3_BROWSER_PAIRING: pairing, ...relay },
-            envFiles: [],
-            experimental: {
-              disableDevRegistry: true,
-              disableExperimentalWarning: true,
-              watch: false,
-              showInteractiveDevSession: false,
-            },
-          }),
-        ),
-        (worker) => Effect.promise(() => worker.stop()),
-      );
+      const { start, token } = yield* prepare({ T3_BROWSER_PAIRING: pairing, ...relay });
       const { cmd, cwd, sequence, proof } = yield* Effect.scoped(
         Effect.gen(function* () {
           const worker = yield* start;
@@ -344,5 +353,236 @@ it.live(
         (yield* client["projects.readFile"]({ cwd, relativePath: "hello.ts" })).contents,
         "second",
       );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+type Client = Effect.Success<ReturnType<typeof connect>>;
+const tasksWhen = (client: Client, ready: (tasks: ReadonlyArray<ScheduledTask>) => boolean) =>
+  client["scheduledTasks.subscribe"]({}).pipe(
+    Stream.map(({ tasks }) => tasks),
+    Stream.filter(ready),
+    Stream.runHead,
+    Effect.map(Option.getOrThrow),
+  );
+const threads = (client: Client) =>
+  client["orchestration.subscribeShell"]({}).pipe(
+    Stream.runHead,
+    Effect.map((head) => {
+      const item = Option.getOrThrow(head);
+      NodeAssert.equal(item.kind, "snapshot");
+      return item.snapshot.threads;
+    }),
+  );
+const taskInput = (
+  client: Client,
+  input: Pick<ScheduledTaskUpsertInput, "title" | "prompt" | "schedule">,
+) =>
+  Effect.map(client["projects.createNew"]({ name: "Scheduled" }), ({ projectId }) => ({
+    ...input,
+    projectId,
+    enabled: true,
+    commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+    workspaceStrategy: { type: "root" as const },
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-luna" },
+    runtimeMode: "full-access" as const,
+    interactionMode: "default" as const,
+  }));
+const soon = (seconds: number) =>
+  Effect.map(DateTime.now, (now) => ({
+    type: "once" as const,
+    runAt: DateTime.formatIso(DateTime.add(now, { seconds })),
+  }));
+
+it.live(
+  live
+    ? "Nanocode runs a scheduled task with no client and continues its thread"
+    : "A scheduled task starts one turn, which outlives a workerd restart",
+  () =>
+    Effect.gen(function* () {
+      if (live) {
+        const word = SecureRandom.uuidV4Unsafe().slice(0, 8);
+        const { start, token } = yield* prepare(yield* codexRelay);
+        const saved = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { port } = yield* start;
+            const client = yield* connect(port, token);
+            const input = yield* taskInput(client, {
+              title: "Note",
+              prompt: `Write ${word} to /workspace/note.txt. Reply with only the word done.`,
+              schedule: yield* soon(5),
+            });
+            yield* client["scheduledTasks.upsert"](input);
+            return input;
+          }),
+        );
+        const { port } = yield* start;
+        const client = yield* connect(port, token);
+        // A one-time task leaves the list once its turn succeeds.
+        yield* tasksWhen(client, (tasks) => tasks.length === 0);
+        const [thread, ...others] = yield* threads(client);
+        NodeAssert.ok(thread);
+        NodeAssert.equal(others.length, 0);
+        const { task } = yield* client["scheduledTasks.upsert"]({
+          ...saved,
+          commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+          threadId: thread.id,
+          prompt: "Without reading any file, reply with what you wrote to note.txt earlier.",
+          schedule: { type: "interval", everyMs: 3_600_000 },
+        });
+        yield* client["scheduledTasks.runNow"]({ id: task.id });
+        NodeAssert.ok((yield* answer(client, thread.id, 2)).includes(word));
+        const [finished] = yield* tasksWhen(
+          client,
+          ([next]) => next !== undefined && next.lastRunStatus !== "running",
+        );
+        NodeAssert.equal(finished?.lastRunStatus, "succeeded");
+        NodeAssert.equal(finished.nextRunAt, task.nextRunAt);
+        return;
+      }
+
+      // Each model request waits here until the test answers it.
+      const requests = yield* Queue.unbounded<{ socket: WebSocket; frame: string }>();
+      const relay = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<WebSocketServer>((resolve) => {
+              const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+              server.once("listening", () => resolve(server));
+              server.on("connection", (socket) =>
+                socket.on("message", (data) =>
+                  Queue.offerUnsafe(requests, { socket, frame: data.toString() }),
+                ),
+              );
+            }),
+        ),
+        (server) =>
+          Effect.sync(() => {
+            for (const client of server.clients) client.terminate();
+            server.close();
+          }),
+      );
+      const address = relay.address();
+      NodeAssert.ok(address && typeof address === "object");
+      const { start, token } = yield* prepare({
+        CODEX_RELAY_PORT: String(address.port),
+        CODEX_RELAY_TOKEN: "test",
+      });
+      const once = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { port } = yield* start;
+          const client = yield* connect(port, token);
+          const input = yield* taskInput(client, {
+            title: "Once",
+            prompt: "Say hello.",
+            schedule: yield* soon(2),
+          });
+          for (const unsupported of [
+            { schedule: { type: "webhook" } },
+            { workspaceStrategy: { type: "worktree", baseRef: "main" } },
+            { gateScript: "true" },
+            {
+              modelSelection: {
+                ...input.modelSelection,
+                options: [{ id: "reasoningEffort", value: "persistent" }],
+              },
+            },
+            { sendMode: "auto" },
+            { interactionMode: "plan" },
+            { schedule: { type: "once", runAt: "2020-01-01T00:00:00Z" } },
+          ] as const)
+            NodeAssert.ok(
+              yield* Effect.isFailure(
+                client["scheduledTasks.upsert"]({ ...input, ...unsupported }),
+              ),
+            );
+          const { task } = yield* client["scheduledTasks.upsert"](input);
+          NodeAssert.equal((yield* client["scheduledTasks.upsert"](input)).task.id, task.id);
+          const daily = yield* client["scheduledTasks.upsert"]({
+            ...input,
+            commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+            threadMode: "fresh_session",
+            schedule: { type: "fixed_time", timeOfDay: "09:30" },
+          });
+          NodeAssert.equal(daily.task.nextRunAt?.slice(11, 16), "09:30");
+          yield* client["scheduledTasks.setEnabled"]({ id: daily.task.id, enabled: false });
+          yield* Queue.take(requests);
+          NodeAssert.ok(
+            yield* Effect.isFailure(client["scheduledTasks.runNow"]({ id: daily.task.id })),
+          );
+          yield* client["scheduledTasks.delete"]({ id: daily.task.id });
+          return task;
+        }),
+      );
+      const { port } = yield* start;
+      // The turn resumes before any client connects.
+      const { socket: resumed } = yield* Queue.take(requests);
+      const client = yield* connect(port, token);
+      const [running, ...rest] = yield* tasksWhen(client, () => true);
+      NodeAssert.equal(rest.length, 0);
+      NodeAssert.equal(running?.id, once.id);
+      NodeAssert.equal(running.lastRunStatus, "running");
+      const item = {
+        type: "message",
+        id: "msg_1",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: "hello", annotations: [] }],
+      };
+      const respond = (socket: WebSocket) => {
+        for (const event of [
+          { type: "response.created", response: { id: "resp_1" } },
+          { type: "response.output_item.done", output_index: 0, item },
+          {
+            type: "response.completed",
+            response: {
+              id: "resp_1",
+              status: "completed",
+              output: [item],
+              usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+            },
+          },
+        ])
+          socket.send(JSON.stringify(event));
+      };
+      respond(resumed);
+      // A one-time task leaves the list once its turn succeeds.
+      yield* tasksWhen(client, (tasks) => tasks.length === 0);
+      const [thread, ...others] = yield* threads(client);
+      NodeAssert.ok(thread);
+      NodeAssert.equal(others.length, 0);
+      const { runs, messages } = yield* client["orchestration.getThreadProjection"]({
+        threadId: thread.id,
+      });
+      NodeAssert.equal(runs.length, 1);
+      NodeAssert.equal(messages[0]?.scheduledTaskId, once.id);
+      NodeAssert.equal(messages[1]?.text, "hello");
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-6.3-astra",
+        options: [{ id: "reasoningEffort", value: "persistent" }],
+      };
+      yield* client["orchestration.dispatchCommand"]({
+        type: "thread.model-selection.set",
+        threadId: thread.id,
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        modelSelection,
+      });
+      yield* client["orchestration.dispatchCommand"]({
+        type: "message.dispatch",
+        threadId: thread.id,
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+        dispatchMode: { type: "start_immediately" },
+        text: "Repeat your last reply.",
+        createdBy: "user",
+        creationSource: "web",
+        attachments: [],
+      });
+      const { socket, frame } = yield* Queue.take(requests);
+      NodeAssert.match(frame, /"model":"gpt-6.3-astra"/);
+      NodeAssert.match(frame, /<persistent_mode>/);
+      NodeAssert.match(frame, /hello/);
+      respond(socket);
+      NodeAssert.equal(yield* answer(client, thread.id, 2), "hello");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

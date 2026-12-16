@@ -21,6 +21,7 @@ import {
   VcsUnsupportedOperationError,
   type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
+  ScheduledTaskError,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -31,8 +32,8 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
 import { auth, environment } from "./browser.ts";
-import { Turns } from "./turns.ts";
-import { model } from "./agent.ts";
+import { threadCreated, Turns } from "./turns.ts";
+import { model, models, reasoning } from "./models.ts";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
@@ -79,7 +80,7 @@ export const makeShellReader = Effect.gen(function* () {
   });
 });
 
-export const handlers = (enabled: boolean) =>
+export const handlers = (enabled: boolean, remote: boolean) =>
   group.toLayer(
     Effect.gen(function* () {
       const sink = yield* EventSinkV2;
@@ -87,7 +88,18 @@ export const handlers = (enabled: boolean) =>
       const projections = yield* ProjectionStoreV2;
       const receipts = yield* CommandReceiptStoreV2;
       const turns = yield* Turns;
-      const { revision, changed, serial } = turns;
+      const { revision, changed, serial, schedule } = turns;
+      const scheduled = <A, E extends { message: string }>(effect: Effect.Effect<A, E | string>) =>
+        effect.pipe(
+          serial,
+          Effect.mapError(
+            (cause) =>
+              new ScheduledTaskError({
+                cause,
+                message: typeof cause === "string" ? cause : cause.message,
+              }),
+          ),
+        );
       const create = Effect.fn("CloudProject.create")(function* (name: string, scratch = false) {
         const now = yield* DateTime.now;
         const projectId = ProjectId.make(SecureRandom.uuidV4Unsafe());
@@ -140,6 +152,7 @@ export const handlers = (enabled: boolean) =>
         if (
           cmd.type !== "thread.create" &&
           cmd.type !== "message.dispatch" &&
+          cmd.type !== "thread.model-selection.set" &&
           cmd.type !== "thread.visit"
         )
           return yield* Effect.fail("Unsupported command.");
@@ -149,35 +162,48 @@ export const handlers = (enabled: boolean) =>
             return yield* Effect.fail("Command ID already used.");
           return { sequence: prior.value.resultSequence };
         }
-        if (cmd.type === "thread.visit") {
+        if (cmd.type === "thread.visit" || cmd.type === "thread.model-selection.set") {
           const { threadId, commandId } = cmd;
           const thread = yield* projections.findThread(threadId);
           if (!thread) return yield* Effect.fail("Unknown thread.");
           const now = yield* DateTime.now;
-          const visited = DateTime.makeUnsafe(cmd.visitedAt);
-          const lastVisitedAt =
-            thread.lastVisitedAt &&
-            DateTime.toEpochMillis(thread.lastVisitedAt) > DateTime.toEpochMillis(visited)
-              ? thread.lastVisitedAt
-              : visited;
-          const opens = cmd.opened
-            ? recordThreadOpen(thread.opens ?? null, DateTime.toEpochMillis(now), cmd.searchQuery)
-            : null;
+          const event = {
+            id: EventId.make(SecureRandom.uuidV4Unsafe()),
+            threadId,
+            occurredAt: now,
+          };
+          let update: OrchestrationV2DomainEvent;
+          if (cmd.type === "thread.model-selection.set") {
+            if (!enabled || !reasoning(cmd.modelSelection))
+              return yield* Effect.fail("Unsupported Codex model or reasoning level.");
+            update = {
+              ...event,
+              type: "thread.model-selection-updated",
+              payload: { ...thread, modelSelection: cmd.modelSelection, updatedAt: now },
+            };
+          } else {
+            const visited = DateTime.makeUnsafe(cmd.visitedAt);
+            const lastVisitedAt =
+              thread.lastVisitedAt &&
+              DateTime.toEpochMillis(thread.lastVisitedAt) > DateTime.toEpochMillis(visited)
+                ? thread.lastVisitedAt
+                : visited;
+            const opens = cmd.opened
+              ? recordThreadOpen(thread.opens ?? null, DateTime.toEpochMillis(now), cmd.searchQuery)
+              : null;
+            update = {
+              ...event,
+              type: "thread.visit-recorded",
+              payload: { lastVisitedAt, ...(opens ? { opens } : {}) },
+            };
+          }
           const { receipt } = yield* sink.commitCommand({
             threadId,
             commandId,
             commandType: cmd.type,
             acceptedAt: now,
             effects: [],
-            events: [
-              {
-                id: EventId.make(SecureRandom.uuidV4Unsafe()),
-                type: "thread.visit-recorded",
-                threadId,
-                occurredAt: now,
-                payload: { lastVisitedAt, ...(opens ? { opens } : {}) },
-              },
-            ],
+            events: [update],
           });
           yield* changed;
           return { sequence: receipt.resultSequence };
@@ -195,56 +221,15 @@ export const handlers = (enabled: boolean) =>
           cmd.delegatedFrom
         )
           return yield* Effect.fail("Only root workspace threads are supported.");
-        const {
-          threadId,
-          commandId,
-          projectId,
-          title,
-          modelSelection,
-          runtimeMode,
-          interactionMode,
-          branch,
-          createdBy,
-          creationSource,
-        } = cmd;
+        const { threadId, commandId, projectId, createdBy, creationSource } = cmd;
         if (Option.isNone(yield* projects.get(projectId)))
           return yield* Effect.fail("Unknown project.");
         if (yield* projections.findThread(threadId))
           return yield* Effect.fail("Thread already exists.");
         const now = yield* DateTime.now;
-        const creation: Extract<OrchestrationV2DomainEvent, { type: "thread.created" }> = {
-          id: EventId.make(SecureRandom.uuidV4Unsafe()),
-          type: "thread.created",
-          threadId,
-          occurredAt: now,
-          payload: {
-            id: threadId,
-            projectId,
-            title,
-            createdBy,
-            creationSource,
-            providerInstanceId: modelSelection.instanceId,
-            modelSelection,
-            runtimeMode,
-            interactionMode,
-            branch,
-            worktreePath: null,
-            activeProviderThreadId: null,
-            lineage: {
-              rootThreadId: threadId,
-              parentThreadId: null,
-              relationshipToParent: null,
-            },
-            forkedFrom: null,
-            createdAt: now,
-            updatedAt: now,
-            archivedAt: null,
-            deletedAt: null,
-            settledOverride: null,
-            settledAt: null,
-            lastVisitedAt: null,
-          },
-        };
+        if (!reasoning(cmd.modelSelection))
+          return yield* Effect.fail("Unsupported Codex model or reasoning level.");
+        const creation = threadCreated(cmd, now);
         if (cmd.initialMessage)
           return yield* turns.dispatch(
             {
@@ -361,7 +346,9 @@ export const handlers = (enabled: boolean) =>
         });
       const config: ServerConfig = {
         environment,
-        auth,
+        auth: remote
+          ? { ...auth, policy: "remote-reachable", sessionMethods: ["bearer-access-token"] }
+          : auth,
         cwd: "/projects",
         newProjectsRoot: "/projects",
         scratchWorkspaceRoot: "/projects/scratch",
@@ -382,15 +369,7 @@ export const handlers = (enabled: boolean) =>
                 checkedAt: DateTime.formatIso(yield* DateTime.now),
                 supportedRuntimeModes: ["full-access"],
                 supportsTextGeneration: false,
-                models: [
-                  {
-                    slug: model,
-                    name: "Luna",
-                    isDefault: true,
-                    isCustom: false,
-                    capabilities: null,
-                  },
-                ],
+                models,
                 slashCommands: [],
                 skills: [],
               },
@@ -414,7 +393,14 @@ export const handlers = (enabled: boolean) =>
         "orchestration.subscribePromptSuggestion": () =>
           Stream.concat(Stream.succeed(null), Stream.never),
         "scheduledTasks.subscribe": () =>
-          Stream.concat(Stream.succeed({ tasks: [] }), Stream.never),
+          SubscriptionRef.changes(revision).pipe(
+            Stream.map(() => ({ tasks: schedule.list(), timeZone: "UTC" })),
+          ),
+        "scheduledTasks.upsert": (input) => scheduled(schedule.upsert(input)),
+        "scheduledTasks.setEnabled": ({ id, enabled }) =>
+          scheduled(schedule.setEnabled(id, enabled)),
+        "scheduledTasks.delete": ({ id }) => scheduled(schedule.remove(id)),
+        "scheduledTasks.runNow": ({ id }) => scheduled(schedule.runNow(id)),
         subscribeDiscoveredLocalServers: () =>
           Stream.concat(
             Stream.succeed({ servers: [], scannedAt: DateTime.formatIso(DateTime.nowUnsafe()) }),

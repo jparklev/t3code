@@ -1,10 +1,22 @@
+import type { Machine } from "./machine.ts";
+import type { ModelSelection } from "@t3tools/contracts";
+import { reasoning } from "./models.ts";
 import * as Effect from "effect/Effect";
-import { AgentRuntime, type Contracts } from "nanocode-ts";
+import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
+import { AgentRuntime, HostCells, type Contracts } from "nanocode-ts";
 import codex from "nanocode-ts/nanocode_wasm_codex.wasm";
 
 const api = "https://api.openai.com/v1";
-export const model = "gpt-6-luna";
-export type Inference = { key: string } | { port: number; token: string };
+
+export type Inference =
+  | {
+      machine: Machine;
+      loader: LoaderCells.Env["LOADER"];
+      connect: () => Promise<Response>;
+      onRequest: (model: string, effort: string, persistent: boolean) => void;
+    }
+  | { key: string }
+  | { port: number; token: string };
 
 function transport(auth: Inference): Contracts.RuntimeOptions {
   if ("key" in auth)
@@ -33,19 +45,42 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
     socket: {
       async admit() {},
       async open(_, signal) {
-        // oxlint-disable-next-line effecttsgo/global-fetch -- Workers exposes the upgraded socket on the native Response.
-        const response = (await fetch("http://127.0.0.1:" + auth.port, {
-          headers: { upgrade: "websocket", authorization: "Bearer " + auth.token },
-          signal,
-          redirect: "manual",
-        })) as Response & { webSocket?: Contracts.MessageSocket & { accept(): void } };
+        const response = (await ("connect" in auth
+          ? auth.connect()
+          : // oxlint-disable-next-line effecttsgo/global-fetch -- Workers exposes the upgraded socket on the native Response.
+            fetch("http://127.0.0.1:" + auth.port, {
+              headers: { upgrade: "websocket", authorization: "Bearer " + auth.token },
+              signal,
+              redirect: "manual",
+            }))) as Response & { webSocket?: Contracts.MessageSocket & { accept(): void } };
         const socket = response.webSocket;
         if (!socket) throw new Error("Codex relay rejected the connection");
         socket.accept();
         return {
           status: response.status,
           headers: response.headers,
-          socket,
+          socket:
+            "connect" in auth
+              ? {
+                  addEventListener: socket.addEventListener.bind(socket),
+                  close: socket.close.bind(socket),
+                  send(message) {
+                    if (typeof message === "string") {
+                      const frame = JSON.parse(message);
+                      if (frame.type === "response.create") {
+                        auth.onRequest(
+                          frame.model,
+                          frame.reasoning?.effort,
+                          message.includes("<persistent_mode>"),
+                        );
+                        frame.parallel_tool_calls = false;
+                        message = JSON.stringify(frame);
+                      }
+                    }
+                    socket.send(message);
+                  },
+                }
+              : socket,
           text: () => response.text(),
         };
       },
@@ -60,25 +95,39 @@ export async function runAgent(input: {
   requestId: string;
   prompt: string;
   inference: Inference;
+  selection: ModelSelection;
 }) {
-  const subscription = "port" in input.inference;
+  const subscription = !("key" in input.inference);
+  const cells =
+    "loader" in input.inference
+      ? HostCells.create({
+          evaluate: LoaderCells.create({ loader: input.inference.loader }),
+          workspace: { host: input.workspace, root: "/workspace" },
+          async fetch() {
+            throw new Error("Network access is disabled for code cells.");
+          },
+        })
+      : undefined;
   const runtime = await AgentRuntime.instantiate(codex, input.sql, {});
   try {
     await runtime.open(
       {
         provider: "codex",
-        model,
+        model: input.selection.model,
+        // The WASM catalog includes ultra and persistent ahead of the SDK declarations.
+        thinking: reasoning(input.selection) as Contracts.Thinking,
         subscription,
         endpoint: subscription ? "https://chatgpt.com/backend-api/codex" : api,
         session_id: input.session,
         scope: input.session,
         workspace: "/workspace",
         workspace_tools: "all",
-        codex_orchestration: "direct",
+        codex_orchestration: cells ? "code_mode" : "direct",
+        host_cells: !!cells,
         subagents: false,
         web_search: false,
       },
-      { workspace: input.workspace, ...transport(input.inference) },
+      { workspace: input.workspace, ...(cells ? { cells } : {}), ...transport(input.inference) },
     );
     const submitted = await runtime.submit(input.session, {
       request_id: input.requestId,

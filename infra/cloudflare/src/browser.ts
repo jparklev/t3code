@@ -14,7 +14,12 @@ export const environment: ServerConfig["environment"] = {
   platform: { os: "unknown", arch: "other" },
   serverVersion: "0.1.16-cloudflare",
   orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
-  capabilities: { repositoryIdentity: false, connectionProbe: true },
+  capabilities: {
+    repositoryIdentity: false,
+    connectionProbe: true,
+    oneTimeSchedules: true,
+    scheduledTaskThreadModes: true,
+  },
 };
 
 export const auth: ServerConfig["auth"] = {
@@ -23,7 +28,7 @@ export const auth: ServerConfig["auth"] = {
   sessionMethods: ["browser-session-cookie", "bearer-access-token"],
   sessionCookieName: "t3-cloudflare",
 };
-const permissions = authScopeResponse([
+export const permissions = authScopeResponse([
   "orchestration:read",
   "orchestration:operate",
   "filesystem:read",

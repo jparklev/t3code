@@ -1,3 +1,4 @@
+import { Machine } from "./machine.ts";
 import type {
   DurableObjectState,
   DurableObjectNamespace,
@@ -28,6 +29,7 @@ import {
 } from "@t3tools/contracts";
 import { Turns, turnsLayer } from "./turns.ts";
 import type { Inference } from "./agent.ts";
+import { hosted, codexSocket, type Hosted } from "./hosted.ts";
 import { browser, environment } from "./browser.ts";
 import { handlers, makeShellReader } from "./handlers.ts";
 
@@ -37,8 +39,9 @@ const parseThreadId = Schema.decodeEffect(ThreadId);
 const encodeThread = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot));
 const encodeShell = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ShellSnapshot));
 
-interface Env {
+interface Env extends Partial<Hosted> {
   ENVIRONMENT: DurableObjectNamespace;
+  T3_MACHINE?: string;
   T3_TOKEN?: string;
   T3_BROWSER_PAIRING?: string;
   OPENAI_API_KEY?: string;
@@ -46,9 +49,16 @@ interface Env {
   CODEX_RELAY_TOKEN?: string;
 }
 
-const runtime = (storage: DurableObjectStorage, env: Env) => {
-  const auth: Inference | undefined =
-    env.CODEX_RELAY_PORT && env.CODEX_RELAY_TOKEN
+const runtime = (storage: DurableObjectStorage, env: Env, machine: Machine) => {
+  const auth: Inference | undefined = env.T3_ADMIN
+    ? {
+        machine,
+        loader: (env as Hosted).LOADER,
+        connect: codexSocket(env as Hosted),
+        onRequest: (model, effort, persistent) =>
+          storage.kv.put("lastRequest", { model, effort, persistent }),
+      }
+    : env.CODEX_RELAY_PORT && env.CODEX_RELAY_TOKEN
       ? { port: Number(env.CODEX_RELAY_PORT), token: env.CODEX_RELAY_TOKEN }
       : env.OPENAI_API_KEY
         ? { key: env.OPENAI_API_KEY }
@@ -68,7 +78,7 @@ const runtime = (storage: DurableObjectStorage, env: Env) => {
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(!!auth).pipe(
+    handlers(!!auth, !!env.T3_ADMIN).pipe(
       Layer.provideMerge(turnsLayer(storage, auth)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
@@ -77,13 +87,14 @@ const runtime = (storage: DurableObjectStorage, env: Env) => {
 };
 
 export class Environment {
+  private readonly machine = new Machine();
   private readonly services;
   private readonly storage;
   private readonly env;
   constructor(ctx: DurableObjectState, env: Env) {
     this.storage = ctx.storage;
     this.env = env;
-    this.services = runtime(ctx.storage, env);
+    this.services = runtime(ctx.storage, env, this.machine);
   }
   alarm() {
     return this.services.runPromise(Effect.flatMap(Turns, (turns) => turns.alarm));
@@ -91,7 +102,27 @@ export class Environment {
 
   async fetch(request: Request) {
     const path = new URL(request.url).pathname;
-    if (
+    if (this.env.T3_ADMIN) {
+      if (path === "/machine") {
+        if (
+          !this.env.T3_MACHINE ||
+          request.headers.get("Authorization") !== "Bearer " + this.env.T3_MACHINE ||
+          request.headers.get("Upgrade")?.toLowerCase() !== "websocket"
+        )
+          return new Response(null, { status: 401 });
+        const { 0: client, 1: server } = new WebSocketPair();
+        this.machine.attach(server);
+        const upgrade = { status: 101, webSocket: client };
+        return new Response(null, upgrade);
+      }
+      const response = await hosted(
+        request,
+        this.storage,
+        this.env as Hosted,
+        this.machine.connected,
+      );
+      if (response) return response;
+    } else if (
       !this.env.T3_TOKEN ||
       request.headers.get("Authorization") !== "Bearer " + this.env.T3_TOKEN
     ) {
@@ -160,6 +191,22 @@ export default {
     // The stock web client sends trace batches even with tracing disabled. Discard locally.
     if (path === "/api/observability/v1/traces" && request.method === "POST")
       return new Response(null, { status: 204 });
+    if (env.T3_ADMIN) {
+      const cors = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "*",
+        "Access-Control-Max-Age": "600",
+      };
+      if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+      if (path === "/.well-known/t3/environment")
+        return Response.json(environment, { headers: cors });
+      const response = await env.ENVIRONMENT.getByName("default").fetch(request);
+      if (response.status === 101) return response;
+      const headers = new Headers(response.headers);
+      for (const [key, value] of Object.entries(cors)) headers.set(key, value);
+      return new Response(response.body, { status: response.status, headers });
+    }
     if (path === "/.well-known/t3/environment") return Response.json(environment);
     if (
       ![
