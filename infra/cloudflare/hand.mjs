@@ -54,6 +54,7 @@ const toolchainDirs = [
   ".rustup",
   ".foundry",
   ".foundry-zksync",
+  ".svm",
   ".local",
   ".cache",
   ".elan",
@@ -97,7 +98,12 @@ const sbplString = (p) => JSON.stringify(p);
 function seatbeltProfile() {
   const realHome = real(home);
   const allowSubpaths = [...roots];
-  for (const rel of [...toolchainDirs, "Library/Caches", "Library/pnpm"]) {
+  for (const rel of [
+    ...toolchainDirs,
+    "Library/Caches",
+    "Library/pnpm",
+    "Library/Application Support/svm",
+  ]) {
     const dir = NodePath.join(home, rel);
     if (NodeFS.existsSync(dir)) allowSubpaths.push(real(dir));
   }
