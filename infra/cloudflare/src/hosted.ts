@@ -49,6 +49,30 @@ export function codexSocket(env: Hosted) {
     );
 }
 
+export function planModel(env: Hosted, provider: "antigravity" | "claude") {
+  const binding = gateway(env);
+  return (
+    request: { endpoint: string; headers: [string, string][]; body: Uint8Array },
+    signal: AbortSignal,
+  ) =>
+    binding.fetch(
+      new Request("https://egress.internal/model", {
+        method: "POST",
+        headers: {
+          "x-nanocode-model": JSON.stringify({
+            provider,
+            authority: { account_id: account },
+            endpoint: request.endpoint,
+            headers: request.headers,
+            subscription: true,
+          }),
+        },
+        body: new Blob([request.body.slice().buffer]),
+        signal,
+      }),
+    );
+}
+
 const digest = async (s: string) => {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
   return Array.from(new Uint8Array(bytes), (n) => n.toString(16).padStart(2, "0")).join("");
@@ -83,10 +107,28 @@ export async function hosted(
     }
     return ok(codex.state === "pending" ? codex : { state: codex.state });
   }
+  if (admin && (path === "/admin/antigravity" || path === "/admin/claude")) {
+    const provider = path === "/admin/antigravity" ? "antigravity" : "claude";
+    const vault = plans(env, account);
+    if (request.method === "POST") {
+      const body = await request.json<{ code?: string }>().catch(() => ({}) as { code?: string });
+      if (body.code) {
+        return ok(await vault.complete({ provider, code: body.code }));
+      }
+      const status = (await vault.status())[provider];
+      if (status.state === "authenticated") return ok({ state: status.state });
+      return ok(await vault.signIn({ provider }));
+    }
+    const status = (await vault.status())[provider];
+    return ok(status.state === "pending" ? status : { state: status.state });
+  }
   if (admin && path === "/admin/status") {
+    const status = await plans(env, account).status();
     return ok({
       machines,
-      codex: (await plans(env, account).status()).codex.state === "authenticated",
+      codex: status.codex.state === "authenticated",
+      antigravity: status.antigravity.state === "authenticated",
+      claude: status.claude.state === "authenticated",
       paired: Array.from(desktops()).some(([, grant]) => grant.expires > now),
       connectedAt: kv.get("connectedAt"),
     });

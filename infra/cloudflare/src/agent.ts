@@ -10,6 +10,13 @@ import nanocode from "nanocode-ts/nanocode_wasm.wasm";
 
 const anthropic = "https://api.anthropic.com/v1/messages";
 const api = "https://api.openai.com/v1";
+const geminiApi = "https://generativelanguage.googleapis.com";
+const antigravityApi = "https://daily-cloudcode-pa.googleapis.com";
+
+export type PlanDispatch = (
+  request: { endpoint: string; headers: [string, string][]; body: Uint8Array },
+  signal: AbortSignal,
+) => Promise<Response>;
 
 export type Inference =
   | {
@@ -18,6 +25,9 @@ export type Inference =
     }
   | { key: string }
   | { opus: string; signal?: AbortSignal; loader?: LoaderCells.Env["LOADER"] }
+  | { claudePlan: PlanDispatch; signal?: AbortSignal; loader?: LoaderCells.Env["LOADER"] }
+  | { neon: string; signal?: AbortSignal; loader?: LoaderCells.Env["LOADER"] }
+  | { neonPlan: PlanDispatch; signal?: AbortSignal; loader?: LoaderCells.Env["LOADER"] }
   | { port: number; token: string };
 
 // Ask for public reasoning summaries, as T3's Codex adapter does. Nanocode reports raw reasoning
@@ -53,6 +63,51 @@ export function summarize(socket: Contracts.MessageSocket): Contracts.MessageSoc
 }
 
 function transport(auth: Inference): Contracts.RuntimeOptions {
+  if ("claudePlan" in auth)
+    return {
+      dispatch(request, signal) {
+        if (!request.endpoint.startsWith(anthropic)) throw new Error("Unexpected model endpoint");
+        return auth.claudePlan(
+          {
+            endpoint: request.endpoint,
+            headers: request.headers,
+            body: request.body as Uint8Array,
+          },
+          auth.signal ? AbortSignal.any([auth.signal, signal]) : signal,
+        );
+      },
+    };
+  if ("neonPlan" in auth)
+    return {
+      dispatch(request, signal) {
+        if (!request.endpoint.startsWith(antigravityApi))
+          throw new Error("Unexpected model endpoint");
+        return auth.neonPlan(
+          {
+            endpoint: request.endpoint,
+            headers: request.headers,
+            body: request.body as Uint8Array,
+          },
+          auth.signal ? AbortSignal.any([auth.signal, signal]) : signal,
+        );
+      },
+    };
+  if ("neon" in auth)
+    return {
+      dispatch(request, signal) {
+        if (!request.endpoint.startsWith(geminiApi)) throw new Error("Unexpected model endpoint");
+        const headers = new Headers(request.headers);
+        headers.set("x-goog-api-key", auth.neon);
+        // oxlint-disable-next-line effecttsgo/global-fetch -- Nanocode reads the streaming Gemini response.
+        return fetch(request.endpoint, {
+          method: "POST",
+          headers,
+          body: request.body as NonNullable<RequestInit["body"]>,
+          signal: auth.signal ? AbortSignal.any([auth.signal, signal]) : signal,
+          redirect: "manual",
+        });
+      },
+    };
   if ("opus" in auth)
     return {
       dispatch(request, signal) {
@@ -153,19 +208,24 @@ export async function runAgent(input: {
   progress: (update: Progress) => Promise<void>;
   delegation?: { tools: Contracts.HostTool[]; host: ToolHost };
 }) {
-  const claude = "opus" in input.inference;
-  const subscription = !claude && !("key" in input.inference);
+  const claude = "opus" in input.inference || "claudePlan" in input.inference;
+  const neon = "neon" in input.inference || "neonPlan" in input.inference;
+  const subscription =
+    "claudePlan" in input.inference ||
+    "neonPlan" in input.inference ||
+    (!claude && !neon && !("key" in input.inference));
   const loader = "loader" in input.inference ? input.inference.loader : undefined;
-  const orchestration = loader ? "code_mode" : "direct";
-  const cells = loader
-    ? HostCells.create({
-        evaluate: LoaderCells.create({ loader }),
-        workspace: { host: input.workspace, root: "/workspace" },
-        async fetch() {
-          throw new Error("Network access is disabled for code cells.");
-        },
-      })
-    : undefined;
+  const orchestration = loader && !neon ? "code_mode" : "direct";
+  const cells =
+    loader && !neon
+      ? HostCells.create({
+          evaluate: LoaderCells.create({ loader }),
+          workspace: { host: input.workspace, root: "/workspace" },
+          async fetch() {
+            throw new Error("Network access is disabled for code cells.");
+          },
+        })
+      : undefined;
   const queue = cells && input.delegation && cellDelegation(input.delegation.host);
   const { publish, flush } = timeline(input.requestId, (rows) =>
     input.progress({
@@ -180,29 +240,44 @@ export async function runAgent(input: {
   });
   try {
     const thinking = reasoning(input.selection) as Contracts.Thinking;
+    const provider = neon ? "antigravity" : claude ? "claude" : "codex";
+    const endpoint = neon
+      ? subscription
+        ? antigravityApi
+        : geminiApi
+      : claude
+        ? anthropic + (subscription ? "?beta=true" : "")
+        : subscription
+          ? "https://chatgpt.com/backend-api/codex"
+          : api;
     await runtime.open(
       {
-        provider: claude ? "claude" : "codex",
+        provider,
         model: input.selection.model,
         // The WASM catalog includes ultra and persistent ahead of the SDK declarations.
         thinking,
         subscription,
-        endpoint: claude ? anthropic : subscription ? "https://chatgpt.com/backend-api/codex" : api,
+        endpoint,
+        ...(neon && subscription ? { google: { auth: "antigravity" as const } } : {}),
         session_id: input.session,
         scope: input.session,
         workspace: "/workspace",
         workspace_tools: "all",
-        codex_orchestration: orchestration,
+        ...(!neon ? { codex_orchestration: orchestration } : {}),
         ...(claude
           ? {
               claude_orchestration: orchestration,
-              // Only a root turn can delegate.
-              instructions: !("signal" in input.inference)
-                ? "You are Claude Opus 5.5, a coding agent in a T3 project on Cloudflare. Use the provided filesystem and shell tools in /workspace. Shell commands and Git are virtual." +
-                  (queue
-                    ? " Await every delegate_task call before its cell ends. If one reports an unknown outcome, call it again with the same input to collect its results. The same input never starts new tasks in this turn."
-                    : "")
-                : "You are Claude Opus 5.5, a coding agent in a private Nanocode workspace on Cloudflare. Work only on the T3 task. Use the provided filesystem and shell tools in /workspace. Do not delegate, commit or publish. T3 returns a proposal for human review.",
+              // Metered API keys need explicit T3 instructions; Claude plans keep the native harness prompt.
+              ...("opus" in input.inference
+                ? {
+                    instructions: !("signal" in input.inference)
+                      ? "You are Claude Opus 5.5, a coding agent in a T3 project on Cloudflare. Use the provided filesystem and shell tools in /workspace. Shell commands and Git are virtual." +
+                        (queue
+                          ? " Await every delegate_task call before its cell ends. If one reports an unknown outcome, call it again with the same input to collect its results. The same input never starts new tasks in this turn."
+                          : "")
+                      : "You are Claude Opus 5.5, a coding agent in a private Nanocode workspace on Cloudflare. Work only on the T3 task. Use the provided filesystem and shell tools in /workspace. Do not delegate, commit or publish. T3 returns a proposal for human review.",
+                  }
+                : {}),
               code_mode: !!cells,
               // Delegated tasks take minutes. The default yields to the model every 10 seconds.
               ...(cells ? { cell_yield_ms: 600_000 } : {}),
@@ -212,7 +287,6 @@ export async function runAgent(input: {
         host_cells: !!cells,
         subagents: false,
         ...(input.delegation ? { tools: input.delegation.tools } : {}),
-        web_search: false,
       },
       {
         workspace: input.workspace,

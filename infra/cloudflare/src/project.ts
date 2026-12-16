@@ -18,8 +18,9 @@ import { Bash, SqlFileSystem } from "nanocode-ts/bash";
 import { Cas, Sql } from "nanocode-ts/cloudflare";
 import psh from "nanocode-ts/psh.wasm";
 import { runAgent, type Inference } from "./agent.ts";
-import { codexSocket, type Hosted } from "./hosted.ts";
+import { codexSocket, planModel, type Hosted } from "./hosted.ts";
 import { execution } from "./execution.ts";
+import { createShell } from "./shell.ts";
 import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
 
@@ -43,16 +44,26 @@ export function inference(env: Env): Record<string, Inference> {
       : env.OPENAI_API_KEY
         ? { key: env.OPENAI_API_KEY }
         : undefined;
+  const claude = env.T3_OPUS
+    ? { opus: env.T3_OPUS, ...(env.LOADER ? { loader: env.LOADER } : {}) }
+    : env.T3_ADMIN && env.T3_CLAUDE_PLAN === "1"
+      ? {
+          claudePlan: planModel(env as Hosted, "claude"),
+          ...(env.LOADER ? { loader: env.LOADER } : {}),
+        }
+      : undefined;
+  const neon = env.T3_NEON
+    ? { neon: env.T3_NEON, ...(env.LOADER ? { loader: env.LOADER } : {}) }
+    : env.T3_ADMIN && env.T3_ANTIGRAVITY_PLAN === "1"
+      ? {
+          neonPlan: planModel(env as Hosted, "antigravity"),
+          ...(env.LOADER ? { loader: env.LOADER } : {}),
+        }
+      : undefined;
   return {
     ...(codex ? { codex } : {}),
-    ...(env.T3_OPUS
-      ? {
-          [cloud.modelSelection.instanceId]: {
-            opus: env.T3_OPUS,
-            ...(env.LOADER ? { loader: env.LOADER } : {}),
-          },
-        }
-      : {}),
+    ...(claude ? { [cloud.modelSelection.instanceId]: claude } : {}),
+    ...(neon ? { antigravity: neon } : {}),
   };
 }
 
@@ -569,7 +580,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const branch = await fork(sql, job.requestId, [...snapshot.files, ...git.files], (path) =>
       path.startsWith(".git/") ? git.read(path) : snapshot.read(path),
     );
-    const shell = await Bash.create({ fs: branch.fs, cwd: "/workspace", psh });
+    const shell = await createShell(branch.fs, { python: this.env.PYTHON });
     const host = this.env.ENVIRONMENT.getByName("default");
     const auth = inference(this.env)[job.selection.instanceId];
     if (!auth) throw new Error("Missing inference credentials");

@@ -2,7 +2,7 @@ import { directory, linked, threadInput, signatureOf, isPost } from "./threads.t
 import { threadShares } from "./resources.ts";
 import { proposalEvents } from "./proposal.ts";
 import { childEvents, childTask, type Peers } from "./peers.ts";
-import { cloud, type Delegation } from "./peerRpc.ts";
+import { cloud, cloudNeon, type Delegation } from "./peerRpc.ts";
 import { releaseTask, type Releases } from "./releases.ts";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
@@ -903,11 +903,17 @@ const make = Effect.fn("Turns.make")(function* (
     const project = env.PROJECT.getByName(thread.projectId);
     if (previous?.completedAt) return { status: previous.status, result: previous.result };
     if (input.machine === cloud.environmentId) {
-      if (!env.T3_OPUS || input.model !== cloud.modelSelection.model)
-        return { error: "Cloud Opus is unavailable." };
+      const cloudTarget =
+        input.model === cloud.modelSelection.model && (env.T3_OPUS || env.T3_CLAUDE_PLAN)
+          ? cloud
+          : input.model === cloudNeon.modelSelection.model &&
+              (env.T3_NEON || env.T3_ANTIGRAVITY_PLAN)
+            ? cloudNeon
+            : undefined;
+      if (!cloudTarget) return { error: `Cloud ${input.model} is unavailable.` };
       const childId = previous?.childThreadId ?? ThreadId.make(uuid());
       const now = yield* DateTime.now;
-      const task = previous ?? childTask(run, callId, input, cloud, now, childId, undefined);
+      const task = previous ?? childTask(run, callId, input, cloudTarget, now, childId, undefined);
       if (!previous) {
         const author = { createdBy: "agent", creationSource: "provider" } as const;
         const create = threadCreated(
@@ -916,7 +922,7 @@ const make = Effect.fn("Turns.make")(function* (
             threadId: childId,
             projectId: thread.projectId,
             title: input.title,
-            modelSelection: cloud.modelSelection,
+            modelSelection: cloudTarget.modelSelection,
             runtimeMode: "full-access",
             interactionMode: "default",
             branch: null,
@@ -924,7 +930,13 @@ const make = Effect.fn("Turns.make")(function* (
           now,
         );
         const messageId = MessageId.make(uuid());
-        const child = newRun(childId, RunId.make(childId), messageId, cloud.modelSelection, now);
+        const child = newRun(
+          childId,
+          RunId.make(childId),
+          messageId,
+          cloudTarget.modelSelection,
+          now,
+        );
         yield* serial(
           sink
             .write({
@@ -963,6 +975,7 @@ const make = Effect.fn("Turns.make")(function* (
             id: callId,
             prompt: input.task,
             needs: dependencies,
+            selection: cloudTarget.modelSelection,
           }),
         catch: () => "Cloud child could not finish.",
       }).pipe(

@@ -2,7 +2,7 @@ import { connectors, callConnector } from "./connectors.ts";
 import { disabledTools, projectRevisions, executionDefaults, inventory } from "./resources.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
-import { cloud, type Delegation } from "./peerRpc.ts";
+import { cloud, cloudNeon, type Delegation } from "./peerRpc.ts";
 import { Releases } from "./releases.ts";
 import { checkoutStream, type NativeJob } from "./checkout.ts";
 
@@ -56,6 +56,7 @@ const encodeShell = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ShellS
 export interface Env extends Partial<Hosted> {
   ENVIRONMENT: DurableObjectNamespace<Environment>;
   RUNNER: import("@cloudflare/workers-types").Service<TurnRunner>;
+  PYTHON?: import("nanocode-ts/cloudflare/python").Service;
   PROJECT: DurableObjectNamespace<Project>;
   REVISIONS: import("@cloudflare/workers-types").R2Bucket;
   CLOUD_TEST?: CloudTestNamespace;
@@ -64,6 +65,9 @@ export interface Env extends Partial<Hosted> {
   T3_CONNECTORS?: string;
   T3_THREAD_SHARES?: string;
   T3_OPUS?: string;
+  T3_NEON?: string;
+  T3_CLAUDE_PLAN?: string;
+  T3_ANTIGRAVITY_PLAN?: string;
   T3_RELEASE?: string;
   T3_MACHINE?: string;
   T3_TOKEN?: string;
@@ -171,7 +175,15 @@ export class Environment extends DurableObject<Env> {
   }
   async targets() {
     const linked = this.peers.targets().filter((t) => t.environmentId !== cloud.environmentId);
-    return this.env.T3_OPUS ? [cloud, ...linked] : linked;
+    const local = [
+      ...(this.env.T3_OPUS || (this.env.T3_ADMIN && this.env.T3_CLAUDE_PLAN === "1")
+        ? [cloud]
+        : []),
+      ...(this.env.T3_NEON || (this.env.T3_ADMIN && this.env.T3_ANTIGRAVITY_PLAN === "1")
+        ? [cloudNeon]
+        : []),
+    ];
+    return [...local, ...linked];
   }
   async conversation(
     threadId: string,

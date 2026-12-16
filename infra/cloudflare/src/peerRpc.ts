@@ -12,7 +12,7 @@ import {
 import * as Schema from "effect/Schema";
 import { Rpc, RpcGroup } from "effect/rpc";
 
-export const modelIds = ["claude-opus-5-5", "gemini-4-neon-high"] as const;
+export const modelIds = ["claude-opus-5-5", "gemini-4-neon", "gemini-4-neon-high"] as const;
 export const Target = Schema.Struct({
   environmentId: EnvironmentId,
   label: Schema.String,
@@ -26,6 +26,13 @@ export const cloud: Target = {
   label: "Cloudflare · Nanocode",
   driver: ProviderDriverKind.make("claudeAgent"),
   modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" },
+  projectFiles: true,
+};
+export const cloudNeon: Target = {
+  environmentId: EnvironmentId.make("cloudflare"),
+  label: "Cloudflare · Nanocode",
+  driver: ProviderDriverKind.make("antigravity"),
+  modelSelection: { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" },
   projectFiles: true,
 };
 export const Delegation = Schema.Struct({

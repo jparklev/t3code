@@ -24,13 +24,18 @@ const providers: Record<
     option: "effort",
     catalog: catalog("claude").filter((entry) => entry.id === cloud.modelSelection.model),
   },
+  antigravity: {
+    displayName: "Nanocode · Antigravity",
+    option: "reasoningEffort",
+    catalog: catalog("antigravity"),
+  },
 };
 
 export const provider = (instance: string) => {
   const { displayName, option, catalog } = providers[instance]!;
   const models = catalog.map(({ id: slug, name, effort: currentValue, efforts }, i) => ({
     slug,
-    name,
+    name: slug === "gemini-4-neon" ? "Gemini 4 Neon" : name,
     isDefault: i === 0,
     isCustom: false,
     capabilities: {

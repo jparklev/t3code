@@ -1399,3 +1399,19 @@ it("routes standalone project tasks and keeps compound commands virtual", async 
     "python -m pytest",
   ]);
 });
+
+it.live("advertises Antigravity Neon alongside Claude when T3_NEON is configured", () =>
+  Effect.gen(function* () {
+    const { start, token } = yield* prepare({ T3_NEON: "test-neon-key" });
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+    const config = yield* client["server.getConfig"]({});
+    const antigravity = config.providers.find((entry) => entry.instanceId === "antigravity");
+    NodeAssert.ok(antigravity, "expected antigravity provider");
+    NodeAssert.equal(antigravity.displayName, "Nanocode · Antigravity");
+    NodeAssert.deepEqual(
+      antigravity.models.map((m) => ({ slug: m.slug, name: m.name })),
+      [{ slug: "gemini-4-neon", name: "Gemini 4 Neon" }],
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

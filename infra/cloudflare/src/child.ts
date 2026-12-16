@@ -1,13 +1,15 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
+import type { ModelSelection } from "@t3tools/contracts";
 import { Contracts } from "nanocode-ts";
-import { Bash, SqlFileSystem } from "nanocode-ts/bash";
+import { SqlFileSystem } from "nanocode-ts/bash";
 import { Sql } from "nanocode-ts/cloudflare";
-import psh from "nanocode-ts/psh.wasm";
-import { runAgent } from "./agent.ts";
+import { runAgent, type Inference } from "./agent.ts";
+import { planModel, type Hosted } from "./hosted.ts";
 import { openRevision } from "./revisions.ts";
 import { fork } from "./fork.ts";
 import { cloud } from "./peerRpc.ts";
 import { execution } from "./execution.ts";
+import { createShell } from "./shell.ts";
 import type { Edit } from "./proposal.ts";
 import type { Env } from "./worker.ts";
 
@@ -18,6 +20,7 @@ export type Assignment = {
   threadId: string;
   needs: string[] | null;
   prompt: string;
+  selection?: ModelSelection;
 };
 export type ChildResult = {
   status: "completed" | "failed" | "interrupted";
@@ -39,7 +42,20 @@ export async function execute(
   signal: AbortSignal,
   store: SqlFileSystem.BlobStore,
 ): Promise<ChildResult> {
-  if (!env.T3_OPUS) throw new Error("Cloud Opus is unavailable.");
+  const selection = task.selection ?? cloud.modelSelection;
+  const childInference: Inference | undefined =
+    selection.instanceId === "antigravity"
+      ? env.T3_NEON
+        ? { neon: env.T3_NEON, signal }
+        : env.T3_ADMIN && env.T3_ANTIGRAVITY_PLAN === "1"
+          ? { neonPlan: planModel(env as Hosted, "antigravity"), signal }
+          : undefined
+      : env.T3_OPUS
+        ? { opus: env.T3_OPUS, signal }
+        : env.T3_ADMIN && env.T3_CLAUDE_PLAN === "1"
+          ? { claudePlan: planModel(env as Hosted, "claude"), signal }
+          : undefined;
+  if (!childInference) throw new Error(`Cloud model ${selection.model} is unavailable.`);
   const { kv } = storage;
   const sql = Sql.create(storage);
   let workspace;
@@ -65,7 +81,7 @@ export async function execute(
     }
   }
   const fs = workspace?.fs ?? SqlFileSystem.create(sql, { scope: task.threadId });
-  const shell = await Bash.create({ fs, cwd: "/workspace", psh });
+  const shell = await createShell(fs, { python: env.PYTHON });
   const host = env.ENVIRONMENT.getByName("default");
   const session = kv.get<string>("session") ?? Contracts.sessionUuid();
   kv.put("session", session);
@@ -73,14 +89,14 @@ export async function execute(
     sql,
     session,
     requestId: task.threadId,
-    selection: cloud.modelSelection,
+    selection,
     prompt:
       task.prompt +
       "\n\n" +
       (workspace
         ? "Use the private /workspace snapshot. Make requested edits there, without committing. T3 will automatically return them as a proposal for review."
         : "This is a standalone investigation in an empty workspace. Only the answer returns."),
-    inference: { opus: env.T3_OPUS, signal },
+    inference: childInference,
     ...(native ? { delegation: { tools: native.tools, host: { call: native.call } } } : {}),
     workspace: native ? native.workspace(shell.workspace()) : shell.workspace(),
     progress: async (update) => host.progress(task.threadId, task.threadId, update),

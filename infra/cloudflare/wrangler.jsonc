@@ -28,7 +28,10 @@
     "hosted": {
       "name": "t3-nanocode",
       "r2_buckets": [{ "binding": "REVISIONS", "bucket_name": "t3-nanocode-revisions" }],
-      "services": [{ "binding": "RUNNER", "service": "t3-nanocode", "entrypoint": "TurnRunner" }],
+      "services": [
+        { "binding": "RUNNER", "service": "t3-nanocode", "entrypoint": "TurnRunner" },
+        { "binding": "PYTHON", "service": "t3-python", "entrypoint": "PythonRunner" },
+      ],
       "limits": { "cpu_ms": 300000 },
       "worker_loaders": [{ "binding": "LOADER" }],
       "workers_dev": true,
