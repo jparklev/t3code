@@ -158,7 +158,7 @@ export const handlers = (enabled: boolean, remote: boolean, linked: boolean) =>
           });
           const task = subagents[0];
           if (!task || task.runId !== cmd.runId) return yield* Effect.fail("Unknown child.");
-          if (!task.completedAt) yield* turns.peers.stop(task);
+          if (!task.completedAt) yield* turns.stop(task);
           return { sequence: yield* events.latestApplicationSequence };
         }
         if (

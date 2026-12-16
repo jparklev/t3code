@@ -1,3 +1,4 @@
+import { fork, manifest } from "./src/fork.ts";
 import { SqlFileSystem } from "nanocode-ts/bash";
 import { applyEdits, changes, overlay, readTree } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
@@ -773,6 +774,44 @@ it("isolates sibling proposals, composes prerequisites and checks all preimages 
     await applyEdits(fs, right);
     await applyEdits(fs, changes(await readTree(fs), [{ path: "a", text: null }]));
     NodeAssert.deepEqual(await readTree(fs), [{ path: "dir/b", text: "extra" }]);
+  } finally {
+    db.close();
+  }
+});
+
+it("forks a large workspace lazily and resumes the same proposal after reopening SQL", async () => {
+  const db = Sql.open(":memory:");
+  try {
+    const fs = SqlFileSystem.create(db, { scope: "parent" });
+    const bytes = (s: string) => new TextEncoder().encode(s);
+    await fs.writeMany(
+      ["/workspace"],
+      Array.from({ length: 1100 }, (_, i) => ({
+        path: "/workspace/file" + i,
+        data: bytes("x".repeat(1024)),
+        mtime: 1,
+      })),
+    );
+    await fs.write("/workspace/.env", bytes("excluded"));
+    const snapshot = await manifest(fs, [
+      [{ path: "dependency", before: null, after: "from sibling" }],
+    ]);
+    NodeAssert.equal(snapshot.length, 1101);
+    const reads: string[] = [];
+    const read = async (path: string) => {
+      reads.push(path);
+      return fs.read("/workspace/" + path);
+    };
+    const child = await fork(db, "child", snapshot, read);
+    NodeAssert.deepEqual(await child.fs.read("/workspace/dependency"), bytes("from sibling"));
+    NodeAssert.deepEqual(reads, []);
+    await child.fs.write("/workspace/file1099", bytes("mine"));
+    const resumed = await fork(db, "child", [], read);
+    NodeAssert.deepEqual(await resumed.changes(), [
+      { path: "file1099", before: "x".repeat(1024), after: "mine" },
+    ]);
+    NodeAssert.deepEqual(reads, ["file1099"]);
+    NodeAssert.equal((await fs.read("/workspace/file1099")).length, 1024);
   } finally {
     db.close();
   }

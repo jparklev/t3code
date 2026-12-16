@@ -1,5 +1,6 @@
 import {
   EnvironmentId,
+  ProviderInstanceId,
   ModelSelection,
   OrchestrationV2DelegatedFrom,
   PeerLinkSummary,
@@ -20,6 +21,13 @@ export const Target = Schema.Struct({
   modelSelection: ModelSelection,
 });
 export type Target = typeof Target.Type;
+export const cloud: Target = {
+  environmentId: EnvironmentId.make("cloudflare"),
+  label: "Cloudflare · Nanocode",
+  driver: ProviderDriverKind.make("claudeAgent"),
+  modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" },
+  projectFiles: true,
+};
 export const Delegation = Schema.Struct({
   machine: EnvironmentId,
   model: Schema.Literals(modelIds),

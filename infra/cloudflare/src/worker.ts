@@ -1,6 +1,6 @@
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
-import type { Delegation } from "./peerRpc.ts";
+import { cloud, type Delegation } from "./peerRpc.ts";
 import { Releases } from "./releases.ts";
 import { Machines, type File } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
@@ -54,6 +54,7 @@ export interface Env extends Partial<Hosted> {
   CLOUD_TEST?: CloudTestNamespace;
   HANDS: DurableObjectNamespace;
   T3_PEER?: string;
+  T3_OPUS?: string;
   T3_RELEASE?: string;
   T3_MACHINE?: string;
   T3_TOKEN?: string;
@@ -104,7 +105,8 @@ export class Environment extends DurableObject<Env> {
     this.services = runtime(ctx.storage, env, this.releases, this.peers);
   }
   async targets() {
-    return this.peers.targets();
+    const linked = this.peers.targets().filter((t) => t.environmentId !== cloud.environmentId);
+    return this.env.T3_OPUS ? [cloud, ...linked] : linked;
   }
   async delegate(
     threadId: string,

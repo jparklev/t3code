@@ -1,3 +1,5 @@
+import { execute, interrupted, type Assignment, type ChildResult } from "./child.ts";
+import { excluded, manifest, type Manifest } from "./fork.ts";
 import { applyEdits, changes, overlay, proposalKey, readTree, type Edit } from "./proposal.ts";
 import type { Files, Replacements } from "./peerRpc.ts";
 import boardModule from "nanocode-ts/nanocode_board.wasm";
@@ -62,13 +64,17 @@ export async function openProject(storage: DurableObjectStorage, env: Env, id: s
   return project;
 }
 
+const batchKey = (id: string) => "base:" + id.slice(0, id.lastIndexOf(":"));
 // One writer per checkout. The T3 run ID is also Nanocode's durable request ID.
 export class Project extends DurableObject<Env> {
   private readonly sql = Sql.create(this.ctx.storage);
-  private shell() {
+  private filesystem() {
     const scope = this.ctx.storage.kv.get<string>("projectId");
     if (!scope) throw new Error("Missing project");
-    return Bash.create({ fs: SqlFileSystem.create(this.sql, { scope }), cwd: "/workspace", psh });
+    return SqlFileSystem.create(this.sql, { scope });
+  }
+  private shell() {
+    return Bash.create({ fs: this.filesystem(), cwd: "/workspace", psh });
   }
   async initialize(id: string, seed: ReturnType<typeof legacy>) {
     if (this.ctx.storage.kv.get("initialized")) return;
@@ -110,11 +116,66 @@ export class Project extends DurableObject<Env> {
   async writeFile(path: string, contents: string) {
     await (await this.shell()).writeFile(path, contents);
   }
+  // A cloud child is a separate instance in the PROJECT namespace, never the
+  // parent's object. Its only access to parent data is through the lazy source.
+  private childRun: Promise<ChildResult> | undefined;
+  private readonly controller = new AbortController();
+  async runChild(input: Assignment): Promise<ChildResult> {
+    const { kv } = this.ctx.storage;
+    const saved = kv.get<ChildResult>("result");
+    if (saved) return saved;
+    this.childRun ??= execute(this.env, this.ctx.storage, input, this.controller.signal)
+      .then((result) => {
+        if (this.controller.signal.aborted) return interrupted;
+        kv.put("result", result);
+        return result;
+      })
+      .finally(() => {
+        this.childRun = undefined;
+      });
+    return this.childRun;
+  }
+  async stopChild() {
+    this.ctx.storage.kv.put("result", interrupted);
+    this.controller.abort();
+  }
+  private checkSource(run: string, id: string) {
+    const { kv } = this.ctx.storage;
+    const version = kv.get<number>("revision") ?? 0;
+    const key = batchKey(id) + ":revision";
+    const pinned = kv.get<number>(key);
+    if (kv.get<Job>("job")?.requestId !== run || (pinned ?? version) !== version)
+      throw new Error("The parent snapshot has changed.");
+    if (pinned === undefined) kv.put(key, version);
+  }
+  async source(run: string, id: string, needs: string[]): Promise<Manifest> {
+    this.checkSource(run, id);
+    const { kv } = this.ctx.storage;
+    const fs = this.filesystem();
+    const files = await manifest(
+      fs,
+      needs.map((need) => kv.get<Edit[]>(proposalKey(need)) ?? []),
+    );
+    this.checkSource(run, id);
+    return files;
+  }
+  async sourceFile(run: string, id: string, path: string): Promise<Uint8Array> {
+    this.checkSource(run, id);
+    if (path.split("/").some((part) => !part || part === "." || part === ".." || excluded(part)))
+      throw new Error("Invalid snapshot path.");
+    const bytes = await this.filesystem().read("/workspace/" + path);
+    this.checkSource(run, id);
+    return bytes;
+  }
+  async saveChildEdits(run: string, id: string, edits: Edit[]) {
+    this.checkSource(run, id);
+    if (edits.length) this.ctx.storage.kv.put(proposalKey(id), edits);
+  }
   // All children of a call share one immutable base. Store only changed paths per child.
   async checkout(run: string, id: string, needs: string[]): Promise<Files> {
     const { kv } = this.ctx.storage;
     if (kv.get<Job>("job")?.requestId !== run) throw new Error("Inactive parent.");
-    const key = "base:" + id.slice(0, id.lastIndexOf(":"));
+    const key = batchKey(id);
     let base = kv.get<Files>(key);
     if (!base) {
       base = await this.ctx.blockConcurrencyWhile(async () => {
@@ -168,6 +229,10 @@ export class Project extends DurableObject<Env> {
     access?: Contracts.SqlAccess,
   ) {
     if (this.ctx.storage.kv.get<Job>("job")?.requestId !== id) throw new Error("Superseded turn");
+    if (access === "write" && operation.startsWith("files.")) {
+      const { kv } = this.ctx.storage;
+      kv.put("revision", (kv.get<number>("revision") ?? 0) + 1);
+    }
     return this.sql.transaction(kind, operation, statements, access);
   }
   async start(job: Job) {
@@ -245,7 +310,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
             host.nativeTest(command, files),
           )
         : shell.workspace();
-    const targets = this.env.T3_PEER ? await host.targets() : [];
+    const targets = this.env.T3_PEER || this.env.T3_OPUS ? await host.targets() : [];
     const delegation = makeDelegation(
       boardModule,
       sql,

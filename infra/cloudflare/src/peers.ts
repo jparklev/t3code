@@ -155,35 +155,15 @@ export class Peers {
       };
       storage.kv.put(key(ref), true);
       const now = yield* DateTime.now;
-      const task: OrchestrationV2Subagent = previous ?? {
-        id: NodeId.make(callId),
-        threadId: run.threadId,
-        runId: run.id,
-        parentNodeId: NodeId.make(run.id),
-        origin: "app_owned",
-        createdBy: "agent",
-        driver: target.driver,
-        providerInstanceId: target.modelSelection.instanceId,
-        providerThreadId: null,
-        childThreadId: null,
-        remoteChild: {
+      const task =
+        previous ??
+        childTask(run, callId, input, target, now, null, {
           environmentId: ref.environmentId,
           threadId: ref.threadId,
           label: target.label,
           title: input.title,
           ...(ref.runId ? { runId: ref.runId } : {}),
-        },
-        nativeTaskRef: null,
-        prompt: input.task,
-        title: input.title,
-        model: input.model,
-        modelSelection: target.modelSelection,
-        status: "running",
-        result: null,
-        startedAt: now,
-        completedAt: null,
-        updatedAt: now,
-      };
+        });
       if (!previous) yield* record(task);
       let status = task.status;
       for (;;) {
@@ -301,4 +281,38 @@ export function childEvents(task: OrchestrationV2Subagent): OrchestrationV2Domai
       },
     },
   ];
+}
+
+export function childTask(
+  run: OrchestrationV2Run,
+  callId: string,
+  input: Delegation,
+  target: Target,
+  now: DateTime.Utc,
+  childThreadId: OrchestrationV2Subagent["childThreadId"],
+  remoteChild: OrchestrationV2Subagent["remoteChild"],
+): OrchestrationV2Subagent {
+  return {
+    id: NodeId.make(callId),
+    threadId: run.threadId,
+    runId: run.id,
+    parentNodeId: NodeId.make(run.id),
+    origin: "app_owned",
+    createdBy: "agent",
+    driver: target.driver,
+    providerInstanceId: target.modelSelection.instanceId,
+    providerThreadId: null,
+    childThreadId,
+    ...(remoteChild ? { remoteChild } : {}),
+    nativeTaskRef: null,
+    prompt: input.task,
+    title: input.title,
+    model: input.model,
+    modelSelection: target.modelSelection,
+    status: "running",
+    result: null,
+    startedAt: now,
+    completedAt: null,
+    updatedAt: now,
+  };
 }

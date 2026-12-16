@@ -5,8 +5,9 @@ import { reasoning } from "./models.ts";
 import * as Effect from "effect/Effect";
 import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
 import { AgentRuntime, HostCells, type Contracts } from "nanocode-ts";
-import codex from "nanocode-ts/nanocode_wasm_codex.wasm";
+import nanocode from "nanocode-ts/nanocode_wasm.wasm";
 
+const anthropic = "https://api.anthropic.com/v1/messages";
 const api = "https://api.openai.com/v1";
 
 export type Inference =
@@ -15,6 +16,7 @@ export type Inference =
       connect: () => Promise<Response>;
     }
   | { key: string }
+  | { opus: string; signal: AbortSignal }
   | { port: number; token: string };
 
 // Ask for public reasoning summaries, as T3's Codex adapter does. Nanocode reports raw reasoning
@@ -50,6 +52,22 @@ export function summarize(socket: Contracts.MessageSocket): Contracts.MessageSoc
 }
 
 function transport(auth: Inference): Contracts.RuntimeOptions {
+  if ("opus" in auth)
+    return {
+      dispatch(request, signal) {
+        if (request.endpoint !== anthropic) throw new Error("Unexpected child model endpoint");
+        const headers = new Headers(request.headers);
+        headers.set("x-api-key", auth.opus);
+        // oxlint-disable-next-line effecttsgo/global-fetch -- Nanocode reads the streaming Messages response.
+        return fetch(anthropic, {
+          method: "POST",
+          headers,
+          body: request.body as NonNullable<RequestInit["body"]>,
+          signal: AbortSignal.any([auth.signal, signal]),
+          redirect: "manual",
+        });
+      },
+    };
   if ("key" in auth)
     return {
       dispatch(request, signal) {
@@ -109,7 +127,8 @@ export async function runAgent(input: {
   progress: (update: Progress) => Promise<void>;
   delegation?: { tool: Contracts.HostTool; host: NonNullable<Contracts.RuntimeOptions["tools"]> };
 }) {
-  const subscription = !("key" in input.inference);
+  const claude = "opus" in input.inference;
+  const subscription = !claude && !("key" in input.inference);
   const cells =
     "loader" in input.inference
       ? HostCells.create({
@@ -127,24 +146,33 @@ export async function runAgent(input: {
       rows: subscription ? rows : rows.filter((row) => row.type !== "reasoning"),
     }),
   );
-  const runtime = await AgentRuntime.instantiate(codex, input.sql, {
+  const runtime = await AgentRuntime.instantiate(nanocode, input.sql, {
     live: publish,
     published: publish,
   });
   try {
     await runtime.open(
       {
-        provider: "codex",
+        provider: claude ? "claude" : "codex",
         model: input.selection.model,
         // The WASM catalog includes ultra and persistent ahead of the SDK declarations.
-        thinking: reasoning(input.selection) as Contracts.Thinking,
+        ...(claude ? {} : { thinking: reasoning(input.selection) as Contracts.Thinking }),
         subscription,
-        endpoint: subscription ? "https://chatgpt.com/backend-api/codex" : api,
+        endpoint: claude ? anthropic : subscription ? "https://chatgpt.com/backend-api/codex" : api,
         session_id: input.session,
         scope: input.session,
         workspace: "/workspace",
         workspace_tools: "all",
         codex_orchestration: cells ? "code_mode" : "direct",
+        ...(claude
+          ? {
+              claude_orchestration: "direct" as const,
+              instructions:
+                "You are Claude Opus 5.5, a coding agent in a private Nanocode workspace on Cloudflare. Work only on the T3 task. Use the provided filesystem and shell tools in /workspace. Do not delegate, commit or publish. T3 returns a proposal for human review.",
+              code_mode: false,
+              hands: false,
+            }
+          : {}),
         host_cells: !!cells,
         subagents: false,
         ...(input.delegation ? { tools: [input.delegation.tool] } : {}),

@@ -6,7 +6,8 @@ Git checkout, files and Nanocode sessions. Each thread has its own conversation.
 Independent projects can run at the same time. One writer owns a checkout at a time.
 
 A Worker service runs the agent loop and accesses project storage by RPC. Ordinary
-shell commands and Git stay virtual. Model inference runs at OpenAI.
+shell commands and Git stay virtual. Codex handles parent turns. Cloud children
+use the Anthropic Messages API when enabled.
 
 ## Use Cloudflare from T3 Code desktop
 
@@ -103,7 +104,42 @@ workflows. A failed push, including one that needs permission to change a
 workflow, stops the release before deployment. A failed check is recorded
 in the T3 thread. The build gets neither the repository token nor Worker secrets.
 
-### Linked T3 agents
+### Delegating from Cloudflare
+
+Try asking the Cloudflare parent to “Delegate two independent proposals for
+the parser in this project. Have a third child review both proposals together.”
+A batch can have up to ten children. Nanocode Board tracks dependencies.
+Project children start from the same snapshot, including uncommitted files.
+A dependent child sees its prerequisites’ proposed edits. Conflicting inputs
+stop that child. No repository clone or build container is needed.
+
+Review each proposal in the parent after the turn ends. Apply prerequisites
+first. T3 checks every touched path before writing and rejects a stale
+proposal as a unit. **Apply changes** edits the checkout without committing.
+**Discard** leaves it alone. Both targets limit proposals to 32 UTF-8 files
+and 128 KiB including original text.
+
+#### Cloudflare children
+
+Set the optional Worker secret `T3_OPUS` to an Anthropic API key. This enables
+metered Claude Opus 5.5 for delegated work, including scheduled turns. The
+parent stays on Codex. No linked machine is required. Remove the secret to
+disable this target. Keep the secret out of the checkout and deployment logs.
+
+Each child has a separate Durable Object in the project namespace, a Nanocode
+session and a private SQL filesystem. T3 displays its thread and tool activity.
+The child can edit its virtual files directly. Only proposed text changes
+return. Send follow-ups to the parent. Children cannot delegate again.
+
+Cloud snapshots carry a listing of paths, sizes, modes and prerequisite
+changes, up to 50,000 files or 6 MiB of JSON. Nanocode loads file contents
+from the parent on demand. A change to the parent checkout invalidates
+outstanding reads for that batch. Parent symlinks, `.git`, `.env*`,
+`node_modules` and `target` are omitted. Whole-tree searches can still exhaust
+the Worker subrequest budget. Native tests have their own checkout limits.
+This path uses Durable Object SQLite and needs no object storage bucket.
+
+#### Linked T3 agents
 
 Use a dedicated link store at `~/.config/t3-cloudflare/peer`. Pair only the
 machines you want available through `t3 environment link --base-dir
@@ -129,26 +165,15 @@ that bridge receives files. Use a separate link store per bridge.
 pnpm run peer https://YOUR-WORKER.workers.dev ENVIRONMENT_ID /absolute/path/to/scratch
 ```
 
-Try asking the Cloudflare parent to “Delegate two independent proposals for
-the parser in this project. Have a third child review both proposals together.”
-A batch can have up to ten children. Nanocode Board tracks dependencies.
-Project children start from the same snapshot, including uncommitted files.
-A dependent child sees its prerequisites’ proposed edits. Conflicting inputs
-stop that child. No repository clone or build container is needed.
-
 The bridge populates a private T3 scratch folder before sending the prompt.
 It requests a structured answer and replacement files via T3’s
 `t3_submit_output`. A null replacement deletes a file. Direct edits on the
-machine stay there. T3 shows proposed diffs in the parent timeline. Once
-the turn ends, choose **Apply changes** or **Discard** for each child. Apply
-prerequisites first. If any touched file has changed, the whole proposal
-stays pending. Discard it and request a fresh one. Applying does not commit.
+machine stay there.
 
 Use trusted machines. Scratch copies remain there with the child thread.
 The snapshot includes up to 1,024 UTF-8 files and 512 KiB of JSON, excluding
 `.git`, `.env*`, `node_modules` and `target`. Keep other secrets out of the
 project. Symlinks, ambiguous names and binary files block a snapshot.
-Each proposal is limited to 32 files and 128 KiB including original text.
 
 Open children from the parent timeline. T3 can read a linked child while the
 bridge and its machine are online. A disconnected machine can keep working.

@@ -1,6 +1,6 @@
 import { proposalEvents } from "./proposal.ts";
-import { childEvents, type Peers } from "./peers.ts";
-import type { Delegation } from "./peerRpc.ts";
+import { childEvents, childTask, type Peers } from "./peers.ts";
+import { cloud, type Delegation } from "./peerRpc.ts";
 import { releaseTask, type Releases } from "./releases.ts";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
@@ -91,6 +91,33 @@ export const threadCreated = (
   },
 });
 
+function newRun(
+  threadId: ThreadId,
+  runId: RunId,
+  userMessageId: MessageId,
+  selection: OrchestrationV2Run["modelSelection"],
+  now: DateTime.Utc,
+  ordinal = 1,
+): OrchestrationV2Run {
+  return {
+    id: runId,
+    threadId,
+    ordinal,
+    providerInstanceId: selection.instanceId,
+    modelSelection: selection,
+    providerThreadId: null,
+    userMessageId,
+    rootNodeId: NodeId.make(runId),
+    activeAttemptId: RunAttemptId.make(runId),
+    status: "running",
+    requestedAt: now,
+    startedAt: now,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+}
+
 function providerEvents(
   run: OrchestrationV2Run,
   at: DateTime.Utc,
@@ -147,7 +174,7 @@ function messageEvents(
   run: OrchestrationV2Run,
   text: string,
   at: DateTime.Utc,
-  input?: Dispatch,
+  input?: Pick<Dispatch, "messageId" | "createdBy" | "creationSource" | "scheduledTaskId">,
   reply: {
     messageId?: MessageId;
     startedAt?: DateTime.Utc | null;
@@ -295,7 +322,7 @@ const make = Effect.fn("Turns.make")(function* (
   const running = () =>
     storage.sql
       .exec<{ thread_id: string; run_id: string; project_id: string }>(
-        "SELECT r.thread_id,r.run_id,t.project_id FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t USING(thread_id) WHERE r.status='running'",
+        "SELECT r.thread_id,r.run_id,t.project_id FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t USING(thread_id) WHERE r.status='running' AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'",
       )
       .toArray();
   const active = (id: string) => running().some((row) => row.project_id === id);
@@ -319,6 +346,8 @@ const make = Effect.fn("Turns.make")(function* (
     const { threadId, commandId } = cmd;
     const thread = creation?.payload ?? (yield* projections.findThread(threadId));
     if (!thread) return yield* Effect.fail("Unknown thread.");
+    if (thread.lineage.relationshipToParent === "subagent")
+      return yield* Effect.fail("Send follow-ups to the parent thread.");
     const selection = cmd.modelSelection ?? thread.modelSelection;
     if (!supported({ ...thread, modelSelection: selection }))
       return yield* Effect.fail("Select Nanocode Codex in full-access, default mode.");
@@ -335,23 +364,14 @@ const make = Effect.fn("Turns.make")(function* (
       return yield* Effect.fail("Message ID already used.");
     const now = yield* DateTime.now;
     const runId = RunId.make(uuid());
-    const run: OrchestrationV2Run = {
-      id: runId,
+    const run = newRun(
       threadId,
-      ordinal: creation ? 1 : (yield* projections.getRunCount(threadId)) + 1,
-      providerInstanceId: selection.instanceId,
-      modelSelection: selection,
-      providerThreadId: null,
-      userMessageId: cmd.messageId,
-      rootNodeId: NodeId.make(runId),
-      activeAttemptId: RunAttemptId.make(runId),
-      status: "running",
-      requestedAt: now,
-      startedAt: now,
-      completedAt: null,
-      checkpointId: null,
-      contextHandoffId: null,
-    };
+      runId,
+      cmd.messageId,
+      selection,
+      now,
+      creation ? 1 : (yield* projections.getRunCount(threadId)) + 1,
+    );
     const opening: OrchestrationV2DomainEvent[] = creation ? [creation] : [];
     if (thread.settledOverride !== null)
       opening.push({
@@ -509,7 +529,12 @@ const make = Effect.fn("Turns.make")(function* (
         yield* SubscriptionRef.set(details, { threadId });
       }),
     );
-  const finish = (id: string, requestId: string, answer: Answer) =>
+  const finish = (
+    id: string,
+    requestId: string,
+    answer: Answer,
+    extra: OrchestrationV2DomainEvent[] = [],
+  ) =>
     serial(
       Effect.gen(function* () {
         const threadId = ThreadId.make(id);
@@ -531,6 +556,7 @@ const make = Effect.fn("Turns.make")(function* (
           .write({
             moveTurnItemToEnd: TurnItemId.make("item:" + messageId),
             events: [
+              ...extra,
               ...providerEvents(run, now, answer.ok ? "completed" : "failed"),
               // A retried model call or a lost runner can leave rows open.
               ...turnItems.flatMap((item): OrchestrationV2DomainEvent[] => {
@@ -590,6 +616,17 @@ const make = Effect.fn("Turns.make")(function* (
           );
       }),
     );
+  const describe = (text: string | null, edits: { path: string }[]) =>
+    edits.length
+      ? (text ?? "") + "\n\nProposed for review: " + edits.map((e) => e.path).join(", ")
+      : undefined;
+  const stop = (task: Parameters<typeof peers.stop>[0]) =>
+    task.childThreadId
+      ? Effect.tryPromise({
+          try: async () => env.PROJECT.getByName("child:" + task.childThreadId).stopChild(),
+          catch: () => "Cannot stop the cloud child.",
+        })
+      : peers.stop(task);
   const delegate = Effect.fn("CloudAgent.delegate")(function* (
     id: string,
     requestId: string,
@@ -608,17 +645,112 @@ const make = Effect.fn("Turns.make")(function* (
       previous &&
       (previous.runId !== run.id ||
         previous.prompt !== input.task ||
-        previous.remoteChild?.environmentId !== input.machine ||
+        (previous.remoteChild?.environmentId ?? cloud.environmentId) !== input.machine ||
         previous.model !== input.model)
     )
       return { error: "Delegation ID reused." };
     const project = env.PROJECT.getByName(thread.projectId);
-    const files =
-      dependencies && !previous?.completedAt
-        ? yield* Effect.promise(async () =>
-            project.checkout(requestId, callId, dependencies).catch(() => null),
-          )
-        : undefined;
+    if (previous?.completedAt) return { status: previous.status, result: previous.result };
+    if (input.machine === cloud.environmentId) {
+      if (!env.T3_OPUS || input.model !== cloud.modelSelection.model)
+        return { error: "Cloud Opus is unavailable." };
+      const childId = previous?.childThreadId ?? ThreadId.make(uuid());
+      const now = yield* DateTime.now;
+      const task = previous ?? childTask(run, callId, input, cloud, now, childId, undefined);
+      if (!previous) {
+        const author = { createdBy: "agent", creationSource: "provider" } as const;
+        const create = threadCreated(
+          {
+            ...author,
+            threadId: childId,
+            projectId: thread.projectId,
+            title: input.title,
+            modelSelection: cloud.modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+          },
+          now,
+        );
+        const messageId = MessageId.make(uuid());
+        const child = newRun(childId, RunId.make(childId), messageId, cloud.modelSelection, now);
+        yield* serial(
+          sink
+            .write({
+              events: [
+                {
+                  ...create,
+                  payload: {
+                    ...create.payload,
+                    lineage: {
+                      rootThreadId: thread.lineage.rootThreadId,
+                      parentThreadId: threadId,
+                      relationshipToParent: "subagent",
+                    },
+                  },
+                },
+                {
+                  id: EventId.make(uuid()),
+                  threadId: childId,
+                  occurredAt: now,
+                  type: "run.created",
+                  payload: child,
+                },
+                ...messageEvents(child, input.task, now, { ...author, messageId }),
+                ...childEvents(task),
+              ],
+            })
+            .pipe(Effect.andThen(changed)),
+        );
+      }
+      const runner = env.PROJECT.getByName("child:" + childId);
+      const outcome = yield* Effect.tryPromise({
+        try: async () =>
+          runner.runChild({
+            threadId: childId,
+            projectId: thread.projectId,
+            parentRun: requestId,
+            id: callId,
+            prompt: input.task,
+            needs: dependencies,
+          }),
+        catch: () => "Cloud child could not finish.",
+      }).pipe(
+        Effect.retry({ times: 1 }),
+        Effect.orElseSucceed(() => ({
+          status: "failed" as const,
+          result: "Could not complete the cloud child. Check the snapshot and model connection.",
+          edits: [],
+        })),
+      );
+      let { status, result, edits } = outcome;
+      if (edits.length) {
+        const saved = yield* Effect.promise(async () =>
+          project.saveChildEdits(requestId, callId, edits).then(
+            () => true,
+            () => false,
+          ),
+        );
+        if (!saved) {
+          status = "failed";
+          edits = [];
+          result = "Parent changed while the child was working. Request a fresh proposal.";
+        }
+      }
+      const at = yield* DateTime.now;
+      const summary = describe(result, edits) ?? result;
+      const closed = { ...task, status, result: summary, updatedAt: at, completedAt: at };
+      yield* finish(childId, childId, { ok: status === "completed", text: result }, [
+        ...childEvents(closed),
+        ...proposalEvents(closed, edits),
+      ]);
+      return { status, result: summary };
+    }
+    const files = dependencies
+      ? yield* Effect.promise(async () =>
+          project.checkout(requestId, callId, dependencies).catch(() => null),
+        )
+      : undefined;
     if (files === null)
       return {
         error: "Could not snapshot this project. Check text, size, and prerequisite conflicts.",
@@ -646,11 +778,7 @@ const make = Effect.fn("Turns.make")(function* (
               yield* changed;
               return yield* Effect.fail(result);
             }
-            const result = edits.length
-              ? (task.result ?? "") +
-                "\n\nProposed for review: " +
-                edits.map((edit) => edit.path).join(", ")
-              : undefined;
+            const result = describe(task.result, edits);
             yield* sink.write({
               events: [
                 ...childEvents(result ? { ...task, result } : task),
@@ -665,6 +793,7 @@ const make = Effect.fn("Turns.make")(function* (
   });
   return {
     peers,
+    stop,
     delegate,
     serial,
     revision,
