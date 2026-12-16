@@ -9,6 +9,7 @@
       "class_name": "CloudTestContainer",
       "image": "./cloud-test/Dockerfile",
       "instance_type": "standard-1",
+      "rollout_step_percentage": 100,
       "max_instances": 4,
     },
   ],
