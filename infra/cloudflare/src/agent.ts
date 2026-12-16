@@ -1,7 +1,6 @@
 import type { ModelSelection } from "@t3tools/contracts";
 import type { Progress } from "./project.ts";
 import { LiveEvent } from "nanocode-ts/client";
-import * as DateTime from "effect/DateTime";
 import { reasoning } from "./models.ts";
 import * as Effect from "effect/Effect";
 import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
@@ -104,10 +103,18 @@ export async function runAgent(input: {
           },
         })
       : undefined;
-  let last = 0;
   let writing: Promise<void> | undefined;
   let item: unknown;
   let text = "";
+  // Send the tail of each burst even when the next event is a long-running tool.
+  const flush = async () => {
+    let sent: string;
+    do {
+      await Effect.runPromise(Effect.sleep("350 millis"));
+      sent = text;
+      if (sent) await input.progress({ type: "text", text: sent });
+    } while (sent !== text);
+  };
   const publish = (events: Contracts.LoggedEvent[]) => {
     for (const event of events) {
       if (event.request_id && event.request_id !== input.requestId) continue;
@@ -119,11 +126,8 @@ export async function runAgent(input: {
       }
       const offset = typeof update.offset === "number" ? update.offset : text.length;
       text = text.slice(0, offset) + update.delta;
-      const now = DateTime.toEpochMillis(DateTime.nowUnsafe());
-      if (!text || writing || now - last < 750) continue;
-      last = now;
-      writing = input
-        .progress({ type: "text", text })
+      if (!text || writing) continue;
+      writing = flush()
         .catch(() => undefined)
         .finally(() => {
           writing = undefined;
