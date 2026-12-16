@@ -5,7 +5,7 @@ import type { Edit } from "./proposal.ts";
 type Store = SqlFileSystem.BlobStore;
 type Index = { links: boolean; packs: { hash: string; files: Manifest }[] };
 const maxPack = 1024 * 1024;
-const digest = async (data: Uint8Array) =>
+export const digest = async (data: Uint8Array) =>
   Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", data)), (n) =>
     n.toString(16).padStart(2, "0"),
   ).join("");

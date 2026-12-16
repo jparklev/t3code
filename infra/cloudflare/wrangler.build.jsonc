@@ -8,7 +8,7 @@
     {
       "class_name": "CloudTestContainer",
       "image": "./cloud-test/Dockerfile",
-      "instance_type": "basic",
+      "instance_type": "standard-1",
       "max_instances": 4,
     },
   ],

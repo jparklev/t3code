@@ -3,6 +3,7 @@ import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./gi
 import {
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
+  AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
@@ -13,6 +14,7 @@ import {
   type AuthEnvironmentScope,
   mcpClientScopes,
 } from "./auth.ts";
+import { CLOUD_PROJECT_WS_METHODS } from "./cloudProject.ts";
 import { PeerLinkLinkPairingInput } from "./peerLink.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
@@ -116,7 +118,14 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Send stores and sends a report from a thread's turn: the bar of running that thread.
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
 } as const;
-export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
+
+/** Apart from the table above, which must match the stock server's RPC group. */
+const CLOUD_PROJECT_GUARDED_RPC_SCOPES = {
+  [CLOUD_PROJECT_WS_METHODS.updateResources]: AuthOrchestrationOperateScope,
+  [CLOUD_PROJECT_WS_METHODS.restoreRevision]: AuthFilesystemWriteScope,
+} as const;
+const GUARDED_RPC_SCOPES = { ...CLIENT_GUARDED_RPC_SCOPES, ...CLOUD_PROJECT_GUARDED_RPC_SCOPES };
+export type ClientGuardedRpcTag = keyof typeof GUARDED_RPC_SCOPES;
 
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
@@ -151,7 +160,7 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.serverCheckSecretSource) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
   }
-  return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
-    ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]
+  return Object.hasOwn(GUARDED_RPC_SCOPES, method)
+    ? [GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]
     : [];
 }

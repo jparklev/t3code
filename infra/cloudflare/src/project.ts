@@ -1,3 +1,4 @@
+import { unpack } from "../cloud-test/commands.ts";
 import { threadTools } from "./threads.ts";
 import { History } from "./history.ts";
 import { fork, merge, type Update } from "./fork.ts";
@@ -18,7 +19,7 @@ import { Cas, Sql } from "nanocode-ts/cloudflare";
 import psh from "nanocode-ts/psh.wasm";
 import { runAgent, type Inference } from "./agent.ts";
 import { codexSocket, type Hosted } from "./hosted.ts";
-import { nativeTests } from "./machine.ts";
+import { execution } from "./execution.ts";
 import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
 
@@ -173,6 +174,26 @@ export class Project extends DurableObject<Env> {
     const { fs } = await this.shell();
     if (allowMissing && !(await fs.stat(path))) return null;
     return fs.read(path);
+  }
+  async seed(bytes: Uint8Array) {
+    return this.exclusive(async () => {
+      const fs = this.filesystem();
+      if (!this.idle() || (await fs.list("/workspace")).some((name) => name !== ".git"))
+        throw new Error("Seed requires an empty, idle project.");
+      const { files } = await unpack(bytes);
+      const dirs = new Set<string>();
+      const writes = Array.from(files, (file) => {
+        const path = "/workspace/" + file.path;
+        for (let i = path.indexOf("/", 11); i >= 0; i = path.indexOf("/", i + 1))
+          dirs.add(path.slice(0, i));
+        return { path, mtime: now(), data: file.bytes, mode: file.mode & 0o111 ? 0o755 : 0o644 };
+      });
+      await this.ctx.storage.transaction(async () => {
+        if ((await fs.writeMany([...dirs], writes)).length)
+          throw new Error("Invalid project tree.");
+      });
+      return { count: writes.length };
+    });
   }
   async writeFile(path: string, contents: string) {
     await (await this.shell()).writeFile(path, contents);
@@ -553,11 +574,10 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const progress = async (update: Progress) => {
       await host.progress(job.threadId, job.requestId, update);
     };
-    const workspace = this.env.T3_ADMIN
-      ? nativeTests(shell.workspace(), shell.fs, (command, files) =>
-          host.nativeTest(command, files),
-        )
-      : shell.workspace();
+    const native = this.env.T3_ADMIN
+      ? execution(this.env, projectId, base.revision, () => branch.updates())
+      : undefined;
+    const workspace = native ? native.workspace(shell.workspace()) : shell.workspace();
     const targets =
       !job.fromAgent && (this.env.T3_PEER || this.env.T3_OPUS) ? await host.targets() : [];
     const delegate = makeDelegation(targets, async (call, input) => {
@@ -577,6 +597,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const conversations = threadTools(targets);
     const tools = [
       ...conversations,
+      ...(native?.tools ?? []),
       ...(delegate ? [delegate.tool] : []),
       ...projectTools,
       ...remote,
@@ -585,6 +606,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       async call(name, input, signal, context) {
         signal.throwIfAborted();
         if (context.subagent) return { error: "Root tools only." };
+        if (native?.tools.some((t) => t.name === name)) return native.call(name, input);
         if (name === delegate?.tool.name) return delegate.host.call(name, input, signal, context);
         if (conversations.some((t) => t.name === name))
           return host.conversation(job.threadId, job.requestId, name, input);

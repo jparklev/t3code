@@ -7,7 +7,7 @@ import { runAgent } from "./agent.ts";
 import { openRevision } from "./revisions.ts";
 import { fork } from "./fork.ts";
 import { cloud } from "./peerRpc.ts";
-import { nativeTests } from "./machine.ts";
+import { execution } from "./execution.ts";
 import type { Edit } from "./proposal.ts";
 import type { Env } from "./worker.ts";
 
@@ -43,13 +43,16 @@ export async function execute(
   const { kv } = storage;
   const sql = Sql.create(storage);
   let workspace;
+  let native;
   if (task.needs) {
     const source =
       kv.get<{ revision: string; edits: Edit[][] }>("source") ??
       (await env.PROJECT.getByName(task.projectId).source(task.parentRun, task.id, task.needs));
     if (!kv.get("source")) kv.put("source", source);
     const { files, read } = await openRevision(store, source.revision, source.edits);
-    workspace = await fork(sql, task.threadId, files, read);
+    const branch = await fork(sql, task.threadId, files, read);
+    workspace = branch;
+    native = execution(env, task.projectId, source.revision, () => branch.updates(), source.edits);
   }
   const fs = workspace?.fs ?? SqlFileSystem.create(sql, { scope: task.threadId });
   const shell = await Bash.create({ fs, cwd: "/workspace", psh });
@@ -68,9 +71,8 @@ export async function execute(
         ? "Use the private /workspace snapshot. Make requested edits there, without committing. T3 will automatically return them as a proposal for review."
         : "This is a standalone investigation in an empty workspace. Only the answer returns."),
     inference: { opus: env.T3_OPUS, signal },
-    workspace: nativeTests(shell.workspace(), fs, (command, files) =>
-      host.nativeTest(command, files),
-    ),
+    ...(native ? { delegation: { tools: native.tools, host: { call: native.call } } } : {}),
+    workspace: native ? native.workspace(shell.workspace()) : shell.workspace(),
     progress: async (update) => host.progress(task.threadId, task.threadId, update),
   });
   if (signal.aborted) return interrupted;

@@ -6,6 +6,7 @@ import {
   OrchestrationV2SearchThreadsResult,
 } from "./orchestrationV2.ts";
 import { OrchestrationDispatchCommandError } from "./orchestrationDispatch.ts";
+import { CloudProjectRpcGroup } from "./cloudProject.ts";
 import {
   AgentMcpServers,
   AgentToolsList,
@@ -2791,7 +2792,9 @@ export const CloudflareWsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetThreadProjectionRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,
-).merge(CloudflarePeerReads);
+)
+  .merge(CloudflarePeerReads)
+  .merge(CloudProjectRpcGroup);
 
 export const WsRpcGroup = RpcGroup.make(
   WsIssuesListRpc,

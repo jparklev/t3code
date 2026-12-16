@@ -1,4 +1,5 @@
 import { directory, linked, threadInput, signatureOf, isPost } from "./threads.ts";
+import { threadShares } from "./resources.ts";
 import { proposalEvents } from "./proposal.ts";
 import { childEvents, childTask, type Peers } from "./peers.ts";
 import { cloud, type Delegation } from "./peerRpc.ts";
@@ -729,8 +730,15 @@ const make = Effect.fn("Turns.make")(function* (
     if (!thread || run?.status !== "running" || thread.lineage.relationshipToParent === "subagent")
       return yield* Effect.fail("Inactive root turn.");
     const { projectId } = thread;
-    const dir = directory(storage, projectId, env.T3_THREAD_SHARES);
-    if ("query" in input) return { threads: dir.list(input.query, source) };
+    const dir = directory(
+      storage,
+      projectId,
+      threadShares(storage, projectId, env.T3_THREAD_SHARES),
+    );
+    if ("query" in input)
+      return name === "t3_thread_search"
+        ? { matches: dir.search(input.query) }
+        : { threads: dir.list(input.query, source) };
     const { environmentId } = input;
     const local = environmentId === cloud.environmentId;
     const sender = { environmentId: cloud.environmentId, threadId: source, title: thread.title };

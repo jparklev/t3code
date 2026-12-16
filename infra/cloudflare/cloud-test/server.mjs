@@ -1,25 +1,19 @@
 // Ephemeral offline test runner service for Cloudflare Containers.
-import { nativeCommand } from "./commands.ts";
+import { nativeCommand, validTimeout, unpack, headerBytes, checkoutBytes } from "./commands.ts";
 import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
+
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 const PORT = Number(process.env.PORT || "8080") || 8080;
-const MAX_BODY_BYTES = 4 * 1024 * 1024;
-const MAX_FILES = 1024;
-const MAX_PATH_LENGTH = 512;
-const MAX_CHECKOUT_BYTES = 2 * 1024 * 1024;
+const MAX_BODY_BYTES = checkoutBytes + headerBytes + 1;
 const MAX_OUTPUT_BYTES = 65_536;
-const TEST_TIMEOUT_MS = 30_000;
+
 const KILL_GRACE_MS = 2_000;
 const NOBODY_UID = 65534;
 const NOBODY_GID = 65534;
-
-const SHA256_HEX = /^[0-9a-f]{64}$/;
-const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
 const dropPrivileges = typeof process.getuid === "function" && process.getuid() === 0;
 let busy = false;
@@ -42,7 +36,7 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     const contentLength = Number(req.headers["content-length"] ?? "0");
     if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
-      reject(Object.assign(new Error("Request body exceeds 4 MiB limit."), { status: 413 }));
+      reject(Object.assign(new Error("Checkout too large."), { status: 413 }));
       req.resume();
       return;
     }
@@ -54,7 +48,7 @@ function readBody(req) {
       bytes += chunk.length;
       if (bytes > MAX_BODY_BYTES) {
         done = true;
-        reject(Object.assign(new Error("Request body exceeds 4 MiB limit."), { status: 413 }));
+        reject(Object.assign(new Error("Checkout too large."), { status: 413 }));
         req.resume();
         return;
       }
@@ -63,7 +57,7 @@ function readBody(req) {
     req.on("end", () => {
       if (done) return;
       done = true;
-      resolve(Buffer.concat(chunks).toString("utf8"));
+      resolve(Buffer.concat(chunks));
     });
     req.on("error", (error) => {
       if (done) return;
@@ -71,58 +65,6 @@ function readBody(req) {
       reject(error);
     });
   });
-}
-
-function validateAndDecodeJob(body) {
-  if (!body || typeof body !== "object") {
-    throw Object.assign(new Error("Invalid JSON payload."), { status: 400 });
-  }
-  const { command, files } = body;
-  const target = typeof command === "string" && nativeCommand(command);
-  if (!target) throw Object.assign(new Error("Unknown native job."), { status: 400 });
-  if (!Array.isArray(files) || files.length > MAX_FILES) {
-    throw Object.assign(new Error("Too many files or invalid file manifest."), { status: 400 });
-  }
-  const seen = new Set();
-  const decoded = [];
-  let totalBytes = 0;
-  for (const entry of files) {
-    if (!entry || typeof entry !== "object") {
-      throw Object.assign(new Error("Invalid file entry."), { status: 400 });
-    }
-    const { path, hash, data } = entry;
-    if (
-      typeof path !== "string" ||
-      path.length === 0 ||
-      path.length > MAX_PATH_LENGTH ||
-      path.includes("\0") ||
-      path.includes("\\") ||
-      path.split("/").some((part) => !part || part === "." || part === "..")
-    ) {
-      throw Object.assign(new Error("Invalid file path."), { status: 400 });
-    }
-    if (seen.has(path)) {
-      throw Object.assign(new Error("Duplicate file path."), { status: 400 });
-    }
-    seen.add(path);
-    if (typeof hash !== "string" || !SHA256_HEX.test(hash)) {
-      throw Object.assign(new Error("Invalid file hash."), { status: 400 });
-    }
-    if (typeof data !== "string" || data.length % 4 !== 0 || !BASE64_RE.test(data)) {
-      throw Object.assign(new Error("Invalid base64 file data."), { status: 400 });
-    }
-    const bytes = Buffer.from(data, "base64");
-    totalBytes += bytes.length;
-    if (totalBytes > MAX_CHECKOUT_BYTES) {
-      throw Object.assign(new Error("Native test checkout exceeds 2 MiB."), { status: 400 });
-    }
-    const actualHash = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-    if (actualHash !== hash) {
-      throw Object.assign(new Error("File hash mismatch."), { status: 400 });
-    }
-    decoded.push({ path, bytes });
-  }
-  return { target: target.argv, files: decoded };
 }
 
 function chownTree(targetPath, uid, gid) {
@@ -145,7 +87,7 @@ function killProcessGroup(pid, signal) {
   }
 }
 
-function runTestJob(target, files, abortSignal) {
+function runTestJob(target, files, abortSignal, seconds) {
   const [bin, ...args] = target;
   const runDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cloud-test-"));
   const workDir = NodePath.join(runDir, "work");
@@ -159,13 +101,13 @@ function runTestJob(target, files, abortSignal) {
       NodeFS.mkdirSync(dir, { mode: 0o700 });
     }
     const workPrefix = workDir + NodePath.sep;
-    for (const { path, bytes } of files) {
+    for (const { path, bytes, mode } of files) {
       const dest = NodePath.resolve(workDir, path);
       if (!dest.startsWith(workPrefix)) {
         throw Object.assign(new Error("Path escapes workspace."), { status: 400 });
       }
       NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true, mode: 0o700 });
-      NodeFS.writeFileSync(dest, bytes, { flag: "wx", mode: 0o600 });
+      NodeFS.writeFileSync(dest, bytes, { flag: "wx", mode: mode & 0o111 ? 0o700 : 0o600 });
     }
     if (dropPrivileges) {
       NodeFS.chmodSync(runDir, 0o700);
@@ -229,7 +171,7 @@ function runTestJob(target, files, abortSignal) {
         timedOut = true;
         killProcessGroup(child.pid, "SIGTERM");
         killTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), KILL_GRACE_MS);
-      }, TEST_TIMEOUT_MS);
+      }, seconds * 1000);
 
       const collect = (chunks) => (chunk) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -259,7 +201,7 @@ function runTestJob(target, files, abortSignal) {
         const stdout = Buffer.concat(stdoutChunks).toString("utf8");
         let stderr = Buffer.concat(stderrChunks).toString("utf8");
         if (timedOut) {
-          const note = "Native test timed out after 30s.";
+          const note = "Native test timed out after " + seconds + "s.";
           stderr = stderr ? `${stderr}\n${note}` : note;
           finish({ stdout, stderr, exit_code: 124, truncated: true });
           return;
@@ -302,16 +244,13 @@ const server = NodeHttp.createServer(async (req, res) => {
     if (!res.writableEnded) controller.abort();
   });
   try {
-    const raw = await readBody(req);
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      json(res, 400, failure("Invalid JSON body."));
-      return;
-    }
-    const { target, files } = validateAndDecodeJob(parsed);
-    const output = await runTestJob(target, files, controller.signal);
+    const target = nativeCommand(req.headers["x-command"]);
+    const seconds = Number(req.headers["x-timeout"]);
+    if (!target || !validTimeout(seconds))
+      return json(res, 400, failure("Unknown command or invalid timeout."));
+    const { files } = await unpack(await readBody(req));
+    if (controller.signal.aborted) return;
+    const output = await runTestJob(target.argv, files, controller.signal, seconds);
     if (!res.writableEnded) json(res, 200, output);
   } catch (error) {
     const status = typeof error?.status === "number" ? error.status : 500;
@@ -322,7 +261,7 @@ const server = NodeHttp.createServer(async (req, res) => {
   }
 });
 
-server.requestTimeout = 40_000;
+server.requestTimeout = 120_000;
 server.headersTimeout = 10_000;
 
 server.listen(PORT, "0.0.0.0", () => {

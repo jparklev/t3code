@@ -375,6 +375,10 @@
       "types": "./src/state/previewTunnel.ts",
       "default": "./src/state/previewTunnel.ts"
     },
+    "./state/cloudProject": {
+      "types": "./src/state/cloudProject.ts",
+      "default": "./src/state/cloudProject.ts"
+    },
     "./state/peerLinks": {
       "types": "./src/state/peerLinks.ts",
       "default": "./src/state/peerLinks.ts"

@@ -196,7 +196,7 @@ export async function runAgent(input: {
           ? {
               claude_orchestration: orchestration,
               // Only a root turn can delegate.
-              instructions: input.delegation
+              instructions: !("signal" in input.inference)
                 ? "You are Claude Opus 5.5, a coding agent in a T3 project on Cloudflare. Use the provided filesystem and shell tools in /workspace. Shell commands and Git are virtual." +
                   (queue
                     ? " Await every delegate_task call before its cell ends. If one reports an unknown outcome, call it again with the same input to collect its results. The same input never starts new tasks in this turn."

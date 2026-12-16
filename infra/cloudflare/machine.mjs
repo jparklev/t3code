@@ -1,7 +1,7 @@
 // A tools-only Nanocode Hand for a private T3 environment. No listening port or host shell.
 // Usage: node machine.mjs <Worker origin> [machine name]
 import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
+
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -9,7 +9,13 @@ import * as NodeUtil from "node:util";
 import { Hand, Remote } from "nanocode-ts";
 import WebSocket from "ws";
 
-import { nativeCommand } from "./cloud-test/commands.ts";
+import {
+  nativeCommand,
+  validTimeout,
+  unpack,
+  checkoutBytes,
+  headerBytes,
+} from "./cloud-test/commands.ts";
 const token = NodeFS.readFileSync(
   NodePath.join(NodeOS.homedir(), ".config/t3-cloudflare/machine"),
   "utf8",
@@ -28,37 +34,36 @@ let busy = false;
 
 async function test(job, signal) {
   const target = typeof job.command === "string" && nativeCommand(job.command);
-  if (!target || job.files.length > 1024) throw new Error("Invalid test job");
+  const { timeoutSeconds: seconds, ticket } = job;
+  if (!target || !validTimeout(seconds) || !/^[-a-f0-9]{36}$/.test(ticket))
+    throw new Error("Invalid test job");
   const { image, argv } = target;
-  const missing = job.files.filter((f) => f.data === undefined && !cache.has(f.hash));
-  if (missing.length) return { missing: missing.map((f) => f.hash) };
+  const response = await fetch(new URL("/machine/checkout", base), {
+    method: "POST",
+    redirect: "error",
+    signal,
+    headers: { Authorization: "Bearer " + ticket, "Content-Type": "application/json" },
+    body: JSON.stringify([...cache.keys()]),
+  });
+  if (!response.ok) throw new Error("Checkout unavailable");
+  const pieces = [];
+  let length = 0;
+  for await (const piece of response.body) {
+    length += piece.length;
+    if (length > checkoutBytes + headerBytes + 1) throw new Error("Checkout too large");
+    pieces.push(piece);
+  }
+  const { files, cache: next } = await unpack(Buffer.concat(pieces), cache);
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-test-"));
   try {
-    const next = new Map();
-    let size = 0,
-      changed = 0;
-    for (const { path, hash, data } of job.files) {
-      if (
-        path.length > 512 ||
-        path.split("/").some((part) => !part || part === "." || part === "..")
-      )
-        throw new Error("Invalid path");
-      const bytes = data === undefined ? cache.get(hash) : Buffer.from(data, "base64");
-      if (!bytes || NodeCrypto.createHash("sha256").update(bytes).digest("hex") !== hash)
-        throw new Error("Invalid content");
-      size += bytes.length;
-      if (size > 2 * 1024 * 1024) throw new Error("Checkout too large");
-      if (data !== undefined) changed++;
-      next.set(hash, bytes);
+    let count = 0;
+    for (const { path, bytes, mode } of files) {
       const file = NodePath.join(dir, path);
       NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
-      NodeFS.writeFileSync(file, bytes, { flag: "wx", mode: 0o600 });
+      NodeFS.writeFileSync(file, bytes, { flag: "wx", mode: mode & 0o111 ? 0o700 : 0o600 });
+      count++;
     }
-    const archive = NodeChildProcess.spawnSync("tar", ["--no-xattrs", "-C", dir, "-cf", "-", "."], {
-      maxBuffer: 8 * 1024 * 1024,
-      env: { PATH: process.env.PATH, COPYFILE_DISABLE: "1" },
-    });
-    if (archive.status !== 0) throw new Error("Could not pack checkout");
+    console.log(job.command, "checkout", count, "files,", length, "wire bytes");
     cache = next;
     const container = NodePath.basename(dir);
     const running = execFile(
@@ -78,14 +83,14 @@ async function test(job, signal) {
         "--pids-limit",
         "128",
         "--memory",
-        "1g",
+        image.startsWith("t3-python:") ? "4g" : "1g",
         "--cpus",
         "2",
         "--user",
         "65534:65534",
         "--read-only",
         "--tmpfs",
-        "/tmp:rw,exec,nosuid,size=512m",
+        "/tmp:rw,exec,nosuid,size=" + (image.startsWith("t3-python:") ? "3g" : "512m"),
         "-e",
         "HOME=/tmp",
         "-e",
@@ -96,14 +101,24 @@ async function test(job, signal) {
         image,
         "sh",
         "-c",
-        'mkdir work && cd work && tar -xf - && timeout -k 2 30 "$@"',
+        'mkdir work && cd work && tar -xf - && timeout -k 2 "$@"',
         "sh",
+        String(seconds),
         ...argv,
       ],
-      { timeout: 38000, maxBuffer: 65536, signal },
+      { timeout: (seconds + 10) * 1000, maxBuffer: 65536, signal },
     );
     running.child.stdin.on("error", () => {});
-    running.child.stdin.end(archive.stdout);
+    const archive = NodeChildProcess.spawn("tar", ["--no-xattrs", "-C", dir, "-cf", "-", "."], {
+      env: { PATH: process.env.PATH, COPYFILE_DISABLE: "1" },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    archive.stdout.pipe(running.child.stdin, { end: false });
+    archive.on("error", () => running.child.stdin.destroy());
+    archive.on("close", (code) => {
+      if (code === 0) running.child.stdin.end();
+      else running.child.stdin.destroy();
+    });
     const result = await running.catch((error) => error);
     const code = result instanceof Error ? result.code : 0;
     // A Hand may have only the Node and Rust images. Let another target take this job.
@@ -112,7 +127,7 @@ async function test(job, signal) {
     const exited = typeof code === "number";
     // Killing the Docker client can leave its container running.
     if (!exited) await execFile("docker", ["rm", "-f", container]).catch(() => {});
-    console.log(job.command, "changed", changed, "of", job.files.length, "exit", code);
+    console.log(job.command, "exit", code);
     return {
       output: {
         stdout: result.stdout ?? "",
@@ -183,10 +198,11 @@ const hand = await Hand.connect(await WebAssembly.compile(NodeFS.readFileSync(wa
         description: "Run one fixed test command on a checkout in an offline container.",
         parameters: {
           type: "object",
-          required: ["command", "files"],
+          required: ["command", "ticket", "timeoutSeconds"],
           properties: {
             command: { type: "string" },
-            files: { type: "array", items: { type: "object" } },
+            ticket: { type: "string" },
+            timeoutSeconds: { type: "integer" },
           },
         },
       },

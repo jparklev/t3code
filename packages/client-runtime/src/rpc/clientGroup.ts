@@ -1,4 +1,5 @@
 import {
+  CloudProjectRpcGroup,
   OrchestrationV2ShellStreamItemBase,
   OrchestrationV2ThreadShell,
   ORCHESTRATION_V2_WS_METHODS,
@@ -69,4 +70,5 @@ export const WsRpcClientGroup = WsRpcGroup.omit(ORCHESTRATION_V2_WS_METHODS.subs
       RpcSchema.Stream(ShellStreamItem, WsOrchestrationV2SubscribeShellRpc.successSchema.error),
     ),
   )
+  .merge(CloudProjectRpcGroup)
   .middleware(RpcScopeAuthorization);

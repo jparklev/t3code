@@ -1,7 +1,9 @@
+import { unpack } from "./cloud-test/commands.ts";
+import { checkoutStream } from "./src/checkout.ts";
 import { nativeTests } from "./src/machine.ts";
 import { openRevision, publish } from "./src/revisions.ts";
 import { fork, merge } from "./src/fork.ts";
-import { MemoryFileSystem, SqlFileSystem } from "nanocode-ts/bash";
+import { SqlFileSystem } from "nanocode-ts/bash";
 import { applyEdits, changes, overlay, readTree } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
 import { coordinate } from "./src/delegate.ts";
@@ -786,6 +788,7 @@ it.live(
       let request = yield* Queue.take(requests);
       for (const [n, name, args, expected] of [
         [1, "t3_thread_list", { query: "sibling" }, sibling],
+        [9, "t3_thread_search", { query: "Find our sibling." }, "Find our sibling."],
         [2, "t3_thread_read", peer, "hello"],
         [3, "t3_thread_wait", peer, "completed"],
         [4, "t3_thread_read", { ...peer, threadId: foreign.id }, "unavailable in this project"],
@@ -812,9 +815,156 @@ it.live(
         request = yield* Queue.take(requests);
         NodeAssert.ok(request.frame.includes(expected), request.frame.slice(-1000));
       }
+      // The owner can lend that thread, read-only, while the turn runs.
+      const { projectId } = once;
+      const shared = { environmentId: EnvironmentId.make("cloudflare"), threadId: foreign.id };
+      for (const [n, type, name, expected] of [
+        [6, "share-thread", "t3_thread_read", "hello"],
+        [7, "share-thread", "t3_thread_send", "Send only to project Opus"],
+        [8, "unshare-thread", "t3_thread_read", "unavailable in this project"],
+      ] as const) {
+        yield* client["cloudProject.updateResources"]({
+          projectId,
+          change: { type, ...shared, title: "Lent" },
+        });
+        const post = { clientRequestId: "lent", message: "hi" };
+        const input = name === "t3_thread_send" ? { ...shared, ...post } : shared;
+        const call = { id: "fc_t" + n, call_id: "call_t" + n, name };
+        respond(request.socket, [], [{ ...tool, ...call, arguments: JSON.stringify(input) }]);
+        request = yield* Queue.take(requests);
+        const { output } = JSON.parse(request.frame).input.at(-1);
+        NodeAssert.ok(JSON.stringify(output).includes(expected), JSON.stringify(output));
+      }
+      const history = yield* client["cloudProject.revisions"]({ projectId });
+      const refused = yield* Effect.flip(
+        client["cloudProject.restoreRevision"]({
+          projectId,
+          revision: history.current,
+          expected: history.current,
+        }),
+      );
+      NodeAssert.match(refused.message, /idle/);
       respond(request.socket);
       NodeAssert.equal(yield* answer(client, thread.id, 3), "hello");
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("keeps project shares, grants, run defaults and file history across restarts", () =>
+  Effect.gen(function* () {
+    const vars: Record<string, string> = {};
+    const { start, token } = yield* prepare(vars);
+    const make = (client: Effect.Success<ReturnType<typeof connect>>, name: string) =>
+      client["projects.createNew"]({ name });
+    const { projectId, cwd, threadId } = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* connect((yield* start).port, token);
+        const { projectId, workspaceRoot: cwd } = yield* make(client, "Reader");
+        const other = yield* make(client, "Source");
+        const threadId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+        yield* client["orchestration.dispatchCommand"]({
+          type: "thread.create",
+          projectId: other.projectId,
+          threadId,
+          commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+          title: "Source thread",
+          createdBy: "user",
+          creationSource: "web",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-luna" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const { capabilities } = (yield* client["server.getConfig"]({})).environment;
+        NodeAssert.equal(capabilities.cloudProjectResources, true);
+        const share = {
+          type: "share-thread",
+          environmentId: EnvironmentId.make("cloudflare"),
+          threadId,
+          title: "Client title",
+        } as const;
+        const execution = { type: "set-execution", target: "auto", timeoutSeconds: 300 } as const;
+        const change = client["cloudProject.updateResources"];
+        yield* change({ projectId, change: share });
+        yield* change({ projectId, change: share });
+        for (const [id, invalid] of [
+          [other.projectId, share],
+          [projectId, { ...share, threadId: ThreadId.make("missing") }],
+          [projectId, { ...share, environmentId: EnvironmentId.make("offline") }],
+          [projectId, { ...execution, target: "offline" }],
+        ] as const)
+          NodeAssert.ok(yield* Effect.isFailure(change({ projectId: id, change: invalid })));
+        yield* change({
+          projectId,
+          change: { ...execution, target: "cloudflare", timeoutSeconds: 900 },
+        });
+        return { projectId, cwd, threadId };
+      }),
+    );
+    vars.T3_CONNECTORS = JSON.stringify({
+      [projectId]: {
+        docs: {
+          url: "https://upstream.example/mcp",
+          headers: { Authorization: "Bearer private" },
+          tools: ["search", "fetch"],
+        },
+      },
+    });
+    const client = yield* connect((yield* start).port, token);
+    const saved = yield* client["cloudProject.resources"]({ projectId });
+    NodeAssert.deepEqual(saved, {
+      threadShares: [
+        { environmentId: "cloudflare", threadId, title: "Source thread", managed: false },
+      ],
+      connectors: [
+        {
+          name: "docs",
+          kind: "remote",
+          tools: [
+            { name: "search", enabled: true },
+            { name: "fetch", enabled: true },
+          ],
+        },
+      ],
+      links: [],
+      execution: { target: "cloudflare", timeoutSeconds: 900 },
+      machines: [],
+    });
+    const grant = (tools: string[], enabled: boolean) =>
+      client["cloudProject.updateResources"]({
+        projectId,
+        change: { type: "set-tools", connector: "docs", tools, enabled },
+      });
+    NodeAssert.ok(yield* Effect.isFailure(grant(["admin"], true)));
+    const servers = client["tools.list"]({ projectId }).pipe(
+      Effect.map(({ mcpServers }) => mcpServers.map(({ summary }) => summary)),
+    );
+    yield* grant(["search"], false);
+    NodeAssert.deepEqual(yield* servers, ["Remote MCP · 1 read-only tools"]);
+    yield* grant(["search", "fetch"], false);
+    NodeAssert.deepEqual(yield* servers, []);
+    const { connectors } = yield* grant(["search"], true);
+    NodeAssert.deepEqual(
+      connectors[0]?.tools.map((t) => t.enabled),
+      [true, false],
+    );
+
+    const file = { cwd, relativePath: "note.txt" };
+    const restore = (revision: string, expected: string) =>
+      client["cloudProject.restoreRevision"]({ projectId, revision, expected });
+    const contents = client["projects.readFile"](file).pipe(Effect.map((read) => read.contents));
+    yield* client["projects.writeFile"]({ ...file, contents: "first" });
+    const first = yield* client["cloudProject.revisions"]({ projectId });
+    yield* client["projects.writeFile"]({ ...file, contents: "second" });
+    NodeAssert.ok(yield* Effect.isFailure(restore(first.current, first.current)));
+    NodeAssert.equal(yield* contents, "second");
+    const second = yield* client["cloudProject.revisions"]({ projectId });
+    NodeAssert.ok(yield* Effect.isFailure(restore("0".repeat(64), second.current)));
+    NodeAssert.equal((yield* restore(first.current, second.current)).current, first.current);
+    NodeAssert.equal(yield* contents, "first");
+    yield* restore(second.current, first.current);
+    NodeAssert.equal(yield* contents, "second");
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it("coordinates linked children once, reuses outcomes and blocks dependents on failure", async () => {
@@ -937,6 +1087,45 @@ it("forks a large workspace lazily and resumes the same proposal after reopening
     const next = await publish(store, fs);
     NodeAssert.notEqual(next, base);
     NodeAssert.equal(objects.size, 5);
+    const bucket = {
+      async get(key: string) {
+        const data = objects.get(key.replace("v1/test/", ""));
+        return data
+          ? {
+              size: data.length,
+              async arrayBuffer() {
+                return new Uint8Array(data).buffer;
+              },
+            }
+          : null;
+      },
+    };
+    const job = {
+      projectId: "test",
+      command: "node --test",
+      target: "auto",
+      timeoutSeconds: 300,
+      revision: base,
+    };
+    const raw = async (revision: string, cached?: Set<string>) =>
+      new Uint8Array(
+        await new Response(
+          await checkoutStream(bucket, { ...job, revision }, cached),
+        ).arrayBuffer(),
+      );
+    const initial = await raw(base);
+    const { cache } = await unpack(initial, new Map());
+    const incremental = await raw(next, new Set(cache.keys()));
+    NodeAssert.ok(incremental.length < initial.length);
+    NodeAssert.ok((await raw(base, new Set(cache.keys()))).length < initial.length / 10);
+    const updated = Array.from((await unpack(incremental, cache)).files);
+    NodeAssert.equal(updated.length, 1100);
+    NodeAssert.deepEqual(
+      updated.find((f) => f.path === "file1099")?.bytes,
+      bytes("z".repeat(1024)),
+    );
+    initial[initial.length - 1] = 0;
+    await NodeAssert.rejects(unpack(initial), /hash mismatch/);
     const { files, read } = await openRevision(store, base, [
       [{ path: "dependency", before: null, after: "from sibling" }],
     ]);
@@ -975,8 +1164,6 @@ it("forks a large workspace lazily and resumes the same proposal after reopening
 });
 
 it("routes standalone project tasks and keeps compound commands virtual", async () => {
-  const fs = MemoryFileSystem.create();
-  await fs.mkdir("/workspace");
   const ran: string[] = [];
   const output = { exit_code: 0, stdout: "", stderr: "", truncated: false };
   const host = nativeTests(
@@ -989,10 +1176,9 @@ it("routes standalone project tasks and keeps compound commands virtual", async 
         return output;
       },
     },
-    fs,
     async (command) => {
       ran.push(command);
-      return { output };
+      return { output, target: "test" };
     },
   );
   const signal = new AbortController().signal;

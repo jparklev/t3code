@@ -3,3 +3,6 @@
 !requirements.txt
 !t3-python
 !commands.ts
+!build-envs.sh
+!envs/*/uv.lock
+!envs/*/pyproject.toml

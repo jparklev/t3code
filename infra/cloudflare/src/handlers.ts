@@ -1,7 +1,12 @@
+import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { projectServers } from "./connectors.ts";
+import { disabledTools, makeResources, projectRevisions } from "./resources.ts";
+import type { Env } from "./worker.ts";
 import { proposalKey } from "./proposal.ts";
 import {
   CloudflareWsRpcGroup as group,
+  CloudProjectError,
+  type CloudProjectRevisions,
   DEFAULT_SERVER_SETTINGS,
   OrchestrationV2ThreadLaunchError,
   MessageId,
@@ -87,7 +92,9 @@ export const handlers = (
   instances: readonly string[],
   remote: boolean,
   linked: boolean,
-  connectorConfig?: string,
+  storage: DurableObjectStorage,
+  env: Env,
+  machines: () => Promise<string[]>,
 ) =>
   group.toLayer(
     Effect.gen(function* () {
@@ -98,6 +105,21 @@ export const handlers = (
       const receipts = yield* CommandReceiptStoreV2;
       const turns = yield* Turns;
       const { revision, changed, serial, schedule } = turns;
+      const resources = yield* makeResources(storage, env, turns.peers, machines);
+      const revisions = Effect.fn("CloudProject.revisions")(function* (
+        projectId: ProjectId,
+        restore?: { revision: string; expected: string },
+      ) {
+        if (Option.isNone(yield* projects.get(projectId).pipe(Effect.orDie)))
+          return yield* new CloudProjectError({ message: "Unknown project." });
+        const result = yield* projectRevisions(turns, projectId, restore);
+        if (!("current" in result) || !result.current)
+          return yield* new CloudProjectError({
+            message: result.error ?? "Could not read this project's history.",
+          });
+        const { current, revisions } = result;
+        return { current, revisions } satisfies CloudProjectRevisions;
+      });
       const scheduled = <A, E extends { message: string }>(effect: Effect.Effect<A, E | string>) =>
         effect.pipe(
           serial,
@@ -521,8 +543,15 @@ export const handlers = (
           const thread = threadId ? yield* projections.findThread(threadId) : null;
           if (threadId && (!thread || thread.lineage.relationshipToParent === "subagent"))
             return { skills: [], mcpServers: [] };
-          return yield* projectServers(thread?.projectId ?? projectId ?? "", connectorConfig);
+          const id = thread?.projectId ?? projectId ?? "";
+          return yield* projectServers(id, env.T3_CONNECTORS, disabledTools(storage, id));
         }, Effect.orDie),
+        "cloudProject.resources": ({ projectId }) => resources.read(projectId),
+        "cloudProject.updateResources": ({ projectId, change }) =>
+          resources.apply(projectId, change),
+        "cloudProject.revisions": ({ projectId }) => revisions(projectId),
+        "cloudProject.restoreRevision": ({ projectId, ...restore }) =>
+          revisions(projectId, restore),
         "orchestration.getArchivedShellSnapshot": () =>
           shell("archive").pipe(
             Effect.map(({ snapshot }) => ({ ...snapshot, threads: snapshot.archivedThreads })),

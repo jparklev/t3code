@@ -1,5 +1,9 @@
 FROM node:24-slim AS node
 
+# Locks staged by prepare-env.mjs, if any. Only their installed packages reach an image.
+FROM scratch AS envs
+COPY build-envs.sh env[s] /envs/
+
 # The machine Hand runs this stage alone: docker build --target python
 FROM ghcr.io/astral-sh/uv:0.9.18-trixie-slim AS python
 COPY requirements.txt /tmp/requirements.txt
@@ -7,6 +11,8 @@ RUN UV_PYTHON_INSTALL_DIR=/opt/python/base uv venv --no-cache --managed-python -
   && uv pip install --no-cache --compile-bytecode --require-hashes \
     -p /opt/python/venv -r /tmp/requirements.txt \
   && /opt/python/venv/bin/python -m compileall -q /opt/python/base
+RUN --mount=type=bind,from=envs,source=/envs,target=/envs --mount=type=cache,target=/root/.cache/uv \
+  sh /envs/build-envs.sh
 COPY --chmod=0555 t3-python /opt/python/t3-python
 
 FROM rust:1-slim

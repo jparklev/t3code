@@ -19,6 +19,7 @@ export const environment: ServerConfig["environment"] = {
     connectionProbe: true,
     oneTimeSchedules: true,
     scheduledTaskThreadModes: true,
+    cloudProjectResources: true,
   },
 };
 

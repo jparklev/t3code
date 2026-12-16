@@ -1,9 +1,13 @@
 import { connectors, callConnector } from "./connectors.ts";
+import { disabledTools, projectRevisions, executionDefaults } from "./resources.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
 import { cloud, type Delegation } from "./peerRpc.ts";
 import { Releases } from "./releases.ts";
-import { Machines, type File } from "./machine.ts";
+import { checkoutStream, type NativeJob } from "./checkout.ts";
+
+import { nativeCommand, validTimeout } from "../cloud-test/commands.ts";
+import { Machines, type NativeResult } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
 import { Project, TurnRunner, inference, type Answer, type Progress } from "./project.ts";
 export { Project, TurnRunner };
@@ -68,7 +72,13 @@ export interface Env extends Partial<Hosted> {
   CODEX_RELAY_TOKEN?: string;
 }
 
-const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases, peers: Peers) => {
+const runtime = (
+  storage: DurableObjectStorage,
+  env: Env,
+  releases: Releases,
+  peers: Peers,
+  machines: () => Promise<string[]>,
+) => {
   const instances = Object.keys(inference(env));
   storage.transactionSync(() => {
     if (
@@ -85,7 +95,7 @@ const runtime = (storage: DurableObjectStorage, env: Env, releases: Releases, pe
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, env.T3_CONNECTORS).pipe(
+    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, machines).pipe(
       Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(Layer.merge(Sqlite.layer({ storage }), Digest.layerWebCrypto)),
@@ -106,13 +116,17 @@ export class Environment extends DurableObject<Env> {
     this.releases = new Releases(ctx.storage);
     this.machine = new Machines(ctx.storage, env.HANDS);
     this.peers = new Peers(ctx.storage);
-    this.services = runtime(ctx.storage, env, this.releases, this.peers);
+    this.services = runtime(ctx.storage, env, this.releases, this.peers, () =>
+      this.machine.available(),
+    );
   }
   async connectors(projectId: string) {
-    return connectors(projectId, this.env.T3_CONNECTORS, this.peers);
+    const off = disabledTools(this.storage, projectId);
+    return connectors(projectId, this.env.T3_CONNECTORS, off, this.peers);
   }
   async callConnector(projectId: string, name: string, input: unknown) {
-    return callConnector(projectId, this.env.T3_CONNECTORS, this.peers, name, input);
+    const off = disabledTools(this.storage, projectId);
+    return callConnector(projectId, this.env.T3_CONNECTORS, off, this.peers, name, input);
   }
   async targets() {
     const linked = this.peers.targets().filter((t) => t.environmentId !== cloud.environmentId);
@@ -147,12 +161,28 @@ export class Environment extends DurableObject<Env> {
       Effect.flatMap(Turns, (t) => t.delegate(threadId, runId, callId, input, dependencies)),
     );
   }
-  async nativeTest(command: string, files: File[]) {
-    const result = await this.machine.run(command, files);
-    if ("output" in result || !this.env.CLOUD_TEST) return result;
+  async execution(projectId: string) {
+    return {
+      ...executionDefaults(this.storage, projectId),
+      machines: await this.machine.available(),
+      cloud: !!this.env.CLOUD_TEST,
+    };
+  }
+  async nativeTest(job: NativeJob): Promise<NativeResult> {
+    if (!nativeCommand(job.command) || !validTimeout(job.timeoutSeconds))
+      throw new Error("Invalid project task.");
+    if (job.target !== "cloudflare") {
+      const result = await this.machine.run(job);
+      if ("output" in result || job.target !== "auto" || !this.env.CLOUD_TEST) return result;
+    }
+    if (!this.env.CLOUD_TEST) return { unavailable: "offline" };
     const slot = crypto.getRandomValues(new Uint8Array(1))[0]! % 4;
     const box = this.env.CLOUD_TEST.getByName("test-" + slot);
-    return { output: await box.runTest(command, files) };
+    const stream = await checkoutStream(this.env.REVISIONS, job);
+    return {
+      output: await box.runProject(job.command, job.timeoutSeconds, stream),
+      target: "cloudflare",
+    };
   }
   async progress(threadId: string, runId: string, update: Progress) {
     await this.services.runPromise(
@@ -191,39 +221,53 @@ export class Environment extends DurableObject<Env> {
       return new Response(null, upgrade);
     }
     if (this.env.T3_ADMIN) {
-      const history = path.match(/^\/admin\/projects\/([a-f0-9-]{36})\/revisions$/);
+      const history = path.match(/^\/admin\/projects\/([a-f0-9-]{36})\/(revisions|seed)$/);
       if (history) {
         if (request.headers.get("Authorization") !== "Bearer " + this.env.T3_ADMIN)
           return new Response(null, { status: 401 });
         const projectId = history[1]!;
         if (!this.storage.kv.get("project:" + projectId))
           return new Response(null, { status: 404 });
-        const project = this.env.PROJECT.getByName(projectId);
-        const result = await this.services.runPromise(
-          Effect.flatMap(Turns, ({ serial, changed, active }) =>
-            serial(
-              Effect.gen(function* () {
-                if (request.method === "GET")
-                  return yield* Effect.promise(async () => project.revisions());
-                if (request.method !== "POST" || active(projectId))
-                  return { error: "Restore requires an idle project." };
-                const body = yield* Effect.promise(() =>
-                  request.json<{ revision: string; expected: string }>().catch(() => null),
-                );
-                if (
-                  !body ||
-                  ![body.revision, body.expected].every(
-                    (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v),
-                  )
-                )
-                  return { error: "Invalid revision." };
-                const answer = yield* Effect.promise(async () => project.revisions(body));
-                if (!answer.error) yield* changed;
-                return answer;
-              }),
+        if (history[2] === "seed") {
+          const size = Number(request.headers.get("content-length"));
+          if (request.method !== "POST" || !(size > 0 && size <= 16 * 1024 * 1024))
+            return new Response(null, { status: 413 });
+          const bytes = new Uint8Array(await request.arrayBuffer());
+          const result = await this.services.runPromise(
+            Effect.flatMap(Turns, ({ serial, active, open, changed }) =>
+              serial(
+                Effect.gen(function* () {
+                  if (active(projectId)) return { error: "Project busy." };
+                  const result = yield* Effect.promise(async () =>
+                    (await open(projectId)).seed(bytes).catch(() => ({
+                      error: "Seed requires an empty project and valid checkout.",
+                    })),
+                  );
+                  if (!("error" in result)) yield* changed;
+                  return result;
+                }),
+              ),
             ),
-          ),
-        );
+          );
+          return Response.json(result, { status: "error" in result ? 409 : 200 });
+        }
+        const restoring = request.method !== "GET";
+        const body = restoring
+          ? await request.json<{ revision: string; expected: string }>().catch(() => null)
+          : undefined;
+        const valid =
+          !restoring ||
+          (request.method === "POST" &&
+            [body?.revision, body?.expected].every(
+              (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v),
+            ));
+        const result = valid
+          ? await this.services.runPromise(
+              Effect.flatMap(Turns, (turns) =>
+                projectRevisions(turns, projectId, body ?? undefined),
+              ),
+            )
+          : { error: "Invalid revision." };
         return Response.json(result, {
           status: result.error ? 409 : 200,
           headers: { "Cache-Control": "no-store" },
@@ -239,6 +283,7 @@ export class Environment extends DurableObject<Env> {
           this.finish(thread, id, result),
         );
       }
+      if (path === "/machine/checkout") return this.machine.download(request, this.env.REVISIONS);
       if (path === "/machine") {
         if (
           !this.env.T3_MACHINE ||

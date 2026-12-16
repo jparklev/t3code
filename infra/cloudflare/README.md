@@ -59,7 +59,24 @@ Some turns have none. API-key turns omit reasoning. Tool input and output
 are each clipped to 16,000 characters. Older threads may need one more turn
 on their existing provider before the client enables provider switching.
 
+### Project settings in T3
+
+In T3 web or desktop, open the project's settings and find **Cloud project**.
+Share single threads read-only, turn configured MCP tools on or off, and choose
+the default machine and time limit (30 to 900 seconds) for native commands.
+**File history** lists checkpoints and can restore one.
+
+Worker secrets set the outer limit. The panel can narrow `T3_CONNECTORS` grants
+but cannot add one, and it never receives URLs or headers. It cannot remove
+threads listed in `T3_THREAD_SHARES`. A linked thread can be shared only while its
+machine is online.
+
 ### Project memory and MCP
+
+Use `git log` and `git show` for committed work. The root can search past
+user and assistant messages with `t3_thread_search`. It returns up to 20 literal
+matches with dates and T3 links from this project's active top-level threads,
+including the current conversation. It omits tool traces and shared threads.
 
 Ask a root to use `project_memory` to save, read, list or forget a shared note.
 Each project can hold 100 notes of up to 4,096 characters. Edits check the note
@@ -184,8 +201,9 @@ schedule can initiate up to ten such operations per turn. A cloud turn started
 by another agent cannot start further threads or delegate. Use delegation below
 for isolated proposals that require review.
 
-For optional read-only access to an existing conversation from another project
-or linked machine, set the `T3_THREAD_SHARES` Worker secret. Give the receiving
+For read-only access to a conversation from another project or linked machine,
+share it in the project's settings. To fix a share at deploy time instead, set
+the `T3_THREAD_SHARES` Worker secret. Give the receiving
 project only the specific references it needs. The example shows a cloud thread.
 Use the linked machine's environment ID for an external thread.
 
@@ -249,7 +267,8 @@ Native tests have their own checkout limits.
 
 #### History and restore
 
-Ask the root for `project_history` to see its base and recent revisions. Use the
+Ask the root for `project_history` to see its base and recent revisions. Use
+**File history** in the project's settings or the
 owner CLI for a fresh checkpoint or restore. Supply the project UUID from the
 workspace path. The current digest is marked with an asterisk.
 
@@ -320,7 +339,8 @@ process running on each machine you want in the pool. Each accepts one test at a
 ```sh
 docker pull rust:1-slim
 docker pull node:24-slim
-docker build --target python -t t3-python:3.13-duckdb1.5.2-v2 cloud-test
+node cloud-test/prepare-env.mjs /path/to/trusted/python/project
+docker build --target python -t t3-python:3.13-v3 cloud-test
 pnpm run machine https://YOUR-WORKER.workers.dev my-mac
 ```
 
@@ -334,24 +354,36 @@ list to Python inside the container. For example, run `t3 run standing` with thi
 standing = ["-m", "pytest", "-q", "tests/test_v2_views.py", "tests/test_v2_rebuild.py"]
 ```
 
-The Python profile uses 3.13.11 and a fixed set of hash-pinned wheels in
-[requirements.txt](cloud-test/requirements.txt), including DuckDB 1.5.2 and pytest 9.0.3.
-The runner checks the project's `uv.lock` for Python and version conflicts with
-the image. It does not install missing packages. Imports outside the profile can
-fail. Build this image on each Hand before using the Python commands. Redeploy
-the build service when the profile changes.
+Stage trusted Python projects before building. Each SHA-256 of `uv.lock` selects
+an environment under `/opt/python/envs`. The image build uses Python 3.13.11 and
+`uv sync --frozen --all-groups --all-extras --no-install-local`. The build can
+execute dependency installers. Keep secrets out of manifests. The ignored staging
+directory is local. Repeat staging on other builders. Use `pnpm run deploy:build`
+for the Cloudflare image. Unstaged locks can use the smaller default profile in
+[requirements.txt](cloud-test/requirements.txt) if versions agree. Other imports
+may fail. Jobs cannot install over the network.
 
-There are no host mounts. Cargo runs offline, so dependencies must be vendored
-or unnecessary. The first request sends the virtual checkout, subsequent
-requests send a manifest and changed contents. Reconnecting clears the cache.
-The machine receives project files, so use a machine you trust. The adapter
-omits `.git`, `.env*`, `target` and `node_modules` and rejects symbolic links.
-Keep checkouts under 2 MiB and 1,024 files. Only output and exit status return.
-Tests have 30 seconds. The hosted Worker uses a private Cloudflare Container
-when no Hand can take the job. A test failure is final. Four slots limit
-concurrency, outbound internet is disabled and each container is destroyed
-after its test. A lost response can cause a repeat in the cloud. Linking
-an agent machine does not grant permission to use its Docker daemon.
+Use `execution_targets` to discover the pool. Use `run_project` to choose one
+machine, `cloudflare`, or `auto`, plus 30–900 seconds (project default 300).
+A named target never falls back. Automatic routing tries a Hand first. A lost
+response can repeat an offline job on Cloudflare. Test failures are final.
+Four Cloudflare slots run disposable standard-1 containers. Linking a T3 agent
+does not grant permission to use its Docker daemon.
+
+Each job references an immutable R2 revision plus up to 32 MiB of private edits.
+The Worker streams hashed packs through a one-use ticket to a Hand, or directly
+to the container. The Hand reuses unchanged packs from the last checkout.
+Only output and exit status return. Checkouts allow 128 MiB and 50,000 files,
+excluding Git, symlinks, `.env*`, `target` and `node_modules`. Cargo needs
+vendored dependencies. No host mounts are shared. Trust each Hand with the files.
+
+To populate a new empty cloud project from a trusted local checkout, review
+the paths first. The owner import accepts up to 16 MiB including metadata.
+It imports working files without Git history. For example, from the checkout:
+
+```sh
+git ls-files -z | node /path/to/infra/cloudflare/seed.mjs HTTPS_ORIGIN PROJECT_UUID
+```
 
 ## Run the local T3 web app
 
