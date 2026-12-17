@@ -2,7 +2,7 @@ import { directory, linked, threadInput, signatureOf, isPost } from "./threads.t
 import { threadShares } from "./resources.ts";
 import { proposalEvents } from "./proposal.ts";
 import { childEvents, childTask, type Peers } from "./peers.ts";
-import { cloud, cloudNeon, type Delegation } from "./peerRpc.ts";
+import { cloud, cloudCodex, cloudNeon, type Delegation } from "./peerRpc.ts";
 import { releaseTask, type Releases } from "./releases.ts";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
@@ -596,6 +596,14 @@ const make = Effect.fn("Turns.make")(function* (
         "SELECT r.thread_id,r.run_id,t.project_id FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t USING(thread_id) WHERE r.status='running' AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'",
       )
       .toArray();
+  const cloudTargetFor = (model: string) =>
+    model === cloudCodex.modelSelection.model && instances.includes("codex")
+      ? cloudCodex
+      : model === cloud.modelSelection.model && instances.includes(cloud.modelSelection.instanceId)
+        ? cloud
+        : model === cloudNeon.modelSelection.model && instances.includes("antigravity")
+          ? cloudNeon
+          : undefined;
   const active = (id: string) => running().some((row) => row.project_id === id);
   const pending = () => running().filter((row) => !storage.kv.get("dispatched:" + row.run_id));
   const promoteQueuedEvents = Effect.fn("Turns.promoteQueued")(function* (
@@ -1287,8 +1295,8 @@ const make = Effect.fn("Turns.make")(function* (
         if (name === "t3_thread_wait") return yield* client.follow({ ...input, runId: null });
         return yield* client.conversation(input);
       }
-      if (!own || (target && target.modelSelection.model !== cloud.modelSelection.model))
-        return yield* Effect.fail("Send only to project Opus or Neon threads.");
+      if (!own || (target && !cloudTargetFor(target.modelSelection.model)))
+        return yield* Effect.fail("Send only to supported project threads.");
     }
     const message = yield* projections.getRunMessage(source, runId);
     if (message?.createdBy !== "user")
@@ -1352,11 +1360,12 @@ const make = Effect.fn("Turns.make")(function* (
         const author = { createdBy: "agent", creationSource: "mcp" } as const;
         const threadId = "title" in input ? ThreadId.make(uuid()) : input.threadId;
         const target = "title" in input ? null : yield* projections.findThread(threadId);
+        const launchTarget = "title" in input ? cloudTargetFor(input.model) : undefined;
         if (
           "title" in input
-            ? input.model !== cloud.modelSelection.model
+            ? !launchTarget
             : target?.projectId !== projectId ||
-              target.modelSelection.model !== cloud.modelSelection.model ||
+              !cloudTargetFor(target.modelSelection.model) ||
               target.deletedAt ||
               target.archivedAt
         )
@@ -1383,7 +1392,7 @@ const make = Effect.fn("Turns.make")(function* (
                   threadId,
                   projectId,
                   title: input.title,
-                  modelSelection: cloud.modelSelection,
+                  modelSelection: launchTarget!.modelSelection,
                   runtimeMode: "full-access",
                   interactionMode: "default",
                   branch: null,
@@ -1463,13 +1472,7 @@ const make = Effect.fn("Turns.make")(function* (
     const project = env.PROJECT.getByName(thread.projectId);
     if (previous?.completedAt) return { status: previous.status, result: previous.result };
     if (input.machine === cloud.environmentId) {
-      const cloudTarget =
-        input.model === cloud.modelSelection.model && (env.T3_OPUS || env.T3_CLAUDE_PLAN)
-          ? cloud
-          : input.model === cloudNeon.modelSelection.model &&
-              (env.T3_NEON || env.T3_ANTIGRAVITY_PLAN)
-            ? cloudNeon
-            : undefined;
+      const cloudTarget = cloudTargetFor(input.model);
       if (!cloudTarget) return { error: `Cloud ${input.model} is unavailable.` };
       const childId = previous?.childThreadId ?? ThreadId.make(uuid());
       const now = yield* DateTime.now;

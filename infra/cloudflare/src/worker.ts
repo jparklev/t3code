@@ -3,7 +3,7 @@ import { disabledTools, projectRevisions, executionDefaults, inventory } from ".
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
 import { readHome } from "./instructions.ts";
-import { cloud, cloudNeon, type Delegation } from "./peerRpc.ts";
+import { cloud, cloudCodex, cloudNeon, type Delegation } from "./peerRpc.ts";
 import { FeedbackStore, type FeedbackReport } from "./feedback.ts";
 import { Releases } from "./releases.ts";
 
@@ -298,6 +298,11 @@ export class Environment extends DurableObject<Env> {
   async targets() {
     const linked = this.peers.targets().filter((t) => t.environmentId !== cloud.environmentId);
     const local = [
+      ...(this.env.T3_ADMIN ||
+      (this.env.CODEX_RELAY_PORT && this.env.CODEX_RELAY_TOKEN) ||
+      this.env.OPENAI_API_KEY
+        ? [cloudCodex]
+        : []),
       ...(this.env.T3_OPUS || (this.env.T3_ADMIN && this.env.T3_CLAUDE_PLAN === "1")
         ? [cloud]
         : []),

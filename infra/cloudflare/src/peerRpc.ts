@@ -12,7 +12,12 @@ import {
 import * as Schema from "effect/Schema";
 import { Rpc, RpcGroup } from "effect/rpc";
 
-export const modelIds = ["claude-opus-5-5", "gemini-4-neon", "gemini-4-neon-high"] as const;
+export const modelIds = [
+  "gpt-6.3-astra",
+  "claude-opus-5-5",
+  "gemini-4-neon",
+  "gemini-4-neon-high",
+] as const;
 export const Target = Schema.Struct({
   environmentId: EnvironmentId,
   label: Schema.String,
@@ -21,6 +26,13 @@ export const Target = Schema.Struct({
   modelSelection: ModelSelection,
 });
 export type Target = typeof Target.Type;
+export const cloudCodex: Target = {
+  environmentId: EnvironmentId.make("cloudflare"),
+  label: "Cloudflare · Nanocode",
+  driver: ProviderDriverKind.make("codex"),
+  modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+  projectFiles: true,
+};
 export const cloud: Target = {
   environmentId: EnvironmentId.make("cloudflare"),
   label: "Cloudflare · Nanocode",

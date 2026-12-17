@@ -873,7 +873,7 @@ it.live(
           5,
           "t3_thread_send",
           { ...peer, clientRequestId: "follow", message: "hi" },
-          "Send only to project Opus",
+          "Send only to supported project threads.",
         ],
       ] as const) {
         respond(
@@ -902,7 +902,7 @@ it.live(
       const shared = { environmentId: EnvironmentId.make("cloudflare"), threadId: foreign.id };
       for (const [n, type, name, expected] of [
         [6, "share-thread", "t3_thread_read", "hello"],
-        [7, "share-thread", "t3_thread_send", "Send only to project Opus"],
+        [7, "share-thread", "t3_thread_send", "Send only to supported project threads."],
         [8, "unshare-thread", "t3_thread_read", "unavailable in this project"],
       ] as const) {
         yield* client["cloudProject.updateResources"]({

@@ -65,7 +65,7 @@ export function threadTools(targets: readonly Target[]): Contracts.HostTool[] {
             JSON.stringify(destinations),
           t3_thread_send:
             post +
-            "Send a follow-up to an idle Opus or Neon thread in this project. Shared references are read-only.",
+            "Send a follow-up to an idle thread in this project. Shared references are read-only.",
         }
       : {}),
   };
