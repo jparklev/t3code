@@ -12,10 +12,9 @@ import {
 } from "@t3tools/shared/htmlRender";
 import { T, useGT } from "gt-react";
 import { BarChart3Icon, ExternalLinkIcon, RefreshCwIcon } from "lucide-react";
-import { useState } from "react";
+import { type MouseEvent, useState } from "react";
 
 import { resolveAssetUrl } from "~/assets/assetUrls";
-import { cn } from "~/lib/utils";
 import { readLocalApi } from "~/localApi";
 import { assetEnvironment } from "~/state/assets";
 import { cloudProjectEnvironment } from "~/state/cloudProject";
@@ -30,10 +29,7 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { toastManager } from "../ui/toast";
 import { HtmlRenderDialog } from "./HtmlRenderDialog";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
-import {
-  THREAD_DETAILS_PANEL_ICON_CLASS,
-  THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
-} from "./threadDetailsPanelStyles";
+import { THREAD_DETAILS_PANEL_ICON_CLASS } from "./threadDetailsPanelStyles";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 
 function ThreadArtifactsPanelBody(props: {
@@ -141,6 +137,16 @@ function ThreadArtifactsPanelBody(props: {
     await openExternalHref(new URL(url, window.location.href).href);
   };
 
+  const handleRowClick = (artifact: CloudProjectArtifact, event: MouseEvent<HTMLElement>) => {
+    if (event.button > 1) return;
+    if (event.metaKey || event.ctrlKey || event.button === 1) {
+      event.preventDefault();
+      void openExternal(artifact);
+      return;
+    }
+    void openDialog(artifact);
+  };
+
   return (
     <>
       <ThreadDetailsSection
@@ -157,7 +163,7 @@ function ThreadArtifactsPanelBody(props: {
                 aria-label={gt`Refresh artifacts`}
                 onClick={() => query.refresh()}
               >
-                <RefreshCwIcon className="size-3.5" />
+                <RefreshCwIcon className="size-3" />
               </ThreadDetailsControl>
             }
             label={
@@ -168,53 +174,54 @@ function ThreadArtifactsPanelBody(props: {
           />
         }
       >
-        <ul className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0">
+        <ul className="m-0 max-h-[11rem] list-none overflow-y-auto p-0">
           {artifacts.map((artifact) => (
-            <li
-              key={artifact.artifactId}
-              className={cn(
-                "group flex items-center rounded-lg py-1",
-                THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
-              )}
-            >
-              <button
-                type="button"
+            <li key={artifact.artifactId} className="group relative flex items-center rounded-lg">
+              <ThreadDetailsControl
+                size="sm"
+                variant="ghost"
+                part="row"
                 disabled={busyId !== null}
-                onClick={() => void openDialog(artifact)}
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-0.5 text-left transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+                title={artifact.title}
+                onClick={(event) => handleRowClick(artifact, event)}
+                onAuxClick={(event) => handleRowClick(artifact, event)}
               >
                 <BarChart3Icon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
-                <div className="min-w-0 flex-1">
-                  <span
-                    className="block truncate text-sm font-medium text-foreground/80 group-hover:text-foreground"
-                    dir={textDirection(artifact.title)}
-                  >
-                    {artifact.title}
+                <span
+                  className={
+                    artifact.hasQueries ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1 truncate pe-6"
+                  }
+                  dir={textDirection(artifact.title)}
+                >
+                  {artifact.title}
+                </span>
+                {artifact.hasQueries ? (
+                  <span className="shrink-0 text-2xs font-normal text-muted-foreground transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
+                    <T>Live</T>
                   </span>
-                  <p className="truncate text-2xs text-muted-foreground">
-                    {artifact.hasQueries ? <T>Live</T> : <T>Static</T>}
-                  </p>
-                </div>
-              </button>
-              <SharedTooltipTrigger
-                render={
-                  <ThreadDetailsControl
-                    size="icon-xs"
-                    variant="ghost"
-                    part="icon"
-                    aria-label={gt`Open ${{ title: artifact.title }} in browser`}
-                    disabled={busyId !== null}
-                    onClick={() => void openExternal(artifact)}
-                  >
-                    <ExternalLinkIcon className="size-3.5" />
-                  </ThreadDetailsControl>
-                }
-                label={
-                  <>
-                    <T>Open in browser</T>
-                  </>
-                }
-              />
+                ) : null}
+              </ThreadDetailsControl>
+              <div className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+                <SharedTooltipTrigger
+                  render={
+                    <ThreadDetailsControl
+                      size="icon-xs"
+                      variant="ghost"
+                      part="icon"
+                      aria-label={gt`Open ${{ title: artifact.title }} in browser`}
+                      disabled={busyId !== null}
+                      onClick={() => void openExternal(artifact)}
+                    >
+                      <ExternalLinkIcon className="size-3.5" />
+                    </ThreadDetailsControl>
+                  }
+                  label={
+                    <>
+                      <T>Open in browser</T>
+                    </>
+                  }
+                />
+              </div>
             </li>
           ))}
         </ul>
