@@ -257,17 +257,27 @@ export async function runAgent(input: {
     published: publish,
   });
   let controlTimer: ReturnType<typeof setInterval> | undefined;
+  let syncingControl = false;
+  const pendingSteers: { id: string; text: string }[] = [];
   const syncControl = async () => {
-    if (!input.pollControl || stop.signal.aborted) return;
-    const ctrl = await input.pollControl().catch(() => null);
-    if (!ctrl) return;
-    if (ctrl.cancelled) {
-      stop.abort();
-      await runtime.cancel(input.session, input.requestId, {}).catch(() => {});
-      return;
-    }
-    for (const s of ctrl.steers) {
-      await runtime.steer(s.id, s.text, input.requestId).catch(() => {});
+    if (!input.pollControl || stop.signal.aborted || syncingControl) return;
+    syncingControl = true;
+    try {
+      const ctrl = await input.pollControl().catch(() => null);
+      if (ctrl?.cancelled) {
+        stop.abort();
+        await runtime.cancel(input.session, input.requestId, {}).catch(() => {});
+        return;
+      }
+      if (ctrl?.steers.length) pendingSteers.push(...ctrl.steers);
+      while (pendingSteers.length && !stop.signal.aborted) {
+        const next = pendingSteers[0]!;
+        const applied = await runtime.steer(next.id, next.text, input.requestId).catch(() => false);
+        if (!applied) break;
+        pendingSteers.shift();
+      }
+    } finally {
+      syncingControl = false;
     }
   };
   try {
@@ -346,10 +356,6 @@ export async function runAgent(input: {
     );
     if (thinking) await runtime.setThinking(thinking);
     void input.progress({ type: "ready" }).catch(() => {});
-    if (input.pollControl) {
-      // oxlint-disable-next-line effecttsgo/global-timers -- Poll DO stop/steer control channel while driving a turn.
-      controlTimer = setInterval(() => void syncControl(), 1000);
-    }
     const submitted = await runtime.submit(input.session, {
       request_id: input.requestId,
       prompt:
@@ -360,6 +366,12 @@ export async function runAgent(input: {
     });
     if (submitted.submitted !== "accepted" && submitted.submitted !== "existing")
       throw new Error("Nanocode rejected the turn");
+    if (input.pollControl) {
+      await syncControl();
+      if (stop.signal.aborted) return null;
+      // oxlint-disable-next-line effecttsgo/global-timers -- Poll DO stop/steer control channel while driving a turn.
+      controlTimer = setInterval(() => void syncControl(), 750);
+    }
     let cleanedStale = false;
     let finishedReport: { status?: string; ok?: unknown } | undefined;
     for (let first = true; !stop.signal.aborted; first = false) {

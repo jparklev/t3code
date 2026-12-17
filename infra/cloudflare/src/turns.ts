@@ -654,8 +654,8 @@ const make = Effect.fn("Turns.make")(function* (
         queueHeld: false,
       },
     });
-    yield* Effect.promise(() => storage.setAlarm(DateTime.toEpochMillis(now)));
-    kick?.();
+    // Arm crash-recovery fallback; callers invoke kick() right after committing events.
+    yield* Effect.promise(() => storage.setAlarm(DateTime.toEpochMillis(now) + (kick ? 5_000 : 0)));
     return events;
   });
   const dispatch = Effect.fn("Turns.dispatch")(function* (
@@ -786,8 +786,11 @@ const make = Effect.fn("Turns.make")(function* (
           updatedAt: now,
         },
       });
-    // Arm before accepting work. The alarm takes the same permit before looking up the run.
-    if (!queueBehind) yield* Effect.promise(() => storage.setAlarm(DateTime.toEpochMillis(now)));
+    // Arm crash-recovery fallback before accepting work; kick() launches immediately after commit.
+    if (!queueBehind)
+      yield* Effect.promise(() =>
+        storage.setAlarm(DateTime.toEpochMillis(now) + (kick ? 5_000 : 0)),
+      );
     const { receipt } = yield* sink.commitCommand({
       threadId,
       commandId,
@@ -886,7 +889,9 @@ const make = Effect.fn("Turns.make")(function* (
         if (!task.completedAt) yield* stop(task).pipe(Effect.ignore);
       }
     }
+    const promoted = events.some((e) => e.type === "run.updated" && e.payload.status === "running");
     yield* changed;
+    if (promoted) kick?.();
     return { sequence: receipt.resultSequence };
   });
   const queueControl = Effect.fn("Turns.queueControl")(function* (cmd: QueueCmd) {
@@ -992,7 +997,9 @@ const make = Effect.fn("Turns.make")(function* (
           steerTarget.text,
         ),
       ).pipe(Effect.ignore);
+    const promoted = events.some((e) => e.type === "run.updated" && e.payload.status === "running");
     yield* changed;
+    if (promoted) kick?.();
     return { sequence: receipt.resultSequence };
   });
   const schedule = yield* makeSchedule(storage, instances, {
@@ -1225,6 +1232,14 @@ const make = Effect.fn("Turns.make")(function* (
             db.withTransaction,
             Effect.andThen(schedule.arm),
             Effect.andThen(changed),
+            Effect.andThen(
+              Effect.sync(() => {
+                if (
+                  nextQueued.some((e) => e.type === "run.updated" && e.payload.status === "running")
+                )
+                  kick?.();
+              }),
+            ),
           );
       }),
     );

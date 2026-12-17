@@ -6,7 +6,7 @@ import type {
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { AgentRuntime, Contracts, Remote } from "nanocode-ts";
-import type { HandRelay } from "./worker.ts";
+import type { HandRelay } from "./relay.ts";
 
 export type Hand = { name: string; status: "online" | "busy" | "offline" };
 
@@ -61,9 +61,16 @@ export class Machines {
     return Promise.all(
       this.names().map(async (name) => {
         const relay = this.relays.getByName(name);
+        if (typeof relay.peek === "function") {
+          const { alive, busy } = await relay.peek(15_000, 800).catch(() => ({
+            alive: false,
+            busy: false,
+          }));
+          return { name, status: !alive ? "offline" : busy ? "busy" : "online" } as const;
+        }
         const alive =
           typeof relay.probe === "function"
-            ? await relay.probe(1500).catch(() => false)
+            ? await relay.probe(800).catch(() => false)
             : (await relay.status()).hands.length > 0;
         return { name, status: alive ? ("online" as const) : ("offline" as const) };
       }),
@@ -247,21 +254,6 @@ export async function createLocalHand(
 }
 
 const DEFAULT_RECONNECT_DELAYS_MS = [300, 600, 1000, 1500, 2000, 2000, 2000, 2000] as const;
-const DEFAULT_BUSY_WAIT_MS = [200, 400, 600, 1000, 1500, 2000] as const;
-
-async function waitForIdleBrain(
-  relay: ReturnType<DurableObjectNamespace<HandRelay>["getByName"]>,
-  waitsMs: readonly number[],
-  shouldStop: () => boolean,
-) {
-  if (typeof relay.status !== "function") return;
-  for (const delayMs of waitsMs) {
-    if (shouldStop()) return;
-    const status = await relay.status().catch(() => null);
-    if (!status || status.brains === 0) return;
-    if (delayMs > 0) await Effect.runPromise(Effect.sleep(`${delayMs} millis`));
-  }
-}
 
 async function dialBrain(
   relay: ReturnType<DurableObjectNamespace<HandRelay>["getByName"]>,
@@ -344,11 +336,10 @@ export async function connectHands(
   relays: DurableObjectNamespace<HandRelay>,
   names: readonly string[],
   extras: Readonly<Record<string, HandExecutor>> = {},
-  options?: { retryDelaysMs?: readonly number[]; busyWaitMs?: readonly number[] },
+  options?: { retryDelaysMs?: readonly number[] },
 ): Promise<AttachedHands> {
   const executors = new Map<string, HandExecutor>(Object.entries(extras));
   const retryDelays = options?.retryDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS;
-  const busyWaits = options?.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS;
   await Promise.all(
     names.map(async (name) => {
       const relay = relays.getByName(name);
@@ -452,7 +443,6 @@ export async function connectHands(
         };
         const ensureLive = () =>
           (live ??= (async () => {
-            await waitForIdleBrain(relay, busyWaits, () => disposed);
             if (disposed) throw new Contracts.RemoteRefusalError("hand disposed");
             const first = await dialBrain(relay, 2500);
             if (disposed) {

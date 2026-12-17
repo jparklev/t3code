@@ -11,7 +11,7 @@ import { projectTools, memory } from "./memory.ts";
 import { execute, interrupted, type Assignment, type ChildResult } from "./child.ts";
 import { openRevision, publish } from "./revisions.ts";
 import { applyEdits, changes, proposalKey, validate, type Edit } from "./proposal.ts";
-import { cloud, type Files, type Replacements } from "./peerRpc.ts";
+import { cloud, type Files, type Replacements, type Target } from "./peerRpc.ts";
 import boardModule from "nanocode-ts/nanocode_board.wasm";
 import nanocode from "nanocode-ts/nanocode_wasm.wasm";
 import { coordinate, delegation as makeDelegation } from "./delegate.ts";
@@ -27,7 +27,7 @@ import { runAgent, type Inference } from "./agent.ts";
 import { codexSocket, planModel, type Hosted } from "./hosted.ts";
 import { execution } from "./execution.ts";
 import { connectHands, createLocalHand, type HandExecutor } from "./machine.ts";
-import { discoverProjectSkills, resolveInstructions } from "./instructions.ts";
+import { discoverProjectSkills, resolveInstructions, type HomeBundle } from "./instructions.ts";
 import { createShell } from "./shell.ts";
 import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
@@ -731,24 +731,23 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         })()
       : Promise.resolve(undefined);
 
-    // Overlap Hand WebSocket handshakes with snapshot, fork, and shell setup.
-    const handsPromise = Promise.all([
-      host.onlineHands().catch(() => [] as string[]),
-      cloudHandPromise,
-    ]).then(([onlineHands, cloudHand]) => {
-      const extraHands: Record<string, HandExecutor> = cloudHand ? { cloudflare: cloudHand } : {};
-      return onlineHands.length || Object.keys(extraHands).length
-        ? connectHands(this.env.HANDS, onlineHands, extraHands)
-        : undefined;
-    });
-
-    // Stage 1: fetch base revision, home, targets, and connectors in parallel with Hand connection.
-    const [base, home, targets, remote] = await Promise.all([
+    // Stage 1: fetch base revision, home, targets, connectors, and online Hands in 2 parallel RPCs.
+    const [base, bootJson, cloudHand] = await Promise.all([
       project.begin(job.requestId, job.threadId),
-      host.home(),
-      needTargets ? host.targets() : Promise.resolve([]),
-      needConnectors ? host.connectors(projectId) : Promise.resolve([] as Contracts.HostTool[]),
+      host.turnBootstrap(projectId, needTargets, needConnectors),
+      cloudHandPromise,
     ]);
+    const { home, targets, remote, onlineHands } = JSON.parse(bootJson) as {
+      onlineHands: string[];
+      home: HomeBundle;
+      targets: Target[];
+      remote: Contracts.HostTool[];
+    };
+    const extraHands: Record<string, HandExecutor> = cloudHand ? { cloudflare: cloudHand } : {};
+    const handsPromise =
+      onlineHands.length || Object.keys(extraHands).length
+        ? connectHands(this.env.HANDS, onlineHands, extraHands)
+        : Promise.resolve(undefined);
     baseRevision = base.revision;
 
     // Stage 2: open snapshot and git revisions in parallel.
@@ -777,7 +776,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     ]);
     const computeHint = [
       hands && hands.attached.length > 1
-        ? "Compute routing: local WASM has no network or native binaries (use it for reading, editing, git, and quick scripts); prefer personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, headless /usr/bin/google-chrome on lab-1) and network/RPC work; use hand 'cloudflare' as fallback when personal Hands are offline or for isolated container runs."
+        ? "Compute routing: local WASM has no network or native binaries (use it for reading, editing, git, and quick scripts); prefer personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, ~/.local/bin/agent-browser --executable-path /usr/bin/google-chrome on lab-1) and network/RPC work; use hand 'cloudflare' as fallback when personal Hands are offline or for isolated container runs."
         : "",
       "Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional queries) to render interactive visuals inline.",
     ]

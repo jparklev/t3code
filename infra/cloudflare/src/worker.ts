@@ -1,90 +1,18 @@
+import type { Contracts } from "nanocode-ts";
 import { connectors, callConnector } from "./connectors.ts";
 import { disabledTools, projectRevisions, executionDefaults, inventory } from "./resources.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
 import { readHome } from "./instructions.ts";
-import { cloud, cloudCodex, cloudNeon, type Delegation } from "./peerRpc.ts";
+import { cloud, cloudCodex, cloudNeon, type Delegation, type Target } from "./peerRpc.ts";
 import { FeedbackStore, type FeedbackReport } from "./feedback.ts";
 import { Releases } from "./releases.ts";
 
-import * as DateTime from "effect/DateTime";
 import { Machines, type Hand } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
-import { HandRelay as BaseHandRelay } from "nanocode-ts/cloudflare";
+import { HandRelay } from "./relay.ts";
 import { Project, TurnRunner, inference, type Answer, type Progress } from "./project.ts";
-export { Project, TurnRunner };
-
-export class HandRelay extends BaseHandRelay {
-  private readonly probes = new Map<PeerSocket, Set<() => void>>();
-  private lastAliveAt = 0;
-
-  private nowMs() {
-    return DateTime.toEpochMillis(DateTime.nowUnsafe());
-  }
-
-  override async fetch(request: globalThis.Request): Promise<globalThis.Response> {
-    const query = new URL(request.url).searchParams;
-    if (
-      query.get("role") !== "brain" &&
-      request.headers.get("upgrade")?.toLowerCase() === "websocket"
-    ) {
-      await this.ctx.storage.put("probeable", query.get("probe") === "1");
-      this.lastAliveAt = 0;
-    }
-    return super.fetch(request);
-  }
-
-  override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const ws = socket as unknown as PeerSocket;
-    if (this.ctx.getTags(ws)[0] === "hand" && message === "pong") {
-      const waiters = this.probes.get(ws);
-      if (waiters) {
-        this.probes.delete(ws);
-        for (const done of waiters) done();
-      }
-      return;
-    }
-    return super.webSocketMessage(socket, message);
-  }
-
-  async probe(timeoutMs = 1500, maxAgeMs = 15_000): Promise<boolean> {
-    const hand = this.ctx
-      .getWebSockets("hand")
-      .find((socket) => socket.readyState === WebSocket.OPEN);
-    if (!hand) return false;
-    if (maxAgeMs > 0 && this.nowMs() - this.lastAliveAt < maxAgeMs) return true;
-    if (!(await this.ctx.storage.get<boolean>("probeable"))) return true;
-    const alive = await new Promise<boolean>((resolve) => {
-      let settled = false;
-      const finish = (ok: boolean) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        const set = this.probes.get(hand);
-        set?.delete(onPong);
-        if (set?.size === 0) this.probes.delete(hand);
-        resolve(ok);
-      };
-      const onPong = () => finish(true);
-      // oxlint-disable-next-line effecttsgo/global-timers -- Bound dead-hand WebSocket liveness probe.
-      const timer = setTimeout(() => finish(false), timeoutMs);
-      let set = this.probes.get(hand);
-      if (!set) {
-        set = new Set();
-        this.probes.set(hand, set);
-      }
-      set.add(onPong);
-      try {
-        hand.send("ping");
-      } catch {
-        finish(false);
-      }
-    });
-    if (alive) this.lastAliveAt = this.nowMs();
-    else await this.disconnectHand("hand did not answer liveness probe");
-    return alive;
-  }
-}
+export { HandRelay, Project, TurnRunner };
 import type {
   DurableObjectState,
   WebSocket as PeerSocket,
@@ -93,6 +21,7 @@ import type {
   Request,
 } from "@cloudflare/workers-types";
 import * as Sqlite from "@effect/sql-sqlite-do/SqliteClient";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -356,6 +285,23 @@ export class Environment extends DurableObject<Env> {
   async onlineHands() {
     return this.machine.onlineNames();
   }
+  async turnBootstrap(
+    projectId: string,
+    needTargets: boolean,
+    needConnectors: boolean,
+  ): Promise<string> {
+    const [onlineHands, targets, remote] = await Promise.all([
+      this.machine.onlineNames().catch((): string[] => []),
+      needTargets ? this.targets() : Promise.resolve<Target[]>([]),
+      needConnectors ? this.connectors(projectId) : Promise.resolve<Contracts.HostTool[]>([]),
+    ]);
+    return JSON.stringify({
+      onlineHands,
+      home: readHome(this.storage),
+      targets,
+      remote,
+    });
+  }
   async submitFeedback(report: Omit<FeedbackReport, "id" | "created_at">) {
     return this.feedback.submit(report);
   }
@@ -591,12 +537,52 @@ export class Environment extends DurableObject<Env> {
   }
 }
 
+const FRONTEND_KEY = "v1/frontend/bundle.tar.gz";
+
+async function handleFrontendBundle(request: Request, env: Env) {
+  const auth = request.headers.get("Authorization") ?? "";
+  const isAdmin =
+    (env.T3_ADMIN && auth === "Bearer " + env.T3_ADMIN) ||
+    (env.T3_RELEASE && auth === "Bearer " + env.T3_RELEASE);
+  const isMachine = env.T3_MACHINE && auth === "Bearer " + env.T3_MACHINE;
+  if (request.method === "PUT") {
+    if (!isAdmin) return new Response(null, { status: 401 });
+    if (!request.body) return new Response("Missing bundle body.", { status: 400 });
+    const sha = (request.headers.get("x-bundle-sha") ?? "").slice(0, 128);
+    await env.REVISIONS.put(FRONTEND_KEY, request.body, {
+      httpMetadata: { contentType: "application/gzip" },
+      customMetadata: { sha, updatedAt: DateTime.formatIso(DateTime.nowUnsafe()) },
+    });
+    return Response.json({ ok: true, sha });
+  }
+  if (request.method !== "GET" && request.method !== "HEAD")
+    return new Response(null, { status: 405 });
+  if (!isAdmin && !isMachine) return new Response(null, { status: 401 });
+  const head = await env.REVISIONS.head(FRONTEND_KEY);
+  if (!head) return new Response(null, { status: 404 });
+  const sha = head.customMetadata?.sha || head.etag;
+  const etag = `"${sha}"`;
+  const headers = {
+    "content-type": "application/gzip",
+    "cache-control": "no-store",
+    etag,
+    "x-bundle-sha": sha,
+  };
+  if (request.headers.get("if-none-match") === etag)
+    return new Response(null, { status: 304, headers });
+  if (request.method === "HEAD") return new Response(null, { status: 200, headers });
+  const obj = await env.REVISIONS.get(FRONTEND_KEY);
+  if (!obj) return new Response(null, { status: 404 });
+  return new Response(obj.body, { status: 200, headers });
+}
+
 export default {
   async fetch(request: Request, env: Env) {
     const path = new URL(request.url).pathname;
     // The stock web client sends trace batches even with tracing disabled. Discard locally.
     if (path === "/api/observability/v1/traces" && request.method === "POST")
       return new Response(null, { status: 204 });
+    if (path === "/machine/frontend" && env.T3_ADMIN) return handleFrontendBundle(request, env);
     if (env.T3_ADMIN) {
       const cors = {
         "Access-Control-Allow-Origin": "*",

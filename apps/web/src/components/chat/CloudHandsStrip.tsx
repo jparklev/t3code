@@ -132,6 +132,7 @@ const CloudHandsStripBody = memo(function CloudHandsStripBody({
   const toggle = (key: string) => setPinned((prev) => (prev === key ? null : key));
   const targetRow = (t: CloudProjectTarget, focusKey: string | null) => {
     const online = t.status !== "offline";
+    const busy = t.status === "busy";
     return (
       <LedgerRow
         key={`${t.kind}:${t.id}`}
@@ -144,8 +145,8 @@ const CloudHandsStripBody = memo(function CloudHandsStripBody({
             : t.kind === "container"
               ? gt`Isolated container`
               : t.kind === "agent"
-                ? gt`Linked agent`
-                : gt`Hand`
+                ? gt`Remote T3 agent`
+                : gt`Shell & files`
         }
         muted={!online}
         pressed={focusKey !== null ? pinned === focusKey : undefined}
@@ -156,10 +157,10 @@ const CloudHandsStripBody = memo(function CloudHandsStripBody({
               aria-hidden
               className={cn(
                 "size-1.5 rounded-full",
-                online ? "bg-success/80" : "bg-muted-foreground/30",
+                busy ? "bg-warning" : online ? "bg-success/80" : "bg-muted-foreground/30",
               )}
             />
-            {online ? <T>Online</T> : <T>Offline</T>}
+            {busy ? <T>Busy</T> : online ? <T>Online</T> : <T>Offline</T>}
           </span>
         }
       />

@@ -2,7 +2,7 @@ import type { DurableObjectNamespace } from "@cloudflare/workers-types";
 import { Remote } from "nanocode-ts";
 import { describe, expect, it } from "vite-plus/test";
 import { connectHands } from "./machine.ts";
-import type { HandRelay } from "./worker.ts";
+import type { HandRelay } from "./relay.ts";
 
 class MockWebSocket extends EventTarget {
   readyState = 1;
@@ -238,15 +238,14 @@ describe("connectHands mid-turn reconnect", () => {
     await workerA.remote.dispose();
   });
 
-  it("waits politely when another brain holds the hand before dialing", async () => {
+  it("dials lazily on first remote_send so concurrent brains share the multiplexed relay", async () => {
     const catalog = JSON.stringify({
       type: "catalog",
       name: "lab-1",
       runtime_id: "rt-1",
       definitions: [],
     });
-    let activeBrain: MockWebSocket | undefined;
-    let evicted = 0;
+    const sockets: MockWebSocket[] = [];
 
     const relays = {
       getByName: () => ({
@@ -254,17 +253,10 @@ describe("connectHands mid-turn reconnect", () => {
           return catalog;
         },
         async fetch() {
-          if (activeBrain && activeBrain.readyState === 1) {
-            evicted++;
-            activeBrain.close();
-          }
           const enc = new Remote.WireEncoder();
           const sock = new MockWebSocket(() => sock.emitBinary(enc.encodeOne(catalog)));
-          activeBrain = sock;
+          sockets.push(sock);
           return { webSocket: sock };
-        },
-        async status() {
-          return { brains: activeBrain && activeBrain.readyState === 1 ? 1 : 0, hands: ["lab-1"] };
         },
         async probe() {
           return true;
@@ -272,32 +264,35 @@ describe("connectHands mid-turn reconnect", () => {
       }),
     } as unknown as DurableObjectNamespace<HandRelay>;
 
-    const workerA = await connectHands(relays, ["lab-1"], {}, { busyWaitMs: [5, 5, 5] });
-    await workerA.remote.execute(
-      {
-        op: "remote_send",
-        connection: "lab-1",
-        frames: ['{"type":"call","id":"a"}'],
-        refused: [],
-      } as never,
-      1,
-    );
+    const workerA = await connectHands(relays, ["lab-1"]);
+    const workerC = await connectHands(relays, ["lab-1"]);
+    expect(sockets).toHaveLength(0);
 
-    const workerC = await connectHands(relays, ["lab-1"], {}, { busyWaitMs: [10, 10, 10, 10] });
-    const sendC = workerC.remote.execute(
-      {
-        op: "remote_send",
-        connection: "lab-1",
-        frames: ['{"type":"call","id":"c"}'],
-        refused: [],
-      } as never,
-      1,
-    );
+    await Promise.all([
+      workerA.remote.execute(
+        {
+          op: "remote_send",
+          connection: "lab-1",
+          frames: ['{"type":"request","id":1,"cmd":"a"}'],
+          refused: [],
+        } as never,
+        1,
+      ),
+      workerC.remote.execute(
+        {
+          op: "remote_send",
+          connection: "lab-1",
+          frames: ['{"type":"request","id":1,"cmd":"c"}'],
+          refused: [],
+        } as never,
+        1,
+      ),
+    ]);
 
-    // Worker A finishes and releases its brain before Worker C's courtesy wait ends.
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0]!.readyState).toBe(1);
+    expect(sockets[1]!.readyState).toBe(1);
     await workerA.remote.dispose();
-    await expect(sendC).resolves.toBeNull();
-    expect(evicted).toBe(0);
     await workerC.remote.dispose();
   });
 });
