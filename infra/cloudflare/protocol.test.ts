@@ -995,6 +995,7 @@ it.live("keeps project shares, grants, run defaults and file history across rest
     const client = yield* connect((yield* start).port, token);
     const saved = yield* client["cloudProject.resources"]({ projectId });
     NodeAssert.deepEqual(saved, {
+      artifacts: [],
       threadShares: [
         { environmentId: "cloudflare", threadId, title: "Source thread", managed: false },
       ],

@@ -29,23 +29,20 @@ export class HandRelay extends BaseHandRelay {
       request.headers.get("upgrade")?.toLowerCase() === "websocket"
     ) {
       await this.ctx.storage.put("probeable", query.get("probe") === "1");
-      this.lastAliveAt = this.nowMs();
+      this.lastAliveAt = 0;
     }
     return super.fetch(request);
   }
 
   override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const ws = socket as unknown as PeerSocket;
-    if (this.ctx.getTags(ws)[0] === "hand") {
-      this.lastAliveAt = this.nowMs();
-      if (message === "pong") {
-        const waiters = this.probes.get(ws);
-        if (waiters) {
-          this.probes.delete(ws);
-          for (const done of waiters) done();
-        }
-        return;
+    if (this.ctx.getTags(ws)[0] === "hand" && message === "pong") {
+      const waiters = this.probes.get(ws);
+      if (waiters) {
+        this.probes.delete(ws);
+        for (const done of waiters) done();
       }
+      return;
     }
     return super.webSocketMessage(socket, message);
   }
