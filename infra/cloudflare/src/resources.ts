@@ -8,6 +8,7 @@ import {
   type CloudProjectResources,
   type CloudProjectTarget,
   type ProjectId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -186,7 +187,10 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
       })),
       execution,
       targets,
-      artifacts,
+      artifacts: artifacts.map(({ threadId, ...rest }) => ({
+        ...rest,
+        ...(threadId ? { threadId: ThreadId.make(threadId) } : {}),
+      })),
     } satisfies CloudProjectResources;
   });
   const read = (projectId: ProjectId) => peers.refresh().pipe(Effect.andThen(snapshot(projectId)));

@@ -233,23 +233,34 @@ describe("cloudflare live artifacts", () => {
 
   it("re-syncs after container sleep, fails on sync error, locks per project, rejects truncated output, and lists artifacts", async () => {
     const bucket = memoryBucket();
-    const first = (await publishArtifact(bucket, PROJECT_ID, {
-      title: "First Chart",
-      html: "<div>1</div>",
-      height: 300,
-      queries: { slow: { cmd: "echo ok" }, big: { cmd: "echo big" } },
-    })) as { htmlRender: { artifact: { artifactId: string } } };
-    const second = (await publishArtifact(bucket, PROJECT_ID, {
-      title: "Second Chart",
-      html: "<div>2</div>",
-      height: 420,
-      queries: { fast: { cmd: "echo ok" } },
-    })) as { htmlRender: { artifact: { artifactId: string } } };
+    const first = (await publishArtifact(
+      bucket,
+      PROJECT_ID,
+      {
+        title: "First Chart",
+        html: "<div>1</div>",
+        height: 300,
+        queries: { slow: { cmd: "echo ok" }, big: { cmd: "echo big" } },
+      },
+      "thread-alpha",
+    )) as { htmlRender: { artifact: { artifactId: string } } };
+    const second = (await publishArtifact(
+      bucket,
+      PROJECT_ID,
+      {
+        title: "Second Chart",
+        html: "<div>2</div>",
+        height: 420,
+        queries: { fast: { cmd: "echo ok" } },
+      },
+      "thread-beta",
+    )) as { htmlRender: { artifact: { artifactId: string } } };
     // Ensure distinct timestamps deterministically without wall-clock sleeps.
     const secondKey = artifactHtmlKey(PROJECT_ID, second.htmlRender.artifact.artifactId);
     const secondText = await (await bucket.get(secondKey))!.text();
     await bucket.put(secondKey, secondText, {
       customMetadata: {
+        threadId: "thread-beta",
         title: "Second Chart",
         height: "420",
         createdAt: String(9_000_000_000_000),
@@ -257,9 +268,12 @@ describe("cloudflare live artifacts", () => {
       },
     });
 
-    // List artifacts via customMetadata newest-first.
+    // List artifacts via customMetadata newest-first, preserving threadId.
     const listed = await listArtifacts(bucket, PROJECT_ID);
-    expect(listed.map((a) => a.title)).toEqual(["Second Chart", "First Chart"]);
+    expect(listed.map((a) => [a.title, a.threadId])).toEqual([
+      ["Second Chart", "thread-beta"],
+      ["First Chart", "thread-alpha"],
+    ]);
     expect(listed[0]).toMatchObject({
       artifactId: second.htmlRender.artifact.artifactId,
       height: 420,

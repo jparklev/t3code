@@ -33,6 +33,7 @@ type QuerySpec = {
 type Meta = {
   artifactId: string;
   projectId: string;
+  threadId?: string;
   title: string;
   height: number;
   libraries: "plot"[];
@@ -65,13 +66,14 @@ export const artifactMetaKey = (projectId: string, id: string) =>
 
 export type ArtifactSummary = {
   artifactId: string;
+  threadId?: string;
   title: string;
   height: number;
   createdAt: number;
   hasQueries: boolean;
 };
 
-export async function listArtifacts(bucket: R2Bucket, projectId: string, limit = 25) {
+export async function listArtifacts(bucket: R2Bucket, projectId: string, limit = 50) {
   const prefix = artifactPrefix(projectId);
   const listed = await bucket.list({ prefix, include: ["customMetadata"] });
   const htmlObjects = listed.objects.filter((o) => o.key.endsWith(".html"));
@@ -83,6 +85,7 @@ export async function listArtifacts(bucket: R2Bucket, projectId: string, limit =
       if (cm?.title) {
         return {
           artifactId,
+          ...(cm.threadId ? { threadId: cm.threadId } : {}),
           title: cm.title,
           height: clampHtmlRenderHeight(Number(cm.height) || 400),
           createdAt: Number(cm.createdAt) || obj.uploaded.getTime(),
@@ -95,6 +98,7 @@ export async function listArtifacts(bucket: R2Bucket, projectId: string, limit =
       if (!meta?.title) return null;
       return {
         artifactId,
+        ...(meta.threadId ? { threadId: meta.threadId } : {}),
         title: meta.title,
         height: clampHtmlRenderHeight(meta.height),
         createdAt: meta.createdAt || obj.uploaded.getTime(),
@@ -191,7 +195,12 @@ function parseQueries(raw: unknown): Record<string, QuerySpec> | string {
   return out;
 }
 
-export async function publishArtifact(bucket: R2Bucket, projectId: string, raw: unknown) {
+export async function publishArtifact(
+  bucket: R2Bucket,
+  projectId: string,
+  raw: unknown,
+  threadId?: string,
+) {
   if (!isObj(raw)) return { error: "Expected an object." };
   const title =
     typeof raw.title === "string" ? raw.title.trim().slice(0, HTML_RENDER_MAX_TITLE_LENGTH) : "";
@@ -218,6 +227,7 @@ export async function publishArtifact(bucket: R2Bucket, projectId: string, raw: 
   const meta: Meta = {
     artifactId,
     projectId,
+    ...(threadId ? { threadId } : {}),
     title,
     height,
     libraries,
@@ -228,6 +238,7 @@ export async function publishArtifact(bucket: R2Bucket, projectId: string, raw: 
     bucket.put(artifactHtmlKey(projectId, artifactId), doc, {
       httpMetadata: { contentType: "text/html; charset=utf-8" },
       customMetadata: {
+        ...(threadId ? { threadId } : {}),
         title,
         height: String(height),
         createdAt: String(meta.createdAt),

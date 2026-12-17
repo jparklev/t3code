@@ -782,7 +782,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     ]);
     const computeHint = [
       hands && hands.attached.length > 1
-        ? "Compute routing: local WASM has no network or native binaries (use it for reading, editing, git, and quick scripts); prefer personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, ~/.local/bin/agent-browser --cdp 9224 on lab-1) and network/RPC work; use hand 'cloudflare' as fallback when personal Hands are offline or for isolated container runs. Use copy_from_hand to copy screenshots, videos, or binary files from a Hand into /workspace in one call."
+        ? "Compute routing: local WASM has no network or native binaries (use it for reading, editing, git, and quick scripts); prefer personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, ~/.local/bin/agent-browser on lab-1) and network/RPC work; use hand 'cloudflare' as fallback when personal Hands are offline or for isolated container runs. Use copy_from_hand to copy screenshots, videos, or binary files from a Hand into /workspace in one call."
         : "",
       "Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional queries) to render interactive visuals inline.",
     ]
@@ -853,7 +853,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         if (name === "project_history") return project.listHistory(job.requestId);
         if (name === "project_memory") return project.memory(job.requestId, input);
         if (name === PUBLISH_ARTIFACT_TOOL_NAME) {
-          return publishArtifact(revisionsBucket, projectId, input);
+          return publishArtifact(revisionsBucket, projectId, input, job.threadId);
         }
         if (name === copyFromHandTool.name) {
           const handsEnv = thisEnv.HANDS;

@@ -162,6 +162,26 @@ export function codeCells(
   return result;
 }
 
+export function scopeCloudArtifacts<T extends { readonly threadId?: string }>(
+  artifacts: ReadonlyArray<T>,
+  threadId: string,
+  groupThreadIds?: ReadonlySet<string> | null,
+): {
+  readonly scope: "group" | "thread";
+  readonly scoped: ReadonlyArray<T>;
+  readonly otherCount: number;
+} {
+  const useGroup = groupThreadIds != null && groupThreadIds.size > 1;
+  const scoped = useGroup
+    ? artifacts.filter((a) => a.threadId !== undefined && groupThreadIds.has(a.threadId))
+    : artifacts.filter((a) => a.threadId === threadId);
+  return {
+    scope: useGroup ? "group" : "thread",
+    scoped,
+    otherCount: artifacts.length - scoped.length,
+  };
+}
+
 export function selectCloudStripTargets(targets: ReadonlyArray<CloudTarget>) {
   const rank = (t: CloudTarget) =>
     t.kind === "machine" && t.status !== "offline"

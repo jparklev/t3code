@@ -6,6 +6,7 @@ import {
   formatResourceLabel,
   isCodeModeChildItem,
   parseHandWorkLabel,
+  scopeCloudArtifacts,
   selectCloudStripTargets,
   workEntryResourceKeys,
   type CloudTarget,
@@ -280,5 +281,41 @@ describe("workEntryResourceKeys and codeCells", () => {
     const cells = codeCells(entries);
     expect(cells.get("parent")).toEqual({ keys: ["hand:cloudflare"] });
     expect(cells.get("c1")?.lane).toBeUndefined();
+  });
+});
+
+describe("scopeCloudArtifacts", () => {
+  const items = [
+    { artifactId: "a1", threadId: "t1" },
+    { artifactId: "a2", threadId: "t2" },
+    { artifactId: "a3", threadId: "t3" },
+    { artifactId: "a4" },
+  ];
+
+  it("filters to the active thread by default", () => {
+    expect(scopeCloudArtifacts(items, "t1")).toEqual({
+      scope: "thread",
+      scoped: [{ artifactId: "a1", threadId: "t1" }],
+      otherCount: 3,
+    });
+  });
+
+  it("filters to all sibling threads when in a multi-thread group", () => {
+    expect(scopeCloudArtifacts(items, "t1", new Set(["t1", "t2"]))).toEqual({
+      scope: "group",
+      scoped: [
+        { artifactId: "a1", threadId: "t1" },
+        { artifactId: "a2", threadId: "t2" },
+      ],
+      otherCount: 2,
+    });
+  });
+
+  it("falls back to thread scope for a single-thread group", () => {
+    expect(scopeCloudArtifacts(items, "t1", new Set(["t1"]))).toEqual({
+      scope: "thread",
+      scoped: [{ artifactId: "a1", threadId: "t1" }],
+      otherCount: 3,
+    });
   });
 });

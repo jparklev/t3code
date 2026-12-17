@@ -67,6 +67,7 @@ export type CloudProjectTarget = typeof CloudProjectTarget.Type;
 
 export const CloudProjectArtifact = Schema.Struct({
   artifactId: Schema.String,
+  threadId: Schema.optionalKey(ThreadId),
   title: Schema.String,
   height: Schema.Number,
   createdAt: Schema.Number,
