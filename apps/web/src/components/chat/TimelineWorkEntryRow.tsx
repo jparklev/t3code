@@ -43,11 +43,14 @@ import { useMcpServerIcon } from "./McpServerIconsContext";
 import { McpSignInCard } from "./McpSignInCard";
 import * as DateTime from "effect/DateTime";
 import {
+  BoxIcon,
   ChevronRightIcon,
   CircleAlertIcon,
   ExternalLinkIcon,
+  LaptopIcon,
   XIcon,
   RotateCcwIcon,
+  ServerIcon,
 } from "lucide-react";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { Button, InlineButton } from "../ui/button";
@@ -63,6 +66,11 @@ import { useLinkedEnvironments } from "../../state/peerLinks";
 import { useEnvironmentQuerySelector } from "../../state/query";
 import { useTurnItemDetail } from "../../state/queries";
 import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
+import {
+  isCloudflareContainerHand,
+  isCodeModeChildItem,
+  parseHandWorkLabel,
+} from "./cloudHandsUi.logic";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import type { MessageResolver } from "~/i18n/messages";
@@ -456,6 +464,11 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         : gt`Thought`
       : questionHeading || (displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot, m));
   const item = workEntry.projectedItem?.item;
+  const handWork =
+    isReasoning || questionHeading
+      ? { hand: null, label: previewText }
+      : parseHandWorkLabel(previewText, item);
+  const codeModeChild = isCodeModeChildItem(workEntry.id, item);
   const labelOnly = item !== undefined && inspectorRepeatsLabel(item, previewText);
   // An opened edit row wraps a cut-off file name, since its panel no longer repeats the path.
   const opensFileName = expanded && item?.type === "file_change";
@@ -719,11 +732,12 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       }
     : undefined;
 
-  return (
+  const row = (
     <WorkLogRow
       data-work-entry-id={workEntry.id}
       data-v2-item-type={workEntry.projectedItem?.item.type}
       data-v2-item-visibility={workEntry.projectedItem?.visibility}
+      data-hand-machine={handWork.hand ?? undefined}
       onClick={
         canExpandProjectedItem
           ? (event) => {
@@ -762,6 +776,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       label={
         <div className="min-w-0 flex-1 overflow-hidden">
           <p className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
+            {handWork.hand ? <HandMachinePill hand={handWork.hand} /> : null}
             <span
               ref={commandNotice ? undefined : labelRef}
               className={cn(
@@ -797,7 +812,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               ) : threadLabel ? (
                 <ThreadReadLabel label={threadLabel} linked={ctx.threadRef !== null} />
               ) : (
-                previewText
+                handWork.label
               )}
             </span>
             {answerPreview ? (
@@ -932,6 +947,31 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         </WorkLogDetails>
       ) : null}
     </WorkLogRow>
+  );
+  return codeModeChild ? (
+    <div className="ms-4 border-l border-border/60 ps-2.5" data-code-mode-child>
+      {row}
+    </div>
+  ) : (
+    row
+  );
+}
+
+function HandMachinePill({ hand }: { readonly hand: string }) {
+  const lower = hand.toLowerCase();
+  const Icon = isCloudflareContainerHand(lower)
+    ? BoxIcon
+    : lower.includes("mac") || lower.includes("com-")
+      ? LaptopIcon
+      : ServerIcon;
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-1 rounded border border-border/70 bg-muted/40 px-1.5 py-px font-mono text-3xs leading-4 text-muted-foreground"
+      data-hand-badge={hand}
+    >
+      <Icon aria-hidden className="size-2.5 shrink-0" />
+      <span>{hand}</span>
+    </span>
   );
 }
 
