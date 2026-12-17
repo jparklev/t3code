@@ -16,7 +16,7 @@ import {
   PUBLISH_ARTIFACT_TOOL_NAME,
 } from "../../../packages/shared/src/htmlRender.ts";
 import { validCommand } from "../cloud-test/commands.ts";
-import plotBundle from "../plot-bundle.json" with { type: "json" };
+import { getPlotScripts } from "./plotBundle.ts";
 import { checkoutStream } from "./checkout.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 
@@ -211,7 +211,7 @@ export async function publishArtifact(bucket: R2Bucket, projectId: string, raw: 
   const artifactId = SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 16);
   let doc = injectHtmlRenderBootstrap(html);
   if (libraries.length) {
-    const scripts = `<script>${plotBundle.d3}</script><script>${plotBundle.plot}</script>`;
+    const scripts = await getPlotScripts();
     const at = doc.indexOf("</script>");
     doc = at < 0 ? scripts + doc : doc.slice(0, at + 9) + scripts + doc.slice(at + 9);
   }

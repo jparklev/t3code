@@ -54,9 +54,31 @@ import { handlers, makeShellReader } from "./handlers.ts";
 
 declare const WebSocketPair: typeof import("@cloudflare/workers-types").WebSocketPair;
 
-const parseThreadId = Schema.decodeEffect(ThreadId);
-const encodeThread = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot));
-const encodeShell = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ShellSnapshot));
+let cachedParseThreadId: ReturnType<typeof Schema.decodeEffect<typeof ThreadId>> | undefined;
+let cachedEncodeThread:
+  | ReturnType<
+      typeof Schema.encodeEffect<
+        ReturnType<typeof Schema.toCodecJson<typeof OrchestrationV2ThreadDetailSnapshot>>
+      >
+    >
+  | undefined;
+let cachedEncodeShell:
+  | ReturnType<
+      typeof Schema.encodeEffect<
+        ReturnType<typeof Schema.toCodecJson<typeof OrchestrationV2ShellSnapshot>>
+      >
+    >
+  | undefined;
+const parseThreadId = (input: string) =>
+  (cachedParseThreadId ??= Schema.decodeEffect(ThreadId))(input);
+const encodeThread = (input: OrchestrationV2ThreadDetailSnapshot) =>
+  (cachedEncodeThread ??= Schema.encodeEffect(
+    Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot),
+  ))(input);
+const encodeShell = (input: OrchestrationV2ShellSnapshot) =>
+  (cachedEncodeShell ??= Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ShellSnapshot)))(
+    input,
+  );
 
 async function bearerMatches(
   header: string | null,

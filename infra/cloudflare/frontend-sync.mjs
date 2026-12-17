@@ -41,7 +41,7 @@ if (cmd === "push") {
   const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-fe-push-"));
   const tarball = NodePath.join(tmp, "bundle.tar.gz");
   try {
-    NodeChildProcess.execFileSync("tar", ["-czf", tarball, "-C", distDir, "."], {
+    NodeChildProcess.execFileSync("tar", ["--exclude=*.map", "-czf", tarball, "-C", distDir, "."], {
       stdio: "inherit",
     });
     const sha = NodeCrypto.createHash("sha256")

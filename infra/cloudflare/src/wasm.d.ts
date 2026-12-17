@@ -3,6 +3,11 @@ declare module "*.wasm" {
   export default module;
 }
 
+declare module "*.txt" {
+  const text: string;
+  export default text;
+}
+
 declare module "*schema.json" {
   const ddl: readonly string[];
   export default ddl;
