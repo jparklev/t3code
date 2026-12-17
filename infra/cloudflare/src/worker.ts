@@ -186,6 +186,9 @@ const runtime = (
     ) {
       for (const statement of ddl) storage.sql.exec(statement);
     }
+    storage.sql.exec(
+      "UPDATE projection_projects SET default_model_selection_json = NULL WHERE default_model_selection_json LIKE '%\"gpt-6-luna\"%'",
+    );
   });
   const stores = Layer.mergeAll(
     EventStore.layer,

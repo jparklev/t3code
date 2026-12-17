@@ -31,9 +31,10 @@ for (const path of [
 }
 
 const skills = {};
+const SKIP_DIRS = new Set(["node_modules", "__pycache__", "dist", "build"]);
 async function collect(dir, prefix) {
   for (const entry of await NodeFSP.readdir(dir, { withFileTypes: true }).catch(() => [])) {
-    if (entry.name.startsWith(".")) continue;
+    if (entry.name.startsWith(".") || (entry.isDirectory() && SKIP_DIRS.has(entry.name))) continue;
     const full = NodePath.join(dir, entry.name);
     const rel = `${prefix}/${entry.name}`;
     if (entry.isDirectory()) await collect(full, rel);

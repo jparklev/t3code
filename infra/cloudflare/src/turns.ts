@@ -38,7 +38,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Contracts } from "nanocode-ts";
-import { openProject, threadObject, type Progress, type Answer } from "./project.ts";
+import { openProject, threadObject, type Progress, type Answer, type Job } from "./project.ts";
 import type { Row } from "./timeline.ts";
 import type { Env } from "./worker.ts";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
@@ -1014,9 +1014,13 @@ const make = Effect.fn("Turns.make")(function* (
       return threadId;
     }),
   });
-  const launch = Effect.fn("Turns.launch")(function* (work: ReturnType<typeof running>[number]) {
+  const launching = new Set<string>();
+  const prepareLaunch = Effect.fn("Turns.prepareLaunch")(function* (
+    work: ReturnType<typeof running>[number],
+  ) {
     const threadId = ThreadId.make(work.thread_id);
     const runId = RunId.make(work.run_id);
+    if (launching.has(runId)) return null;
     const run = yield* projections.getRun(threadId, runId);
     const message = yield* projections.getRunMessage(threadId, runId);
     const thread = yield* projections.findThread(threadId);
@@ -1026,7 +1030,7 @@ const make = Effect.fn("Turns.make")(function* (
       storage.kv.put("dispatched:" + runId, true);
       yield* sink.write({ events: providerEvents(run, yield* DateTime.now, "running") });
       yield* changed;
-      return;
+      return null;
     }
     const slot = "thread-session:" + threadId;
     const key = run.modelSelection.model;
@@ -1067,27 +1071,46 @@ const make = Effect.fn("Turns.make")(function* (
           "\nCurrent message:\n" +
           prompt;
     }
-    yield* Effect.promise(async () => {
-      await open(thread.projectId);
-      await threadObject(env, threadId).start({
-        projectId: thread.projectId,
-        threadId,
-        requestId: runId,
-        session: session.id,
-        prompt,
-        fromAgent: message.createdBy === "agent",
-        selection: run.modelSelection,
-      });
-      storage.kv.put("dispatched:" + runId, true);
-    });
+    launching.add(runId);
+    return {
+      projectId: thread.projectId,
+      threadId,
+      requestId: runId,
+      session: session.id,
+      prompt,
+      fromAgent: message.createdBy === "agent",
+      selection: run.modelSelection,
+    } satisfies Job;
   });
-  const alarm = serial(
-    Effect.gen(function* () {
-      yield* schedule.tick;
-      for (const work of pending()) yield* launch(work);
-      yield* schedule.arm;
-    }),
-  );
+  const alarm = Effect.gen(function* () {
+    const jobs = yield* serial(
+      Effect.gen(function* () {
+        yield* schedule.tick;
+        const ready: Job[] = [];
+        for (const work of pending()) {
+          const job = yield* prepareLaunch(work);
+          if (job) ready.push(job);
+        }
+        yield* schedule.arm;
+        return ready;
+      }),
+    );
+    if (!jobs.length) return;
+    yield* Effect.forEach(
+      jobs,
+      (job) =>
+        Effect.promise(async () => {
+          try {
+            await open(job.projectId);
+            await threadObject(env, job.threadId).start(job);
+            storage.kv.put("dispatched:" + job.requestId, true);
+          } finally {
+            launching.delete(job.requestId);
+          }
+        }),
+      { concurrency: 4, discard: true },
+    );
+  });
   const progress = (id: string, requestId: string, update: Progress) =>
     serial(
       Effect.gen(function* () {

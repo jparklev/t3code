@@ -164,14 +164,6 @@ export const handlers = (
             projectId,
             title: name,
             workspaceRoot,
-            ...(instances[0]
-              ? {
-                  defaultModelSelection: {
-                    instanceId: ProviderInstanceId.make(instances[0]),
-                    model: provider(instances[0]).models[0]!.slug,
-                  },
-                }
-              : {}),
           },
           state: { project: undefined, workspaceOwner: undefined },
           now,
