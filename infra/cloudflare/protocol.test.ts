@@ -2086,3 +2086,128 @@ it.live("evicts unresponsive hands via liveness probe while keeping responsive h
     NodeAssert.equal(byId.sleepy, "offline");
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("generates thread titles with Luna and supports rename and regenerate", () =>
+  Effect.gen(function* () {
+    const titleRequests = yield* Queue.unbounded<{ socket: WebSocket; frame: string }>();
+    const relay = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocketServer>((resolve) => {
+            const server: WebSocketServer = new WebSocketServer(
+              { host: "127.0.0.1", port: 0 },
+              () => resolve(server),
+            );
+            server.on("connection", (socket) =>
+              socket.on("message", (data) => {
+                const frame = data.toString();
+                const parsed = JSON.parse(frame) as { model?: string; tools?: unknown[] };
+                if (parsed.model === "gpt-6-luna" && parsed.tools?.length === 0) {
+                  Queue.offerUnsafe(titleRequests, { socket, frame });
+                } else {
+                  for (const event of [
+                    { type: "response.created", response: { id: "resp_turn" } },
+                    {
+                      type: "response.output_item.done",
+                      output_index: 0,
+                      item: {
+                        type: "message",
+                        id: "msg_turn",
+                        role: "assistant",
+                        status: "completed",
+                        content: [{ type: "output_text", text: "ok", annotations: [] }],
+                      },
+                    },
+                    { type: "response.completed", response: { id: "resp_turn", output: [] } },
+                  ])
+                    socket.send(JSON.stringify(event));
+                }
+              }),
+            );
+          }),
+      ),
+      (server) =>
+        Effect.sync(() => {
+          for (const client of server.clients) client.terminate();
+          server.close();
+        }),
+    );
+    const address = relay.address();
+    NodeAssert.ok(address && typeof address === "object");
+    const { start, token } = yield* prepare({
+      CODEX_RELAY_PORT: String(address.port),
+      CODEX_RELAY_TOKEN: "test",
+    });
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+    const { projectId } = yield* client["projects.ensureScratch"]({});
+    const threadId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.create",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      projectId,
+      title: "Can we look at the Xerx AMM...",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+      initialMessage: {
+        messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+        text: "Can we look at the Xerx AMM repo and compare gas snapshots?",
+        attachments: [],
+      },
+    });
+    const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
+
+    const sendTitle = (socket: WebSocket, title: string) => {
+      for (const event of [
+        { type: "response.output_text.delta", delta: title },
+        { type: "response.completed", response: { id: "resp_title", output: [] } },
+      ])
+        socket.send(JSON.stringify(event));
+    };
+
+    const waitForTitle = (expected: string) =>
+      Effect.gen(function* () {
+        for (;;) {
+          for (const update of yield* pull) {
+            if (update.kind !== "snapshot") continue;
+            if (update.projection.thread.title === expected) {
+              NodeAssert.equal(update.projection.thread.titleRenamed, false);
+              return;
+            }
+          }
+        }
+      });
+
+    const firstReq = yield* Queue.take(titleRequests);
+    NodeAssert.ok(firstReq.frame.includes("Xerx AMM repo"));
+    sendTitle(firstReq.socket, '"Xerx AMM gas audit."');
+    yield* waitForTitle("Xerx AMM gas audit");
+
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.metadata.update",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      title: "Manual Xerx Title",
+    });
+    const renamed = yield* client["orchestration.getThreadProjection"]({ threadId });
+    NodeAssert.equal(renamed.thread.title, "Manual Xerx Title");
+    NodeAssert.equal(renamed.thread.titleRenamed, true);
+
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.metadata.update",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      regenerateTitle: true,
+    });
+    const regenReq = yield* Queue.take(titleRequests);
+    sendTitle(regenReq.socket, "Xerx AMM gas comparison");
+    yield* waitForTitle("Xerx AMM gas comparison");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

@@ -177,6 +177,7 @@ const runtime = (
   peers: Peers,
   hands: () => Promise<Hand[]>,
   kick?: () => void,
+  scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
 ) => {
   const instances = Object.keys(inference(env));
   storage.transactionSync(() => {
@@ -186,6 +187,9 @@ const runtime = (
     ) {
       for (const statement of ddl) storage.sql.exec(statement);
     }
+    storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS pending_settle_scripts (thread_id TEXT PRIMARY KEY, settled_at TEXT NOT NULL)",
+    );
     storage.sql.exec(
       "UPDATE projection_projects SET default_model_selection_json = NULL WHERE default_model_selection_json LIKE '%\"gpt-6-luna\"%'",
     );
@@ -198,7 +202,7 @@ const runtime = (
   );
   return ManagedRuntime.make(
     handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, hands).pipe(
-      Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers, kick)),
+      Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers, kick, scheduleTitle)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(
         Layer.mergeAll(
@@ -235,6 +239,9 @@ export class Environment extends DurableObject<Env> {
       () => this.machine.hands(),
       () => {
         ctx.waitUntil(this.alarm().catch(() => {}));
+      },
+      (threadId, message, force) => {
+        ctx.waitUntil(this.retitle(threadId, message, force).catch(() => {}));
       },
     );
     const bridges = ctx.getWebSockets("peer").filter((ws) => ws.readyState === 1);
@@ -357,6 +364,11 @@ export class Environment extends DurableObject<Env> {
   }
   override alarm() {
     return this.services.runPromise(Effect.flatMap(Turns, (turns) => turns.alarm));
+  }
+  private retitle(threadId: ThreadId, message: string, force = false) {
+    return this.services.runPromise(
+      Effect.flatMap(Turns, (turns) => turns.retitle(threadId, message, force)),
+    );
   }
 
   override fetch(request: Request) {

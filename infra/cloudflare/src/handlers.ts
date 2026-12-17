@@ -214,6 +214,7 @@ export const handlers = (
           cmd.type !== "queued-run.edit" &&
           cmd.type !== "queued-message.promote-to-steer" &&
           cmd.type !== "thread.model-selection.set" &&
+          cmd.type !== "thread.metadata.update" &&
           cmd.type !== "thread.group.set" &&
           cmd.type !== "thread.settle" &&
           cmd.type !== "thread.unsettle" &&
@@ -251,6 +252,7 @@ export const handlers = (
           };
           let update: OrchestrationV2DomainEvent;
           const extra: OrchestrationV2DomainEvent[] = [];
+          let regenerateMessage: string | null = null;
           if (cmd.type === "runtime-request.respond") {
             const { decision, requestId } = cmd;
             const { runtimeRequests, turnItems } = yield* projections.getThreadRecords(threadId, [
@@ -380,6 +382,37 @@ export const handlers = (
             const [selected, ...rest] = selectionEvents(thread, cmd.modelSelection, now);
             update = selected;
             extra.push(...rest);
+          } else if (cmd.type === "thread.metadata.update") {
+            if (
+              cmd.branch !== undefined ||
+              cmd.worktreePath !== undefined ||
+              cmd.expectedWorktreePath !== undefined ||
+              cmd.expectedBranch !== undefined ||
+              cmd.continuation !== undefined ||
+              cmd.expectedEmpty !== undefined ||
+              cmd.limitRecovery !== undefined ||
+              cmd.linkedPullRequest !== undefined
+            )
+              return yield* Effect.fail("Only thread title updates are supported.");
+            if (cmd.title === undefined && cmd.regenerateTitle !== true)
+              return yield* Effect.fail("Provide a title or set regenerateTitle.");
+            if (cmd.regenerateTitle === true && cmd.title === undefined) {
+              const { messages } = yield* projections.getThreadRecords(threadId, ["messages"]);
+              const firstUser = messages.find((m) => m.role === "user")?.text.trim();
+              if (!firstUser) return yield* Effect.fail("Send a message before regenerating.");
+              regenerateMessage = firstUser;
+            }
+            update = {
+              ...event,
+              type: "thread.metadata-updated",
+              payload: {
+                ...thread,
+                ...(cmd.title === undefined
+                  ? { titleRenamed: false }
+                  : { title: cmd.title, titleRenamed: true }),
+                updatedAt: now,
+              },
+            };
           } else {
             const visited = DateTime.makeUnsafe(cmd.visitedAt);
             const lastVisitedAt =
@@ -405,13 +438,13 @@ export const handlers = (
             events: [update, ...extra],
           });
           yield* changed;
+          if (regenerateMessage) turns.scheduleTitle?.(threadId, regenerateMessage, true);
           return { sequence: receipt.resultSequence };
         }
         if (cmd.type === "message.dispatch") return yield* turns.dispatch(cmd);
         if (
           cmd.worktreePath ||
           cmd.initialMessage?.workspaceStrategy ||
-          cmd.titleRenamed ||
           cmd.toolOverrides ||
           cmd.linkOrigin ||
           cmd.importedNativeThread ||

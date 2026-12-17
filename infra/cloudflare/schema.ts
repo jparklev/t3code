@@ -12,7 +12,7 @@ export const generate = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const rows = yield* sql<{ sql: string }>`
     SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL
-      AND (tbl_name GLOB 'orchestration*' OR tbl_name = 'projection_projects')
+      AND (tbl_name GLOB 'orchestration*' OR tbl_name = 'projection_projects' OR tbl_name = 'pending_settle_scripts')
       AND tbl_name NOT GLOB 'orchestration_v2_message_search_*'
       ORDER BY rowid
   `;

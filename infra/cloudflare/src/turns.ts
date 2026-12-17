@@ -47,6 +47,7 @@ import { modelSelectionsEqual } from "../../../packages/shared/src/model.ts";
 
 import { readSettings } from "./browser.ts";
 import { makeSchedule, supported } from "./schedule.ts";
+import { generateThreadTitle, shouldGenerateTitle } from "./title.ts";
 
 type Dispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }>;
 type InterruptCmd = Extract<OrchestrationV2Command, { type: "run.interrupt" | "thread.stop" }>;
@@ -174,6 +175,7 @@ export const threadCreated = (
     | "threadId"
     | "projectId"
     | "title"
+    | "titleRenamed"
     | "modelSelection"
     | "runtimeMode"
     | "interactionMode"
@@ -192,6 +194,7 @@ export const threadCreated = (
     id: cmd.threadId,
     projectId: cmd.projectId,
     title: cmd.title,
+    ...(cmd.titleRenamed === undefined ? {} : { titleRenamed: cmd.titleRenamed }),
     createdBy: cmd.createdBy,
     creationSource: cmd.creationSource,
     providerInstanceId: cmd.modelSelection.instanceId,
@@ -576,6 +579,7 @@ const make = Effect.fn("Turns.make")(function* (
   releases: Releases,
   peers: Peers,
   kick?: () => void,
+  scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
 ) {
   const sink = yield* EventSinkV2;
   const projections = yield* ProjectionStoreV2;
@@ -797,6 +801,12 @@ const make = Effect.fn("Turns.make")(function* (
       ],
     });
     yield* changed;
+    if (
+      runs.length === 0 &&
+      cmd.createdBy === "user" &&
+      shouldGenerateTitle(thread.title, cmd.text, thread.titleRenamed)
+    )
+      scheduleTitle?.(threadId, cmd.text, false);
     if (!queueBehind) kick?.();
     return { sequence: receipt.resultSequence };
   });
@@ -1604,6 +1614,35 @@ const make = Effect.fn("Turns.make")(function* (
         ),
     );
   });
+  const retitle = Effect.fn("Turns.retitle")(function* (
+    threadId: ThreadId,
+    message: string,
+    force = false,
+  ) {
+    const title = yield* Effect.promise(() => generateThreadTitle(env, message));
+    if (!title) return;
+    yield* serial(
+      Effect.gen(function* () {
+        const thread = yield* projections.findThread(threadId);
+        if (!thread || thread.deletedAt) return;
+        if (!force && thread.titleRenamed === true) return;
+        if (thread.title === title) return;
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(uuid()),
+              type: "thread.metadata-updated",
+              threadId,
+              occurredAt: now,
+              payload: { ...thread, title, titleRenamed: false, updatedAt: now },
+            },
+          ],
+        });
+        yield* changed;
+      }),
+    );
+  });
   return {
     peers,
     stop,
@@ -1622,6 +1661,8 @@ const make = Effect.fn("Turns.make")(function* (
     schedule,
     progress,
     finish,
+    retitle,
+    scheduleTitle,
   };
 });
 
@@ -1635,4 +1676,5 @@ export const turnsLayer = (
   releases: Releases,
   peers: Peers,
   kick?: () => void,
-) => Layer.effect(Turns, make(storage, env, instances, releases, peers, kick));
+  scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
+) => Layer.effect(Turns, make(storage, env, instances, releases, peers, kick, scheduleTitle));
