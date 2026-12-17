@@ -1,10 +1,22 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import type { CloudProjectBoardTask } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { Board, type Contracts } from "nanocode-ts";
 
 export type FeedbackKind = "bug" | "kink" | "improvement";
+
+export type BoardTaskSummary = {
+  id: string;
+  scope: string;
+  title: string;
+  stage: string;
+  kind?: string;
+  host?: string;
+  details?: string;
+  outcome?: string;
+  replies: { by: string; body: string }[];
+  createdAt?: string;
+};
 
 export type FeedbackReport = {
   id: string;
@@ -128,7 +140,7 @@ function formatOutcome(outcome: Board.Outcome | undefined): string | undefined {
   return "done" in outcome ? outcome.done : outcome.failed;
 }
 
-function toSummary(task: Board.Task): CloudProjectBoardTask {
+function toSummary(task: Board.Task): BoardTaskSummary {
   const report = parseReport(task.spec);
   const title = (report?.title || task.spec).trim().slice(0, 200);
   const kind = report?.kind ?? task.labels.kind;
@@ -237,7 +249,7 @@ export class FeedbackStore {
     return (await b.ready()).length;
   }
 
-  async summary(limit = 50): Promise<CloudProjectBoardTask[]> {
+  async summary(limit = 50): Promise<BoardTaskSummary[]> {
     const b = await this.board();
     const all = await b.tasks();
     return all

@@ -162,7 +162,7 @@ const runtime = (
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, hands, feedback).pipe(
+    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, hands).pipe(
       Layer.provideMerge(
         turnsLayer(storage, env, instances, releases, peers, kick, scheduleTitle, feedback),
       ),
