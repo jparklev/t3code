@@ -60,17 +60,23 @@ export class Machines {
     return Promise.all(
       this.names().map(async (name) => {
         const relay = this.relays.getByName(name);
-        const { hands } = await relay.status();
-        if (!hands.length) return { name, status: "offline" as const };
         const alive =
-          typeof relay.probe === "function" ? await relay.probe(1500).catch(() => false) : true;
+          typeof relay.probe === "function"
+            ? await relay.probe(1500).catch(() => false)
+            : (await relay.status()).hands.length > 0;
         return { name, status: alive ? ("online" as const) : ("offline" as const) };
       }),
     );
   }
 
   async onlineNames(): Promise<string[]> {
-    return (await this.hands()).filter(({ status }) => status === "online").map(({ name }) => name);
+    const checks = await Promise.all(
+      this.names().map(async (name) => {
+        const { hands } = await this.relays.getByName(name).status();
+        return hands.length ? name : null;
+      }),
+    );
+    return checks.filter((name): name is string => name !== null);
   }
 
   async connected() {
@@ -78,16 +84,71 @@ export class Machines {
   }
 }
 
-// In-process Nanocode Hand adapter: advertises its catalog in WASM with zero container boot until called.
+const localCatalogCache = new Map<string, Promise<{ catalog: string; runtimeId: string }>>();
+
+function cachedLocalCatalog(module: WebAssembly.Module, name: string, cwd: string) {
+  const key = `${name}\0${cwd}`;
+  let pending = localCatalogCache.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const runtimeId = SecureRandom.uuidV4Unsafe();
+      const runtime = await AgentRuntime.instantiate(module, NO_SQL, { published() {} });
+      try {
+        const hand = await runtime.serveHand({
+          workspace: {
+            read: async () => null,
+            readBytes: async () => null as unknown as Uint8Array,
+            write: async () => {},
+            writeBytes: async () => {},
+            remove: async () => {},
+            run: async () => ({
+              exit_code: 1,
+              stdout: "",
+              stderr: "uninitialized",
+              truncated: false,
+            }),
+          },
+          cwd,
+          name,
+          environment: { shell: "bash" },
+          max_frame_bytes: maxFrameBytes,
+          runtime_id: runtimeId,
+          send() {},
+        });
+        const { catalog } = await hand.connect();
+        await hand.closed().catch(() => {});
+        return { catalog, runtimeId };
+      } finally {
+        await runtime.dispose().catch(() => {});
+      }
+    })().catch((error) => {
+      localCatalogCache.delete(key);
+      throw error;
+    });
+    localCatalogCache.set(key, pending);
+  }
+  return pending;
+}
+
+// In-process Nanocode Hand adapter: advertises a cached catalog with zero WASM/container boot until called.
 export async function createLocalHand(
   module: WebAssembly.Module,
   name: string,
   workspace: Contracts.WorkspaceHost,
   cwd = "/workspace",
 ): Promise<HandExecutor> {
+  const { catalog, runtimeId } = await cachedLocalCatalog(module, name, cwd);
   const frames: string[] = [];
   let failure: string | undefined;
   let waiter: { id: number; resolve: (value: unknown) => void } | undefined;
+  let live:
+    | Promise<{
+        runtime: Awaited<ReturnType<typeof AgentRuntime.instantiate>>;
+        hand: Awaited<
+          ReturnType<Awaited<ReturnType<typeof AgentRuntime.instantiate>>["serveHand"]>
+        >;
+      }>
+    | undefined;
   const push = (frame: string) => {
     if (waiter) {
       const pending = waiter;
@@ -106,18 +167,34 @@ export async function createLocalHand(
       pending.resolve({ closed: reason });
     }
   };
-  const runtime = await AgentRuntime.instantiate(module, NO_SQL, { published() {} });
-  const hand = await runtime.serveHand({
-    workspace,
-    cwd,
-    name,
-    environment: { shell: "bash" },
-    max_frame_bytes: maxFrameBytes,
-    runtime_id: SecureRandom.uuidV4Unsafe(),
-    send: (text) => push(text),
-    failed: (reason) => fail(reason),
-  });
-  const { catalog } = await hand.connect();
+  const ensureLive = () =>
+    (live ??= (async () => {
+      const runtime = await AgentRuntime.instantiate(module, NO_SQL, { published() {} });
+      const hand = await runtime.serveHand({
+        workspace,
+        cwd,
+        name,
+        environment: { shell: "bash" },
+        max_frame_bytes: maxFrameBytes,
+        runtime_id: runtimeId,
+        send: (text) => push(text),
+        failed: (reason) => fail(reason),
+      });
+      await hand.connect();
+      return { runtime, hand };
+    })().catch((error) => {
+      live = undefined;
+      throw error;
+    }));
+  const shutdown = async (reason: string) => {
+    fail(reason);
+    const active = live;
+    live = undefined;
+    if (!active) return;
+    const { runtime, hand } = await active.catch(() => ({ runtime: undefined, hand: undefined }));
+    await hand?.closed().catch(() => {});
+    await runtime?.dispose().catch(() => {});
+  };
   return {
     get failure() {
       return failure;
@@ -128,6 +205,7 @@ export async function createLocalHand(
           return { frame: catalog, max_frame_bytes: maxFrameBytes, timeout_ms: 300_000 };
         case "remote_send": {
           if (failure !== undefined) throw new Contracts.RemoteRefusalError(failure);
+          const { hand } = await ensureLive();
           const refused = new Set(request.refused);
           for (const [index, frame] of (request.frames ?? []).entries()) {
             if (!refused.has(index)) await hand.receive(frame);
@@ -146,9 +224,7 @@ export async function createLocalHand(
             waiter = { id, resolve };
           });
         case "remote_close":
-          fail(String(request.reason ?? "hand closed"));
-          await hand.closed().catch(() => {});
-          await runtime.dispose().catch(() => {});
+          await shutdown(String(request.reason ?? "hand closed"));
           return null;
         case "remote_record":
           return null;
@@ -164,9 +240,7 @@ export async function createLocalHand(
       }
     },
     async dispose() {
-      fail("hand disposed");
-      await hand.closed().catch(() => {});
-      await runtime.dispose().catch(() => {});
+      await shutdown("hand disposed");
     },
   };
 }
@@ -205,11 +279,18 @@ export async function connectHands(
         timer = setTimeout(() => {
           timedOut = true;
           resolve(undefined);
-        }, 1500);
+        }, 800);
       });
       const executor = await Promise.race([attempt, timeout]);
       clearTimeout(timer);
-      if (!executor) return;
+      if (!executor) {
+        if (timedOut)
+          void relays
+            .getByName(name)
+            .probe(800, 0)
+            .catch(() => {});
+        return;
+      }
       if (executor.catalog && Remote.toolsOnly(executor.catalog))
         return void (await executor.dispose().catch(() => {}));
       executors.set(name, executor);

@@ -21,6 +21,7 @@ import { useState, type ComponentProps, type ReactNode } from "react";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 import { OpenInPicker } from "./OpenInPicker";
 import { ThreadDetailsMachineLoad } from "./ThreadDetailsMachineLoad";
+import { ThreadArtifactsPanel } from "./ThreadArtifactsPanel";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
 import { ThreadRepositorySections } from "./ThreadRepositorySections";
@@ -315,6 +316,14 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           servers:
             density === "full" && !props.draftId && visible.servers ? (
               <ThreadServersPanel environmentId={props.environmentId} threadId={props.threadId} />
+            ) : null,
+          artifacts:
+            density === "full" && visible.artifacts ? (
+              <ThreadArtifactsPanel
+                environmentId={props.environmentId}
+                projectId={props.projectId}
+                threadId={props.threadId}
+              />
             ) : null,
           automations:
             density === "full" && !props.draftId && visible.automations ? (

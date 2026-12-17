@@ -309,6 +309,10 @@ export class Project extends DurableObject<Env> {
       clearTimeout(timer);
     }
   }
+  async headRevision(): Promise<string | null> {
+    if (!this.ctx.storage.kv.get("initialized")) return null;
+    return this.exclusive(async () => (await this.snapshot()).revision);
+  }
   async revisions(restore?: { revision: string; expected: string }) {
     if (!this.ctx.storage.kv.get("initialized")) throw new Error("Unknown project.");
     return this.exclusive(async () => {
@@ -727,20 +731,28 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         })()
       : Promise.resolve(undefined);
 
-    // Stage 1: fetch base revision, home, online Hands, targets, connectors, and cloud Hand in parallel.
-    const [base, home, onlineHands, targets, remote, cloudHand] = await Promise.all([
+    // Overlap Hand WebSocket handshakes with snapshot, fork, and shell setup.
+    const handsPromise = Promise.all([
+      host.onlineHands().catch(() => [] as string[]),
+      cloudHandPromise,
+    ]).then(([onlineHands, cloudHand]) => {
+      const extraHands: Record<string, HandExecutor> = cloudHand ? { cloudflare: cloudHand } : {};
+      return onlineHands.length || Object.keys(extraHands).length
+        ? connectHands(this.env.HANDS, onlineHands, extraHands)
+        : undefined;
+    });
+
+    // Stage 1: fetch base revision, home, targets, and connectors in parallel with Hand connection.
+    const [base, home, targets, remote] = await Promise.all([
       project.begin(job.requestId, job.threadId),
       host.home(),
-      host.onlineHands().catch(() => [] as string[]),
       needTargets ? host.targets() : Promise.resolve([]),
       needConnectors ? host.connectors(projectId) : Promise.resolve([] as Contracts.HostTool[]),
-      cloudHandPromise,
     ]);
     baseRevision = base.revision;
-    const extraHands: Record<string, HandExecutor> = cloudHand ? { cloudflare: cloudHand } : {};
 
-    // Stage 2: open snapshot/git revisions and connect attached Hands in parallel.
-    const [snapshot, git, hands] = await Promise.all([
+    // Stage 2: open snapshot and git revisions in parallel.
+    const [snapshot, git] = await Promise.all([
       openRevision(revisionStore(this.env, projectId), base.revision, []),
       openRevision(
         {
@@ -752,17 +764,17 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         base.git,
         [],
       ),
-      onlineHands.length || Object.keys(extraHands).length
-        ? connectHands(this.env.HANDS, onlineHands, extraHands)
-        : Promise.resolve(undefined),
     ]);
 
     const branch = await fork(sql, job.requestId, [...snapshot.files, ...git.files], (path) =>
       path.startsWith(".git/") ? git.read(path) : snapshot.read(path),
     );
     getBranchUpdates = () => branch.updates();
-    const shell = await createShell(branch.fs, { python: this.env.PYTHON, home });
-    const resolvedDoc = await resolveInstructions(branch.fs, home);
+    const [shell, resolvedDoc, hands] = await Promise.all([
+      createShell(branch.fs, { python: this.env.PYTHON, home }),
+      resolveInstructions(branch.fs, home),
+      handsPromise,
+    ]);
     const computeHint =
       hands && hands.attached.length > 1
         ? "Compute routing: local WASM has no network and no native binaries (use it for reading, editing, git, and quick scripts); prefer attached personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, headless /usr/bin/google-chrome on lab-1) and network/RPC work to save cloud cost; use hand 'cloudflare' only as fallback when personal Hands are offline or for isolated/parallel container bursts. In Code Mode, run commands on any hand with tools.Bash({ command, hand }) (Claude exposes Bash, not exec_command). Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional read-only queries) to render interactive visuals inline."

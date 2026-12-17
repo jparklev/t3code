@@ -7,6 +7,7 @@ import { cloud, cloudNeon, type Delegation } from "./peerRpc.ts";
 import { FeedbackStore, type FeedbackReport } from "./feedback.ts";
 import { Releases } from "./releases.ts";
 
+import * as DateTime from "effect/DateTime";
 import { Machines, type Hand } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
 import { HandRelay as BaseHandRelay } from "nanocode-ts/cloudflare";
@@ -15,6 +16,11 @@ export { Project, TurnRunner };
 
 export class HandRelay extends BaseHandRelay {
   private readonly probes = new Map<PeerSocket, Set<() => void>>();
+  private lastAliveAt = 0;
+
+  private nowMs() {
+    return DateTime.toEpochMillis(DateTime.nowUnsafe());
+  }
 
   override async fetch(request: globalThis.Request): Promise<globalThis.Response> {
     const query = new URL(request.url).searchParams;
@@ -23,28 +29,33 @@ export class HandRelay extends BaseHandRelay {
       request.headers.get("upgrade")?.toLowerCase() === "websocket"
     ) {
       await this.ctx.storage.put("probeable", query.get("probe") === "1");
+      this.lastAliveAt = this.nowMs();
     }
     return super.fetch(request);
   }
 
   override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const ws = socket as unknown as PeerSocket;
-    if (message === "pong" && this.ctx.getTags(ws)[0] === "hand") {
-      const waiters = this.probes.get(ws);
-      if (waiters) {
-        this.probes.delete(ws);
-        for (const done of waiters) done();
+    if (this.ctx.getTags(ws)[0] === "hand") {
+      this.lastAliveAt = this.nowMs();
+      if (message === "pong") {
+        const waiters = this.probes.get(ws);
+        if (waiters) {
+          this.probes.delete(ws);
+          for (const done of waiters) done();
+        }
+        return;
       }
-      return;
     }
     return super.webSocketMessage(socket, message);
   }
 
-  async probe(timeoutMs = 1500): Promise<boolean> {
+  async probe(timeoutMs = 1500, maxAgeMs = 15_000): Promise<boolean> {
     const hand = this.ctx
       .getWebSockets("hand")
       .find((socket) => socket.readyState === WebSocket.OPEN);
     if (!hand) return false;
+    if (maxAgeMs > 0 && this.nowMs() - this.lastAliveAt < maxAgeMs) return true;
     if (!(await this.ctx.storage.get<boolean>("probeable"))) return true;
     const alive = await new Promise<boolean>((resolve) => {
       let settled = false;
@@ -72,7 +83,8 @@ export class HandRelay extends BaseHandRelay {
         finish(false);
       }
     });
-    if (!alive) await this.disconnectHand("hand did not answer liveness probe");
+    if (alive) this.lastAliveAt = this.nowMs();
+    else await this.disconnectHand("hand did not answer liveness probe");
     return alive;
   }
 }
@@ -167,6 +179,7 @@ const runtime = (
   releases: Releases,
   peers: Peers,
   hands: () => Promise<Hand[]>,
+  kick?: () => void,
 ) => {
   const instances = Object.keys(inference(env));
   storage.transactionSync(() => {
@@ -185,7 +198,7 @@ const runtime = (
   );
   return ManagedRuntime.make(
     handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, hands).pipe(
-      Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers)),
+      Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers, kick)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(
         Layer.mergeAll(
@@ -214,8 +227,15 @@ export class Environment extends DurableObject<Env> {
     this.machine = new Machines(ctx.storage, env.HANDS);
     this.feedback = new FeedbackStore(ctx.storage);
     this.peers = new Peers(ctx.storage);
-    this.services = runtime(ctx.storage, env, this.releases, this.peers, () =>
-      this.machine.hands(),
+    this.services = runtime(
+      ctx.storage,
+      env,
+      this.releases,
+      this.peers,
+      () => this.machine.hands(),
+      () => {
+        ctx.waitUntil(this.alarm().catch(() => {}));
+      },
     );
     const bridges = ctx.getWebSockets("peer").filter((ws) => ws.readyState === 1);
     // A deploy can discard a bridge without running its close handler.

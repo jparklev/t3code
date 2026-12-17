@@ -52,6 +52,7 @@ export class Peers {
     string,
     { link: PeerLinkSummary; targets: readonly Target[]; client: Client }
   >();
+  private refreshedAt = 0;
   private readonly storage;
   constructor(storage: DurableObjectStorage) {
     this.storage = storage;
@@ -102,8 +103,11 @@ export class Peers {
       Effect.scoped,
     );
   }
-  // A link can drop while its bridge stays connected, so ask each bridge again.
-  refresh() {
+  // A link can drop while its bridge stays connected, so ask each bridge again (cached 15s).
+  refresh(maxAgeMs = 15_000) {
+    const now = DateTime.toEpochMillis(DateTime.nowUnsafe());
+    if (maxAgeMs > 0 && now - this.refreshedAt < maxAgeMs) return Effect.void;
+    this.refreshedAt = now;
     const { routes } = this;
     const clients = new Set(Array.from(routes.values(), (r) => r.client));
     return Effect.forEach(

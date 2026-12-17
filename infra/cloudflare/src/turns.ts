@@ -575,6 +575,7 @@ const make = Effect.fn("Turns.make")(function* (
   instances: readonly string[],
   releases: Releases,
   peers: Peers,
+  kick?: () => void,
 ) {
   const sink = yield* EventSinkV2;
   const projections = yield* ProjectionStoreV2;
@@ -642,6 +643,7 @@ const make = Effect.fn("Turns.make")(function* (
       },
     });
     yield* Effect.promise(() => storage.setAlarm(DateTime.toEpochMillis(now)));
+    kick?.();
     return events;
   });
   const dispatch = Effect.fn("Turns.dispatch")(function* (
@@ -795,6 +797,7 @@ const make = Effect.fn("Turns.make")(function* (
       ],
     });
     yield* changed;
+    if (!queueBehind) kick?.();
     return { sequence: receipt.resultSequence };
   });
   const interrupt = Effect.fn("Turns.interrupt")(function* (cmd: InterruptCmd) {
@@ -1608,4 +1611,5 @@ export const turnsLayer = (
   instances: readonly string[],
   releases: Releases,
   peers: Peers,
-) => Layer.effect(Turns, make(storage, env, instances, releases, peers));
+  kick?: () => void,
+) => Layer.effect(Turns, make(storage, env, instances, releases, peers, kick));

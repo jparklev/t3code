@@ -56,10 +56,57 @@ const hmac = (secret: string) =>
     "verify",
   ]);
 
+export const artifactPrefix = (projectId: string) =>
+  `v1/${encodeURIComponent(projectId)}/artifacts/`;
 export const artifactHtmlKey = (projectId: string, id: string) =>
-  `v1/${encodeURIComponent(projectId)}/artifacts/${id}.html`;
+  `${artifactPrefix(projectId)}${id}.html`;
 export const artifactMetaKey = (projectId: string, id: string) =>
-  `v1/${encodeURIComponent(projectId)}/artifacts/${id}.json`;
+  `${artifactPrefix(projectId)}${id}.json`;
+
+export type ArtifactSummary = {
+  artifactId: string;
+  title: string;
+  height: number;
+  createdAt: number;
+  hasQueries: boolean;
+};
+
+export async function listArtifacts(bucket: R2Bucket, projectId: string, limit = 25) {
+  const prefix = artifactPrefix(projectId);
+  const listed = await bucket.list({ prefix, include: ["customMetadata"] });
+  const htmlObjects = listed.objects.filter((o) => o.key.endsWith(".html"));
+  const items = await Promise.all(
+    htmlObjects.map(async (obj): Promise<ArtifactSummary | null> => {
+      const artifactId = obj.key.slice(prefix.length, -5);
+      if (!artifactId) return null;
+      const cm = obj.customMetadata;
+      if (cm?.title) {
+        return {
+          artifactId,
+          title: cm.title,
+          height: clampHtmlRenderHeight(Number(cm.height) || 400),
+          createdAt: Number(cm.createdAt) || obj.uploaded.getTime(),
+          hasQueries: cm.hasQueries === "1",
+        };
+      }
+      const metaObj = await bucket.get(artifactMetaKey(projectId, artifactId)).catch(() => null);
+      if (!metaObj) return null;
+      const meta = (await metaObj.json().catch(() => null)) as Meta | null;
+      if (!meta?.title) return null;
+      return {
+        artifactId,
+        title: meta.title,
+        height: clampHtmlRenderHeight(meta.height),
+        createdAt: meta.createdAt || obj.uploaded.getTime(),
+        hasQueries: Object.keys(meta.queries ?? {}).length > 0,
+      };
+    }),
+  );
+  return items
+    .filter((item): item is ArtifactSummary => item !== null)
+    .toSorted((a, b) => b.createdAt - a.createdAt)
+    .slice(0, limit);
+}
 
 export function parseArtifactAttachmentId(id: string) {
   const m = ARTIFACT_RE.exec(id);
@@ -72,7 +119,7 @@ export const publishArtifactTool: Contracts.HostTool = {
   description: [
     "Publish interactive HTML or Observable Plot charts inline above your reply.",
     "Pass libraries: ['plot'] to inline pinned window.d3 and window.Plot offline (connect-src is none; use y: { zero: true }, not domain: [0, null]).",
-    "Declare optional read-only queries callable via await window.t3.query(name, params): either connector ('<server>__<tool>', optional fixed input) or cmd (isolated cloudflare container receiving validated params JSON on stdin).",
+    "Declare optional queries callable via await window.t3.query(name, params): either connector ('<server>__<tool>', optional fixed input) or cmd (isolated Cloudflare container with no Worker secrets, receiving validated params JSON on stdin).",
     HTML_RENDER_LAYOUT_GUIDE,
     HTML_RENDER_THEME_GUIDE,
   ].join(" "),
@@ -180,6 +227,12 @@ export async function publishArtifact(bucket: R2Bucket, projectId: string, raw: 
   await Promise.all([
     bucket.put(artifactHtmlKey(projectId, artifactId), doc, {
       httpMetadata: { contentType: "text/html; charset=utf-8" },
+      customMetadata: {
+        title,
+        height: String(height),
+        createdAt: String(meta.createdAt),
+        hasQueries: Object.keys(queries).length ? "1" : "0",
+      },
     }),
     bucket.put(artifactMetaKey(projectId, artifactId), JSON.stringify(meta), {
       httpMetadata: { contentType: "application/json" },
@@ -209,7 +262,7 @@ export async function signArtifactAssetUrl(
   projectId: string,
   artifactId: string,
   fileName: string | undefined,
-  ttlMs = 30 * 60_000,
+  ttlMs = 24 * 60 * 60_000,
 ) {
   const expiresAt = nowMs() + ttlMs;
   const payload = b64u(JSON.stringify({ p: projectId, a: artifactId, e: expiresAt }));
@@ -259,10 +312,11 @@ export async function serveArtifactAsset(
   const obj = await bucket.get(artifactHtmlKey(claims.p, claims.a));
   if (!obj) return new Response(null, { status: 404 });
   const rawHtml = await obj.text();
-  const themed = rawHtml.includes("--plot-background:")
+  const hasPlotV2 = rawHtml.includes("t3-plot-v2") || rawHtml.includes('"-axis tick label"');
+  const themed = hasPlotV2
     ? rawHtml
     : rawHtml +
-      '<style>[class*="plot-"]{--plot-background:var(--popover);color:var(--foreground)}[class*="plot-"] [aria-label="tip"] path{stroke:var(--border)}</style>';
+      '<style data-t3-plot="t3-plot-v2">[class*="plot-"]{--plot-background:var(--background);color:var(--foreground);font-family:var(--font-sans)}[class*="plot-"] [aria-label$="-axis tick label"],[class*="plot-"] [aria-label$="-axis label"]{fill:var(--muted-foreground)}[class*="plot-"] [aria-label$="-axis tick"],[class*="plot-"] [aria-label$="-grid"]{stroke:var(--muted-foreground);stroke-opacity:.22}[class*="plot-"] [aria-label="tip"]{--plot-background:var(--popover);color:var(--popover-foreground)}[class*="plot-"] [aria-label="tip"] path{stroke:color-mix(in srgb,var(--foreground) 18%,var(--popover));filter:drop-shadow(0 4px 12px color-mix(in srgb,black 28%,transparent))}</style>';
   const html =
     themed + (url.searchParams.has(HTML_RENDER_FULLSCREEN_PARAM) ? HTML_RENDER_ESCAPE_SCRIPT : "");
   return new Response(request.method === "HEAD" ? null : html, {
@@ -290,7 +344,6 @@ function parseJsonOrText(text: string): unknown {
 export class ArtifactQueryRunner {
   private readonly active = new Set<string>();
   private readonly hits = new Map<string, number[]>();
-  private readonly synced = new Map<string, string>();
 
   async run(
     projectId: string,
@@ -306,14 +359,15 @@ export class ArtifactQueryRunner {
   ) {
     if (!/^[a-zA-Z0-9_-]{8,64}$/.test(artifactId) || !NAME_RE.test(name))
       throw new Error("Invalid artifact query.");
-    const key = `${projectId}:${artifactId}`;
-    if (this.active.has(key)) throw new Error("A query is already running for this artifact.");
+    // Lock per project so two artifacts cannot interleave syncWorkspace and exec on the shared container.
+    if (this.active.has(projectId)) throw new Error("A query is already running for this project.");
+    const hitKey = `${projectId}:${artifactId}`;
     const now = nowMs();
-    const recent = (this.hits.get(key) ?? []).filter((t) => now - t < 60_000);
+    const recent = (this.hits.get(hitKey) ?? []).filter((t) => now - t < 60_000);
     if (recent.length >= 30) throw new Error("Artifact query rate limit reached.");
     recent.push(now);
-    this.hits.set(key, recent);
-    this.active.add(key);
+    this.hits.set(hitKey, recent);
+    this.active.add(projectId);
 
     try {
       const metaObj = await deps.bucket.get(artifactMetaKey(projectId, artifactId));
@@ -346,7 +400,7 @@ export class ArtifactQueryRunner {
         if (!deps.cloudTest) throw new Error("Cloudflare container is unavailable.");
         const box = deps.cloudTest.getByName(`artifact-${projectId}`);
         const rev = await deps.currentRevision(projectId).catch(() => null);
-        if (rev && this.synced.get(projectId) !== rev) {
+        if (rev && !(await box.hasSyncedRevision(rev))) {
           const stream = await checkoutStream(deps.bucket, {
             projectId,
             revision: rev,
@@ -354,7 +408,8 @@ export class ArtifactQueryRunner {
             timeoutSeconds: 30,
             target: "cloudflare",
           });
-          if ((await box.syncWorkspace(stream)).ok) this.synced.set(projectId, rev);
+          const sync = await box.syncWorkspace(stream, rev);
+          if (!sync.ok) throw new Error(sync.error ?? "Cloud container sync failed.");
         }
         const out = await box.exec({
           command: spec.cmd,
@@ -366,6 +421,7 @@ export class ArtifactQueryRunner {
           throw new Error(
             out.stderr.trim().slice(0, 400) || `Command exited with ${out.exit_code}.`,
           );
+        if (out.truncated) throw new Error("Artifact query output was truncated at 128 KB.");
         const parsed = parseJsonOrText(out.stdout);
         data =
           parsed === out.stdout ? { stdout: out.stdout, stderr: out.stderr, exitCode: 0 } : parsed;
@@ -374,11 +430,11 @@ export class ArtifactQueryRunner {
       }
 
       const json = JSON.stringify(data) ?? "null";
-      return enc.encode(json).byteLength <= 256 * 1024
-        ? { data, truncated: false }
-        : { data: { text: json.slice(0, 256 * 1024) }, truncated: true };
+      if (enc.encode(json).byteLength > 256 * 1024)
+        throw new Error("Artifact query result exceeded 256 KB.");
+      return { data, truncated: false };
     } finally {
-      this.active.delete(key);
+      this.active.delete(projectId);
     }
   }
 }

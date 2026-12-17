@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ProjectStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectStore.ts";
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
+import { listArtifacts } from "./artifacts.ts";
 import { catalog, toolKey } from "./connectors.ts";
 import type { Hand } from "./machine.ts";
 import { cloud, cloudNeon, type Target } from "./peerRpc.ts";
@@ -140,6 +141,7 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
   storage: DurableObjectStorage,
   env: Pick<
     Env,
+    | "REVISIONS"
     | "T3_CONNECTORS"
     | "T3_THREAD_SHARES"
     | "CLOUD_TEST"
@@ -161,8 +163,18 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
 
   const snapshot = Effect.fn("CloudProject.snapshot")(function* (projectId: ProjectId) {
     yield* known(projectId);
-    const connectors = yield* catalog(projectId, env.T3_CONNECTORS);
     const { off, execution } = saved(storage, projectId);
+    const [connectors, targets, artifacts] = yield* Effect.all(
+      [
+        catalog(projectId, env.T3_CONNECTORS),
+        inventory(projectId, env, peers, hands),
+        Effect.tryPromise({
+          try: () => listArtifacts(env.REVISIONS, projectId),
+          catch: unreachable,
+        }).pipe(Effect.orElseSucceed(() => [])),
+      ],
+      { concurrency: "unbounded" },
+    );
     return {
       threadShares: threadShares(storage, projectId, env.T3_THREAD_SHARES),
       connectors: connectors.map(({ tools, ...connector }) => ({
@@ -173,7 +185,8 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
         })),
       })),
       execution,
-      targets: yield* inventory(projectId, env, peers, hands),
+      targets,
+      artifacts,
     } satisfies CloudProjectResources;
   });
   const read = (projectId: ProjectId) => peers.refresh().pipe(Effect.andThen(snapshot(projectId)));

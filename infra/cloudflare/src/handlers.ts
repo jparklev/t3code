@@ -705,10 +705,7 @@ export const handlers = (
                     tool,
                     input,
                   ),
-                currentRevision: async (pid) => {
-                  const rev = await env.PROJECT.getByName(pid).revisions();
-                  return "current" in rev && typeof rev.current === "string" ? rev.current : null;
-                },
+                currentRevision: async (pid) => env.PROJECT.getByName(pid).headRevision(),
               }),
             catch: (cause) =>
               new CloudProjectError({

@@ -40,12 +40,41 @@ samp {
   cursor: zoom-in;
 }
 
-/* Override Observable Plot's white --plot-background so tips and labels follow T3's theme. */
+/* Theme Observable Plot charts, axes, and tooltips for light and dark modes (t3-plot-v2). */
 [class*="plot-"] {
-  --plot-background: var(--popover);
+  --plot-background: var(--background);
   color: var(--foreground);
+  font-family: var(--font-sans);
+}
+
+[class*="plot-"] [aria-label$="-axis tick label"],
+[class*="plot-"] [aria-label$="-axis label"] {
+  fill: var(--muted-foreground);
+}
+
+[class*="plot-"] [aria-label$="-axis tick"],
+[class*="plot-"] [aria-label$="-grid"] {
+  stroke: var(--muted-foreground);
+  stroke-opacity: 0.22;
+}
+
+[class*="plot-"] [aria-label="tip"] {
+  --plot-background: var(--popover);
+  color: var(--popover-foreground);
 }
 
 [class*="plot-"] [aria-label="tip"] path {
-  stroke: var(--border);
+  stroke: color-mix(in srgb, var(--foreground) 18%, var(--popover));
+  filter: drop-shadow(0 4px 12px color-mix(in srgb, black 28%, transparent));
+}
+
+:where(button, input, select, textarea) {
+  font: inherit;
+  color: var(--foreground);
+}
+
+:where(input, select, textarea) {
+  background: var(--secondary);
+  border: 1px solid color-mix(in srgb, var(--foreground) 14%, var(--background));
+  border-radius: var(--radius);
 }

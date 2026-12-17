@@ -58,6 +58,28 @@ export class CloudTestContainer extends Container<unknown> {
   override envVars = {};
 
   private queue: Promise<unknown> = Promise.resolve();
+  private syncedRevision: string | null = null;
+
+  override onStart() {
+    this.syncedRevision = null;
+  }
+
+  override onStop() {
+    this.syncedRevision = null;
+  }
+
+  override onError(error: unknown) {
+    this.syncedRevision = null;
+    throw error;
+  }
+
+  async hasSyncedRevision(revision: string): Promise<boolean> {
+    if (this.syncedRevision !== revision) return false;
+    const state = await this.getState().catch(() => null);
+    if (state?.status === "healthy") return true;
+    this.syncedRevision = null;
+    return false;
+  }
 
   override async fetch() {
     return new Response(null, { status: 405 });
@@ -69,19 +91,24 @@ export class CloudTestContainer extends Container<unknown> {
     return next;
   }
 
-  async syncWorkspace(body: ReadableStream<Uint8Array>): Promise<{ ok: boolean; error?: string }> {
+  async syncWorkspace(
+    body: ReadableStream<Uint8Array>,
+    revision?: string,
+  ): Promise<{ ok: boolean; error?: string }> {
     return this.enqueue(async () => {
       const response = await this.containerFetch("http://runner.internal/sync", {
         method: "POST",
         headers: { "content-type": "application/octet-stream" },
         body,
       });
-      return (await response
+      const result = (await response
         .json()
         .catch(() => ({ ok: false, error: `HTTP ${response.status}` }))) as {
         ok: boolean;
         error?: string;
       };
+      this.syncedRevision = result.ok ? (revision ?? null) : null;
+      return result;
     });
   }
 

@@ -1,5 +1,6 @@
 import type { Contracts } from "nanocode-ts";
 import { LiveEvent, type Subagents, Tool } from "nanocode-ts/client";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 type Output = { input: string; output?: string };
@@ -79,12 +80,16 @@ export function timeline(requestId: string, send: (rows: Row[]) => Promise<void>
   let part = 0;
   let dirty = new Map<string, Row>();
   let writing: Promise<void> | undefined;
+  let lastSent = 0;
 
+  // Leading-edge flush: ship the first chunk at 0ms, then batch deltas every 150ms.
   const write = async () => {
     while (dirty.size) {
-      await Effect.runPromise(Effect.sleep("350 millis"));
+      const waitMs = Math.max(0, 150 - (DateTime.toEpochMillis(DateTime.nowUnsafe()) - lastSent));
+      if (waitMs > 0) await Effect.runPromise(Effect.sleep(`${waitMs} millis`));
       const batch = dirty;
       dirty = new Map();
+      lastSent = DateTime.toEpochMillis(DateTime.nowUnsafe());
       try {
         await send([...batch.values()]);
       } catch {

@@ -341,18 +341,10 @@ export async function runAgent(input: {
       },
     );
     if (thinking) await runtime.setThinking(thinking);
-    await input.progress({ type: "ready" });
-    await syncControl();
-    if (stop.signal.aborted) return null;
+    void input.progress({ type: "ready" }).catch(() => {});
     if (input.pollControl) {
       // oxlint-disable-next-line effecttsgo/global-timers -- Poll DO stop/steer control channel while driving a turn.
       controlTimer = setInterval(() => void syncControl(), 1000);
-    }
-    // Clear any stale pending turn left behind if a previous turn was stopped mid-flight.
-    for (const stale of await runtime.pending(input.session)) {
-      if (stale.report.request_id !== input.requestId) {
-        await runtime.cancel(input.session, stale.report.request_id, {}).catch(() => {});
-      }
     }
     const submitted = await runtime.submit(input.session, {
       request_id: input.requestId,
@@ -364,18 +356,39 @@ export async function runAgent(input: {
     });
     if (submitted.submitted !== "accepted" && submitted.submitted !== "existing")
       throw new Error("Nanocode rejected the turn");
-    while (
-      !stop.signal.aborted &&
-      (await runtime.pending(input.session)).some((t) => t.report.request_id === input.requestId)
-    ) {
-      await syncControl();
-      if (stop.signal.aborted) return null;
+    let cleanedStale = false;
+    let finishedReport: { status?: string; ok?: unknown } | undefined;
+    for (let first = true; !stop.signal.aborted; first = false) {
+      if (!first) {
+        if (
+          !(await runtime.pending(input.session)).some(
+            (t) => t.report.request_id === input.requestId,
+          )
+        )
+          break;
+        await syncControl();
+        if (stop.signal.aborted) return null;
+      }
       const result = await runtime.drive(input.requestId);
-      if (stop.signal.aborted || result.retry || result.busy || result.idle) return null;
+      if (stop.signal.aborted || result.retry || result.idle) return null;
+      if (result.busy) {
+        if (cleanedStale) return null;
+        cleanedStale = true;
+        for (const stale of await runtime.pending(input.session)) {
+          if (stale.report.request_id !== input.requestId) {
+            await runtime.cancel(input.session, stale.report.request_id, {}).catch(() => {});
+          }
+        }
+        continue;
+      }
+      if (result.finished?.report.request_id === input.requestId) {
+        finishedReport = result.finished.report;
+        break;
+      }
       if (result.waiting) await Effect.runPromise(Effect.sleep("500 millis"));
     }
     if (stop.signal.aborted) return null;
-    const report = (await runtime.turn(input.session, input.requestId))?.report;
+    const report = finishedReport ?? (await runtime.turn(input.session, input.requestId))?.report;
     const ok = report?.ok;
     if (
       report?.status !== "completed" ||
