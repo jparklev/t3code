@@ -67,6 +67,21 @@ describe("FeedbackStore backed by Nanocode Board", () => {
     };
     expect(claimed.ok).toBe(true);
     expect(claimed.claim).toBeTruthy();
+    expect(await store.readyCount()).toBe(0);
+
+    const released = (await store.boardAction({
+      action: "release",
+      id: submitted.id,
+      summary: "Needs user input",
+    })) as { ok: boolean; released: boolean };
+    expect(released).toEqual({ ok: true, id: submitted.id, released: true });
+    expect(await store.readyCount()).toBe(1);
+
+    const reclaimed = (await store.boardAction({ action: "claim", id: submitted.id })) as {
+      ok: boolean;
+      claim: string;
+    };
+    expect(reclaimed.ok).toBe(true);
 
     await store.boardAction({
       action: "reply",
@@ -77,7 +92,7 @@ describe("FeedbackStore backed by Nanocode Board", () => {
     const finished = (await store.boardAction({
       action: "finish",
       id: submitted.id,
-      claim: claimed.claim,
+      claim: reclaimed.claim,
       outcome: "done",
       summary: "Verified label persistence across bwrap shells.",
     })) as { ok: boolean };

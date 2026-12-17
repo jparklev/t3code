@@ -784,7 +784,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       hands && hands.attached.length > 1
         ? "Compute routing: local WASM has no network or native binaries (use it for reading, editing, git, and quick scripts); prefer personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, ~/.local/bin/agent-browser on lab-1) and network/RPC work; use hand 'cloudflare' as fallback when personal Hands are offline or for isolated container runs. Use copy_from_hand to copy screenshots, videos, or binary files from a Hand into /workspace in one call."
         : "",
-      "Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional queries) to render interactive visuals inline.",
+      "Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional queries) to render interactive visuals inline. In Code Mode cells, pass a base64 data URI (not a file path) to image(), or call Read on a /workspace image after copy_from_hand.",
     ]
       .filter(Boolean)
       .join(" ");

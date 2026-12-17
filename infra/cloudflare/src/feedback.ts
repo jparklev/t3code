@@ -78,19 +78,22 @@ export const fleetBoardTool: Contracts.HostTool = {
   name: "fleet_board",
   effect: "external",
   description:
-    "Manage the Cloudflare Nanocode fleet-feedback Board: list open/all items, claim with a lease, add a reply note, finish ('done' or 'failed'), or cancel.",
+    "Manage the Cloudflare Nanocode fleet-feedback Board: list open/all items, claim with a lease, add a reply note, release a claim back to open, finish ('done' or 'failed'), or cancel.",
   parameters: {
     type: "object",
     required: ["action"],
     additionalProperties: false,
     properties: {
-      action: { type: "string", enum: ["list", "claim", "reply", "finish", "cancel"] },
+      action: { type: "string", enum: ["list", "claim", "release", "reply", "finish", "cancel"] },
       status: {
         type: "string",
         enum: ["open", "done", "all"],
         description: "For list (default 'open').",
       },
-      id: { type: "string", description: "Board task id (for claim, reply, finish, cancel)." },
+      id: {
+        type: "string",
+        description: "Board task id (for claim, release, reply, finish, cancel).",
+      },
       claim: { type: "string", description: "Optional claim token returned by claim." },
       body: { type: "string", description: "Reply text (for reply)." },
       outcome: {
@@ -98,7 +101,7 @@ export const fleetBoardTool: Contracts.HostTool = {
         enum: ["done", "failed"],
         description: "For finish (default 'done').",
       },
-      summary: { type: "string", description: "Outcome summary or cancel reason." },
+      summary: { type: "string", description: "Outcome summary, release note, or cancel reason." },
     },
   },
 };
@@ -297,6 +300,20 @@ export class FeedbackStore {
         : { error: `Could not claim ${id}: ${claimed.rejection.kind}` };
     }
 
+    if (action === "release") {
+      let claim = typeof input.claim === "string" && input.claim.trim() ? input.claim.trim() : "";
+      if (!claim) claim = (await b.task(id))?.claim ?? "";
+      if (!claim) return { error: `Item ${id} is not claimed.` };
+      const note =
+        typeof input.summary === "string" && input.summary.trim()
+          ? input.summary.trim().slice(0, 1000)
+          : undefined;
+      const res = await b.release(id, claim, note);
+      return res.ok
+        ? { ok: true, id, released: true }
+        : { error: `Release failed: ${res.rejection.kind}` };
+    }
+
     if (action === "reply") {
       const body = typeof input.body === "string" ? input.body.trim().slice(0, 4000) : "";
       if (!body) return { error: "body is required." };
@@ -338,6 +355,6 @@ export class FeedbackStore {
       return { ok: true, id, cancelled: true };
     }
 
-    return { error: "Unknown action. Use list, claim, reply, finish, or cancel." };
+    return { error: "Unknown action. Use list, claim, release, reply, finish, or cancel." };
   }
 }

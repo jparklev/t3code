@@ -84,6 +84,8 @@ function bwrapArgs(workdir, command) {
   }
   const gitconfig = NodePath.join(home, ".gitconfig");
   if (NodeFS.existsSync(gitconfig)) args.push("--ro-bind", gitconfig, gitconfig);
+  const gitConfigDir = NodePath.join(home, ".config/git");
+  if (NodeFS.existsSync(gitConfigDir)) args.push("--ro-bind", gitConfigDir, gitConfigDir);
   const handShare = NodePath.join(home, ".local/share/t3-cloudflare");
   if (NodeFS.existsSync(handShare)) args.push("--tmpfs", handShare);
   for (const root of roots) {
@@ -116,6 +118,9 @@ function seatbeltProfile() {
   const gitconfig = NodePath.join(home, ".gitconfig");
   if (NodeFS.existsSync(gitconfig))
     lines.push(`(allow file-read-data (literal ${sbplString(real(gitconfig))}))`);
+  const gitConfigDir = NodePath.join(home, ".config/git");
+  if (NodeFS.existsSync(gitConfigDir))
+    lines.push(`(allow file-read-data (subpath ${sbplString(real(gitConfigDir))}))`);
   const handShare = NodePath.join(home, ".local/share/t3-cloudflare");
   if (NodeFS.existsSync(handShare))
     lines.push(`(deny file-read-data file-write* (subpath ${sbplString(real(handShare))}))`);
