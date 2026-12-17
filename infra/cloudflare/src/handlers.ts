@@ -11,6 +11,7 @@ import {
   signWorkspaceAssetUrl,
 } from "./artifacts.ts";
 import { disabledTools, makeResources, projectRevisions } from "./resources.ts";
+import type { FeedbackStore } from "./feedback.ts";
 import type { Hand } from "./machine.ts";
 import type { Env } from "./worker.ts";
 import { proposalKey } from "./proposal.ts";
@@ -120,6 +121,7 @@ export const handlers = (
   storage: DurableObjectStorage,
   env: Env,
   hands: () => Promise<Hand[]>,
+  feedback?: FeedbackStore,
 ) =>
   group.toLayer(
     Effect.gen(function* () {
@@ -130,7 +132,7 @@ export const handlers = (
       const receipts = yield* CommandReceiptStoreV2;
       const turns = yield* Turns;
       const { revision, changed, serial, schedule } = turns;
-      const resources = yield* makeResources(storage, env, turns.peers, hands);
+      const resources = yield* makeResources(storage, env, turns.peers, hands, feedback);
       const artifactQueries = new ArtifactQueryRunner();
       const revisions = Effect.fn("CloudProject.revisions")(function* (
         projectId: ProjectId,

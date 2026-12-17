@@ -15,6 +15,7 @@ import * as Option from "effect/Option";
 import { ProjectStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectStore.ts";
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { listArtifacts } from "./artifacts.ts";
+import type { FeedbackStore } from "./feedback.ts";
 import { catalog, toolKey } from "./connectors.ts";
 import type { Hand } from "./machine.ts";
 import { cloud, cloudNeon, type Target } from "./peerRpc.ts";
@@ -154,6 +155,7 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
   >,
   peers: Peers,
   hands: () => Promise<Hand[]>,
+  feedback?: FeedbackStore,
 ) {
   const projects = yield* ProjectStoreV2;
   const projections = yield* ProjectionStoreV2;
@@ -165,7 +167,7 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
   const snapshot = Effect.fn("CloudProject.snapshot")(function* (projectId: ProjectId) {
     yield* known(projectId);
     const { off, execution } = saved(storage, projectId);
-    const [connectors, targets, artifacts] = yield* Effect.all(
+    const [connectors, targets, artifacts, board] = yield* Effect.all(
       [
         catalog(projectId, env.T3_CONNECTORS),
         inventory(projectId, env, peers, hands),
@@ -173,6 +175,12 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
           try: () => listArtifacts(env.REVISIONS, projectId),
           catch: unreachable,
         }).pipe(Effect.orElseSucceed(() => [])),
+        feedback
+          ? Effect.tryPromise({
+              try: () => feedback.summary(),
+              catch: unreachable,
+            }).pipe(Effect.orElseSucceed(() => []))
+          : Effect.succeed([]),
       ],
       { concurrency: "unbounded" },
     );
@@ -191,6 +199,7 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
         ...rest,
         ...(threadId ? { threadId: ThreadId.make(threadId) } : {}),
       })),
+      ...(board.length ? { board } : {}),
     } satisfies CloudProjectResources;
   });
   const read = (projectId: ProjectId) => peers.refresh().pipe(Effect.andThen(snapshot(projectId)));

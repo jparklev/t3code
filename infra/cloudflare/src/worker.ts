@@ -1,11 +1,13 @@
-import type { Contracts } from "nanocode-ts";
+import { Board, type Contracts } from "nanocode-ts";
+import { Sql } from "nanocode-ts/cloudflare";
+import boardModule from "nanocode-ts/nanocode_board.wasm";
 import { connectors, callConnector } from "./connectors.ts";
 import { disabledTools, projectRevisions, executionDefaults, inventory } from "./resources.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { Peers } from "./peers.ts";
 import { readHome } from "./instructions.ts";
 import { cloud, cloudCodex, cloudNeon, type Delegation, type Target } from "./peerRpc.ts";
-import { FeedbackStore, type FeedbackReport } from "./feedback.ts";
+import { FeedbackStore, parseFeedbackInput, type FeedbackReport } from "./feedback.ts";
 import { Releases } from "./releases.ts";
 
 import { Machines, type Hand } from "./machine.ts";
@@ -134,6 +136,7 @@ const runtime = (
   releases: Releases,
   peers: Peers,
   hands: () => Promise<Hand[]>,
+  feedback: FeedbackStore,
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
 ) => {
@@ -159,8 +162,10 @@ const runtime = (
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, hands).pipe(
-      Layer.provideMerge(turnsLayer(storage, env, instances, releases, peers, kick, scheduleTitle)),
+    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, hands, feedback).pipe(
+      Layer.provideMerge(
+        turnsLayer(storage, env, instances, releases, peers, kick, scheduleTitle, feedback),
+      ),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(
         Layer.mergeAll(
@@ -187,7 +192,17 @@ export class Environment extends DurableObject<Env> {
     this.storage = ctx.storage;
     this.releases = new Releases(ctx.storage);
     this.machine = new Machines(ctx.storage, env.HANDS);
-    this.feedback = new FeedbackStore(ctx.storage);
+    this.feedback = new FeedbackStore(ctx.storage, () =>
+      Board.open({
+        module: boardModule,
+        sql: Sql.create(ctx.storage),
+        scope: "fleet-feedback",
+        actor: "agent:fleet",
+      }).then(async (board) => {
+        await board.setTextLimit(null, { key: "fleet-feedback-text-limit" }).catch(() => {});
+        return board;
+      }),
+    );
     this.peers = new Peers(ctx.storage);
     this.services = runtime(
       ctx.storage,
@@ -195,6 +210,7 @@ export class Environment extends DurableObject<Env> {
       this.releases,
       this.peers,
       () => this.machine.hands(),
+      this.feedback,
       () => {
         ctx.waitUntil(this.alarm().catch(() => {}));
       },
@@ -334,6 +350,9 @@ export class Environment extends DurableObject<Env> {
   async submitFeedback(report: Omit<FeedbackReport, "id" | "created_at">) {
     return this.feedback.submit(report);
   }
+  async fleetBoard(input: unknown) {
+    return this.feedback.boardAction(input);
+  }
   async progress(threadId: string, runId: string, update: Progress) {
     await this.services.runPromise(
       Effect.flatMap(Turns, (t) => t.progress(threadId, runId, update)),
@@ -431,6 +450,46 @@ export class Environment extends DurableObject<Env> {
         { reports: this.feedback.list() },
         { headers: { "Cache-Control": "no-store" } },
       );
+    }
+    if (path === "/machine/feedback" && request.method === "POST") {
+      const authHeader = request.headers.get("Authorization");
+      const isMachine = await bearerMatches(
+        authHeader,
+        this.env.T3_ADMIN ? this.env.T3_MACHINE : this.env.T3_TOKEN,
+      );
+      const isAdmin = this.env.T3_ADMIN
+        ? await bearerMatches(authHeader, this.env.T3_ADMIN)
+        : false;
+      if (!isMachine && !isAdmin) return new Response(null, { status: 401 });
+      const raw = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!raw) return Response.json({ error: "Expected JSON body." }, { status: 400 });
+      try {
+        const parsed = parseFeedbackInput(raw);
+        const report = await this.feedback.submit({
+          ...parsed,
+          host: typeof raw.host === "string" && raw.host.trim() ? raw.host.trim() : "external",
+          provider:
+            typeof raw.provider === "string" && raw.provider.trim()
+              ? raw.provider.trim()
+              : "external",
+          model: typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : "external",
+          project:
+            typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : "fleet",
+          thread_id:
+            typeof raw.thread_id === "string" && raw.thread_id.trim()
+              ? raw.thread_id.trim()
+              : "external",
+        });
+        return Response.json(
+          { ok: true, id: report.id, kind: report.kind },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      } catch (error) {
+        return Response.json(
+          { error: error instanceof Error ? error.message : String(error) },
+          { status: 400 },
+        );
+      }
     }
     if (path === "/machine/feedback/ack" && request.method === "POST") {
       const authHeader = request.headers.get("Authorization");

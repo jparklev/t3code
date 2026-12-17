@@ -75,12 +75,27 @@ export const CloudProjectArtifact = Schema.Struct({
 });
 export type CloudProjectArtifact = typeof CloudProjectArtifact.Type;
 
+export const CloudProjectBoardTask = Schema.Struct({
+  id: Schema.String,
+  scope: Schema.String,
+  title: Schema.String,
+  stage: Schema.String,
+  kind: Schema.optionalKey(Schema.String),
+  host: Schema.optionalKey(Schema.String),
+  details: Schema.optionalKey(Schema.String),
+  outcome: Schema.optionalKey(Schema.String),
+  replies: Schema.Array(Schema.Struct({ by: Schema.String, body: Schema.String })),
+  createdAt: Schema.optionalKey(Schema.String),
+});
+export type CloudProjectBoardTask = typeof CloudProjectBoardTask.Type;
+
 export const CloudProjectResources = Schema.Struct({
   threadShares: Schema.Array(CloudProjectThreadShare),
   connectors: Schema.Array(CloudProjectConnector),
   execution: CloudProjectExecution,
   targets: Schema.Array(CloudProjectTarget),
   artifacts: Schema.optionalKey(Schema.Array(CloudProjectArtifact)),
+  board: Schema.optionalKey(Schema.Array(CloudProjectBoardTask)),
 });
 export type CloudProjectResources = typeof CloudProjectResources.Type;
 

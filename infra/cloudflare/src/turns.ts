@@ -47,6 +47,7 @@ import { modelSelectionsEqual } from "../../../packages/shared/src/model.ts";
 
 import { readSettings } from "./browser.ts";
 import { makeSchedule, supported } from "./schedule.ts";
+import type { FeedbackStore } from "./feedback.ts";
 import { generateThreadTitle, shouldGenerateTitle } from "./title.ts";
 
 type Dispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }>;
@@ -580,6 +581,7 @@ const make = Effect.fn("Turns.make")(function* (
   peers: Peers,
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
+  feedback?: FeedbackStore,
 ) {
   const sink = yield* EventSinkV2;
   const projections = yield* ProjectionStoreV2;
@@ -1007,7 +1009,13 @@ const make = Effect.fn("Turns.make")(function* (
     pending: () => pending().length > 0,
     changed,
     runGate: (projectId, script) =>
-      Effect.promise(async () => (await open(projectId)).runGate(script)),
+      Effect.promise(async () => {
+        if (script.trim() === "@board:fleet-feedback" && feedback) {
+          const count = await feedback.readyCount();
+          return { ok: count > 0, exitCode: count > 0 ? 0 : 1 };
+        }
+        return (await open(projectId)).runGate(script);
+      }),
     start: Effect.fn("Turns.startScheduled")(function* (
       task: ScheduledTask,
       promptOverride?: string,
@@ -1695,4 +1703,9 @@ export const turnsLayer = (
   peers: Peers,
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
-) => Layer.effect(Turns, make(storage, env, instances, releases, peers, kick, scheduleTitle));
+  feedback?: FeedbackStore,
+) =>
+  Layer.effect(
+    Turns,
+    make(storage, env, instances, releases, peers, kick, scheduleTitle, feedback),
+  );

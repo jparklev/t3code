@@ -1,7 +1,7 @@
 import * as NodeBuffer from "node:buffer";
 import { unpack } from "../cloud-test/commands.ts";
 import { checkoutStream, withOverlay } from "./checkout.ts";
-import { feedbackTool, parseFeedbackInput } from "./feedback.ts";
+import { feedbackTool, fleetBoardTool, parseFeedbackInput } from "./feedback.ts";
 import {
   copyFromHand,
   copyFromHandTool,
@@ -813,6 +813,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       ...(native?.tools ?? []),
       ...(delegate ? [delegate.tool] : []),
       feedbackTool,
+      fleetBoardTool,
       publishArtifactTool,
       ...(hands ? [copyFromHandTool] : []),
       ...projectTools,
@@ -840,6 +841,9 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
             thread_id: job.threadId,
           });
           return { ok: true, id: report.id, kind: report.kind };
+        }
+        if (name === fleetBoardTool.name) {
+          return host.fleetBoard(input);
         }
         const subagentAllowed =
           subagentReadOnly.has(name) ||
