@@ -765,8 +765,8 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const resolvedDoc = await resolveInstructions(branch.fs, home);
     const computeHint =
       hands && hands.attached.length > 1
-        ? "Compute routing: local WASM has no network and no native binaries (use it for reading, editing, git, and quick scripts); prefer attached personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, headless /usr/bin/google-chrome on lab-1) and network/RPC work to save cloud cost; use hand 'cloudflare' only as fallback when personal Hands are offline or for isolated/parallel container bursts. Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional read-only queries) to render interactive visuals inline."
-        : "Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional read-only queries) to render interactive visuals inline.";
+        ? "Compute routing: local WASM has no network and no native binaries (use it for reading, editing, git, and quick scripts); prefer attached personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, headless /usr/bin/google-chrome on lab-1) and network/RPC work to save cloud cost; use hand 'cloudflare' only as fallback when personal Hands are offline or for isolated/parallel container bursts. In Code Mode, run commands on any hand with tools.Bash({ command, hand }) (Claude exposes Bash, not exec_command). Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional read-only queries) to render interactive visuals inline."
+        : "In Code Mode, run commands on any hand with tools.Bash({ command, hand }) (Claude exposes Bash, not exec_command). Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional read-only queries) to render interactive visuals inline.";
     const projectInstructions =
       [resolvedDoc, computeHint].filter(Boolean).join("\n\n") || undefined;
     const progress = async (update: Progress) => {

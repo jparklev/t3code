@@ -65,14 +65,16 @@ import { useEnvironmentQuerySelector } from "../../state/query";
 import { useTurnItemDetail } from "../../state/queries";
 import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
 import {
+  activeResource,
   formatResourceLabel,
+  hoveredResource,
   isCodeModeChildItem,
   parseHandWorkLabel,
+  pinnedResource,
   workEntryResourceKeys,
   type CodeCellLane,
   type CodeCellMeta,
 } from "./cloudHandsUi.logic";
-import { activeResource, hoveredResource, pinnedResource } from "./resourceFocus";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import type { MessageResolver } from "~/i18n/messages";

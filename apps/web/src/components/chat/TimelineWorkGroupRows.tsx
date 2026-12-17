@@ -66,8 +66,7 @@ import {
   workEntryIconName,
 } from "./TimelineWorkEntryRow.logic";
 import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
-import { codeCells } from "./cloudHandsUi.logic";
-import { activeResource } from "./resourceFocus";
+import { activeResource, codeCells } from "./cloudHandsUi.logic";
 import { useMcpServerIcon } from "./McpServerIconsContext";
 
 export const WorkGroupSection = memo(function WorkGroupSection({
