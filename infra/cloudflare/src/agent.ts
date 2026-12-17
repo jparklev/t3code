@@ -309,6 +309,10 @@ export async function runAgent(input: {
         ...(claude
           ? {
               claude_orchestration: orchestration,
+              // Code Mode routes only these Claude tools to Hands; without this, Hands also offer Codex's exec_command.
+              hand_tools: {
+                claude: { include: ["Bash", "Edit", "Read", "TaskOutput", "TaskStop", "Write"] },
+              },
               // Metered API keys need explicit T3 instructions; Claude plans keep the native harness prompt.
               ...("opus" in input.inference
                 ? {

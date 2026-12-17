@@ -775,13 +775,9 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       resolveInstructions(branch.fs, home),
       handsPromise,
     ]);
-    const isClaude = job.selection.instanceId === cloud.modelSelection.instanceId;
     const computeHint = [
       hands && hands.attached.length > 1
         ? "Compute routing: local WASM has no network or native binaries (use it for reading, editing, git, and quick scripts); prefer personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, headless /usr/bin/google-chrome on lab-1) and network/RPC work; use hand 'cloudflare' as fallback when personal Hands are offline or for isolated container runs."
-        : "",
-      isClaude
-        ? "In Code Mode, run hand commands with tools.Bash({ command, hand }) (not exec_command)."
         : "",
       "Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional queries) to render interactive visuals inline.",
     ]
