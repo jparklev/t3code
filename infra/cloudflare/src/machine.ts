@@ -283,9 +283,13 @@ async function dialBrain(
             return;
           }
           if (!webSocket) return fail("Hand relay refused brain connection");
-          webSocket.accept();
-          const accepted = webSocket as unknown as Contracts.MessageSocket;
+          const accepted = webSocket as unknown as Contracts.MessageSocket & {
+            binaryType?: string;
+          };
           socket = accepted;
+          try {
+            accepted.binaryType = "arraybuffer";
+          } catch {}
           const decoder = new Remote.WireDecoder(maxFrameBytes);
           const onMessage = (event: { data: unknown }) => {
             if (done) return;
@@ -308,9 +312,11 @@ async function dialBrain(
             }
           };
           const onClose = () => fail("hand closed before catalog");
+          // Attach listeners before accept() so buffered HandRelay catalog frames cannot be missed.
           accepted.addEventListener("message", onMessage);
           accepted.addEventListener("close", onClose);
           accepted.addEventListener("error", onClose);
+          webSocket.accept();
         })
         .catch((error) => fail(error instanceof Error ? error.message : String(error)));
     });
@@ -332,7 +338,7 @@ export async function connectHands(
       const relay = relays.getByName(name);
       let first: Awaited<ReturnType<typeof dialBrain>>;
       try {
-        first = await dialBrain(relay, 800);
+        first = await dialBrain(relay, 2500);
       } catch (error) {
         if (error instanceof Error && error.message === "hand handshake timed out") {
           void relay.probe(800, 0).catch(() => {});
