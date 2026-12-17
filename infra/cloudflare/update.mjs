@@ -9,6 +9,10 @@ import * as NodeTimersPromises from "node:timers/promises";
 const upstream = "https://github.com/pingdotgg/t3code.git";
 const fork = "https://github.com/jparklev/t3code.git";
 const branch = "cloudflare-do";
+const nanocodeReleases =
+  "https://api.github.com/repos/nanocodexyz/nanocode-ts/releases?per_page=10";
+const nanocodeUrlPattern =
+  /^https:\/\/github\.com\/nanocodexyz\/nanocode-ts\/releases\/download\/build-[0-9a-f]{7,40}\/nanocode-ts-[0-9a-f]{7,40}\.tgz$/;
 const base = new URL(process.argv[2]);
 const once = process.argv.includes("--once");
 const credentials = NodePath.join(NodeOS.homedir(), ".config/t3-cloudflare/admin.json");
@@ -42,7 +46,33 @@ const read = (dir, file) => NodeFS.readFileSync(NodePath.join(dir, file));
 const schema = once ? auth.T3_SCHEMA_SHA256 : sha256(read(import.meta.dirname, "schema.json"));
 const config = read(import.meta.dirname, "wrangler.jsonc");
 
-function release() {
+async function latestNanocodeTs() {
+  try {
+    const response = await fetch(nanocodeReleases, {
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": "t3-cloudflare-updater",
+        ...(auth.GITHUB_TOKEN ? { authorization: "Bearer " + auth.GITHUB_TOKEN } : {}),
+      },
+    });
+    if (!response.ok) return null;
+    const releases = await response.json();
+    if (!Array.isArray(releases)) return null;
+    for (const item of releases) {
+      if (item?.draft || item?.prerelease || !/^build-[0-9a-f]{7,40}$/.test(item?.tag_name ?? ""))
+        continue;
+      const asset = Array.isArray(item.assets)
+        ? item.assets.find((a) => nanocodeUrlPattern.test(a?.browser_download_url ?? ""))
+        : undefined;
+      if (asset) return { tag: item.tag_name, url: asset.browser_download_url };
+    }
+  } catch {}
+  return null;
+}
+
+async function release() {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-update-"));
   const worker = NodePath.join(root, "infra/cloudflare");
   let stage = "",
@@ -104,9 +134,29 @@ function release() {
     run("Upstream fetch", root, `git fetch --no-tags ${upstream} main`);
     at = " for upstream " + run("Upstream fetch", root, "git rev-parse --short FETCH_HEAD", true);
     run("Merge", root, "git merge --no-edit FETCH_HEAD");
-    const commit = run("Merge", root, "git rev-parse HEAD", true);
+    stage = "Nanocode check";
+    const pkgPath = NodePath.join(worker, "package.json");
+    const pkg = JSON.parse(NodeFS.readFileSync(pkgPath, "utf8"));
+    const nextNanocode = await latestNanocodeTs();
+    const bumpedNanocode =
+      nextNanocode && pkg.dependencies?.["nanocode-ts"] !== nextNanocode.url ? nextNanocode : null;
+    if (bumpedNanocode) {
+      pkg.dependencies["nanocode-ts"] = bumpedNanocode.url;
+      NodeFS.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+      run("Nanocode bump", root, ["git", "add", "infra/cloudflare/package.json"]);
+      run("Nanocode bump", root, [
+        "git",
+        "commit",
+        "--no-verify",
+        "-m",
+        "chore: bump nanocode-ts to " + bumpedNanocode.tag,
+      ]);
+      at += " + nanocode-ts " + bumpedNanocode.tag;
+    }
+    let commit = run("Merge", root, "git rev-parse HEAD", true);
     at = " at " + commit.slice(0, 12) + at;
-    if (deployed() === commit) return { ok: true, message: "Already current" + at };
+    if (!bumpedNanocode && deployed() === commit)
+      return { ok: true, message: "Already current" + at };
     // Only the pinned local Wrangler and Git see host credentials. Build an archive without
     // Git metadata in a fresh container, then upload exactly the tested bundle.
     const out = NodePath.join(root, ".git", "bundle");
@@ -132,12 +182,22 @@ function release() {
       "-ec",
       `tar xf /source.tar
        npm install -g pnpm@12.26.0
-       pnpm install --frozen-lockfile --ignore-scripts
+       pnpm install ${bumpedNanocode ? "--no-frozen-lockfile" : "--frozen-lockfile"} --ignore-scripts
        pnpm --dir infra/cloudflare run test
        pnpm exec effect-tsgo tsc --noEmit -p infra/cloudflare
        pnpm --dir infra/cloudflare run build -e hosted --outdir /out
-       cp infra/cloudflare/schema.json /out/`,
+       cp infra/cloudflare/schema.json /out/${bumpedNanocode ? "\n       cp pnpm-lock.yaml /out/pnpm-lock.yaml" : ""}`,
     ]);
+    if (bumpedNanocode) {
+      stage = "Lockfile update";
+      const lockOut = NodePath.join(out, "pnpm-lock.yaml");
+      NodeFS.copyFileSync(lockOut, NodePath.join(root, "pnpm-lock.yaml"));
+      NodeFS.rmSync(lockOut);
+      run("Lockfile update", root, ["git", "add", "pnpm-lock.yaml"]);
+      run("Lockfile update", root, ["git", "commit", "--no-verify", "--amend", "--no-edit"]);
+      commit = run("Lockfile update", root, "git rev-parse HEAD", true);
+      at = " at " + commit.slice(0, 12) + at.slice(at.indexOf(" for "));
+    }
     stage = "Bundle validation";
     for (const entry of NodeFS.readdirSync(out, { withFileTypes: true })) {
       if (
@@ -190,7 +250,7 @@ for (;;) {
     const job = await api();
     if (job) {
       if (job.id !== result?.id) {
-        result = { id: job.id, ...release() };
+        result = { id: job.id, ...(await release()) };
         console.log(result.message);
       }
       await api(result);

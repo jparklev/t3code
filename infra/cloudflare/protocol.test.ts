@@ -1086,7 +1086,7 @@ it.effect("keeps Hand and T3 link grants apart when one computer has both", () =
       targets.map((t) => [t.kind, t.id, t.status, t.access, t.capabilities.join()]),
       [
         ["workspace", "project", "online", "full-access", "files"],
-        ["container", "cloudflare", "offline", "isolated", "commands"],
+        ["container", "cloudflare", "offline", "isolated", "files,commands"],
         ["machine", "lab-1", "online", "full-access", "files,commands"],
         ["machine", "old", "offline", "full-access", "files,commands"],
         ["agent", "env-lab", "online", "approval-required", "tasks,project-files,threads"],
