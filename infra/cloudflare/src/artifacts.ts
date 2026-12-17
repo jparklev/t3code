@@ -258,9 +258,13 @@ export async function serveArtifactAsset(
     return new Response(null, { status: 403 });
   const obj = await bucket.get(artifactHtmlKey(claims.p, claims.a));
   if (!obj) return new Response(null, { status: 404 });
+  const rawHtml = await obj.text();
+  const themed = rawHtml.includes("--plot-background:")
+    ? rawHtml
+    : rawHtml +
+      '<style>[class*="plot-"]{--plot-background:var(--popover);color:var(--foreground)}[class*="plot-"] [aria-label="tip"] path{stroke:var(--border)}</style>';
   const html =
-    (await obj.text()) +
-    (url.searchParams.has(HTML_RENDER_FULLSCREEN_PARAM) ? HTML_RENDER_ESCAPE_SCRIPT : "");
+    themed + (url.searchParams.has(HTML_RENDER_FULLSCREEN_PARAM) ? HTML_RENDER_ESCAPE_SCRIPT : "");
   return new Response(request.method === "HEAD" ? null : html, {
     status: 200,
     headers: {

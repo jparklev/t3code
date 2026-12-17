@@ -39,3 +39,13 @@ samp {
 :where(img:not(a[href] img, button img)) {
   cursor: zoom-in;
 }
+
+/* Override Observable Plot's white --plot-background so tips and labels follow T3's theme. */
+[class*="plot-"] {
+  --plot-background: var(--popover);
+  color: var(--foreground);
+}
+
+[class*="plot-"] [aria-label="tip"] path {
+  stroke: var(--border);
+}

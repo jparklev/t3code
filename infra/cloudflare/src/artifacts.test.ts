@@ -100,7 +100,10 @@ describe("cloudflare live artifacts", () => {
     );
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Security-Policy")).toBe(ARTIFACT_CSP);
-    expect(await res.text()).toBe(htmlText);
+    const servedHtml = await res.text();
+    expect(servedHtml).toBe(htmlText);
+    expect(servedHtml).toMatch(/--plot-background:\s*var\(--popover\)/);
+    expect(servedHtml).toContain("stroke:var(--border)");
 
     const fullscreenRes = await serveArtifactAsset(
       { method: "GET", url: `https://example.test${signed.relativeUrl}?t3-fullscreen=` },
