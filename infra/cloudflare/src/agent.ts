@@ -2,7 +2,7 @@ import * as NodeBuffer from "node:buffer";
 import type { ModelSelection } from "@t3tools/contracts";
 import type { Progress } from "./project.ts";
 import { timeline } from "./timeline.ts";
-import { reasoning } from "./models.ts";
+import { modelName, reasoning } from "./models.ts";
 import type { AttachedHands } from "./machine.ts";
 import * as Effect from "effect/Effect";
 import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
@@ -272,11 +272,11 @@ export async function runAgent(input: {
               ...("opus" in input.inference
                 ? {
                     instructions: !("signal" in input.inference)
-                      ? "You are Claude Opus 5.5, a coding agent in a T3 project on Cloudflare. Use the provided filesystem and shell tools in /workspace. Shell commands and Git are virtual." +
+                      ? `You are ${modelName(input.selection)}, a coding agent in a T3 project on Cloudflare. Use the provided filesystem and shell tools in /workspace. Shell commands and Git are virtual.` +
                         (queue
                           ? " Await every delegate_task call before its cell ends. If one reports an unknown outcome, call it again with the same input to collect its results. The same input never starts new tasks in this turn."
                           : "")
-                      : "You are Claude Opus 5.5, a coding agent in a private Nanocode workspace on Cloudflare. Work only on the T3 task. Use the provided filesystem and shell tools in /workspace. Do not delegate, commit or publish. T3 returns a proposal for human review.",
+                      : `You are ${modelName(input.selection)}, a coding agent in a private Nanocode workspace on Cloudflare. Work only on the T3 task. Use the provided filesystem and shell tools in /workspace. Do not delegate, commit or publish. T3 returns a proposal for human review.`,
                   }
                 : {}),
               code_mode: !!cells,

@@ -4,7 +4,6 @@ import type { ModelSelection, ServerProviderModel } from "@t3tools/contracts";
 import { cloud } from "./peerRpc.ts";
 
 const catalog = (harness: string) => nanocode.harnesses.find((h) => h.id === harness)!.models;
-const luna = "gpt-6-luna";
 
 // T3 provider instances, with each default model first.
 const providers: Record<
@@ -15,14 +14,14 @@ const providers: Record<
     displayName: "Nanocode · Codex",
     option: "reasoningEffort",
     // Intersection of the pinned Codex WASM catalog and the subscription models.
-    catalog: catalog("codex")
-      .filter((entry) => entry.id !== "gpt-6.1-sol" && Plans.serves("codex", entry.id))
-      .sort((a, b) => Number(b.id === luna) - Number(a.id === luna)),
+    catalog: catalog("codex").filter(
+      (entry) => entry.id !== "gpt-6.1-sol" && Plans.serves("codex", entry.id),
+    ),
   },
   [cloud.modelSelection.instanceId]: {
     displayName: "Nanocode · Claude",
     option: "effort",
-    catalog: catalog("claude").filter((entry) => entry.id === cloud.modelSelection.model),
+    catalog: catalog("claude"),
   },
   antigravity: {
     displayName: "Nanocode · Antigravity",
@@ -33,31 +32,43 @@ const providers: Record<
 
 export const provider = (instance: string) => {
   const { displayName, option, catalog } = providers[instance]!;
-  const models = catalog.map(({ id: slug, name, effort: currentValue, efforts }, i) => ({
-    slug,
-    name: slug === "gemini-4-neon" ? "Gemini 4 Neon" : name,
-    isDefault: i === 0,
-    isCustom: false,
-    capabilities: {
-      optionDescriptors: [
-        {
-          type: "select" as const,
-          id: option,
-          label: "Reasoning",
-          currentValue,
-          options: efforts
-            .filter((value) => value !== "none")
-            .map((id) => ({
-              id,
-              label: id === "xhigh" ? "Extra high" : id[0]!.toUpperCase() + id.slice(1),
-              isDefault: id === currentValue,
-            })),
-        },
-      ],
-    },
-  })) satisfies ServerProviderModel[];
+  const models = catalog.map(({ id: slug, name, effort: currentValue, efforts }, i) => {
+    const options = efforts
+      .filter((value) => value !== "none")
+      .map((id) => ({
+        id,
+        label: id === "xhigh" ? "Extra high" : id[0]!.toUpperCase() + id.slice(1),
+        isDefault: id === currentValue,
+      }));
+    return {
+      slug,
+      name: slug === "gemini-4-neon" ? "Gemini 4 Neon" : name,
+      isDefault: i === 0,
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: options.length
+          ? [
+              {
+                type: "select" as const,
+                id: option,
+                label: "Reasoning",
+                currentValue,
+                options,
+              },
+            ]
+          : [],
+      },
+    };
+  }) satisfies ServerProviderModel[];
   return { displayName, models };
 };
+
+export function modelName(selection: ModelSelection) {
+  return (
+    providers[selection.instanceId]?.catalog.find((m) => m.id === selection.model)?.name ??
+    selection.model
+  );
+}
 
 export function reasoning(selection: ModelSelection) {
   const provider = providers[selection.instanceId];

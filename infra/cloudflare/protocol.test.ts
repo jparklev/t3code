@@ -744,9 +744,12 @@ it.live(
       NodeAssert.deepEqual(
         providers.map((p) => [p.instanceId, p.models[0]?.slug]),
         [
-          ["codex", "gpt-6-luna"],
+          ["codex", "gpt-6.3-astra"],
           ["claudeAgent", "claude-opus-5-5"],
         ],
+      );
+      NodeAssert.ok(
+        (providers.find((p) => p.instanceId === "claudeAgent")?.models.length ?? 0) > 1,
       );
       // A started thread can move to Opus and back. Codex then gets the earlier dialogue.
       for (const modelSelection of [
