@@ -242,6 +242,7 @@ export async function runAgent(input: {
           ? "https://chatgpt.com/backend-api/codex"
           : api;
     const attachedHands = !neon && input.hands?.attached.length ? input.hands : undefined;
+    const subagents = !neon && !("signal" in input.inference);
     await runtime.open(
       {
         provider,
@@ -286,7 +287,8 @@ export async function runAgent(input: {
         hands: !!attachedHands,
         ...(attachedHands ? { attached_hands: attachedHands.attached } : {}),
         host_cells: !!cells,
-        subagents: !neon && !("signal" in input.inference),
+        subagents,
+        ...(subagents ? { subagent_facts: "resume" as const } : {}),
         ...(input.delegation ? { tools: input.delegation.tools } : {}),
       },
       {

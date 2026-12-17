@@ -11,6 +11,7 @@ import { cloud } from "./peerRpc.ts";
 import { execution } from "./execution.ts";
 import { resolveInstructions } from "./instructions.ts";
 import { createShell } from "./shell.ts";
+import { threadTools } from "./threads.ts";
 import type { Edit } from "./proposal.ts";
 import type { Env } from "./worker.ts";
 
@@ -60,7 +61,7 @@ export async function execute(
   const { kv } = storage;
   const sql = Sql.create(storage);
   let workspace;
-  let native;
+  let native: ReturnType<typeof execution> | undefined;
   if (task.needs) {
     const source =
       kv.get<{ revision: string; edits: Edit[][] }>("source") ??
@@ -69,17 +70,7 @@ export async function execute(
     const { files, read } = await openRevision(store, source.revision, source.edits);
     const branch = await fork(sql, task.threadId, files, read);
     workspace = branch;
-    if (env.T3_ADMIN) {
-      const inherited = source.edits.flat().map(({ path, after }) => ({
-        path: "/workspace/" + path,
-        after: after === null ? null : new TextEncoder().encode(after),
-        mode: files.find((file) => file.path === path)?.mode ?? 0o644,
-      }));
-      native = execution(env, task.projectId, source.revision, async () => [
-        ...inherited,
-        ...(await branch.updates()),
-      ]);
-    }
+    if (env.T3_ADMIN || env.CLOUD_TEST) native = execution(env, task.projectId);
   }
   const fs = workspace?.fs ?? SqlFileSystem.create(sql, { scope: task.threadId });
   const host = env.ENVIRONMENT.getByName("default");
@@ -88,6 +79,17 @@ export async function execute(
   const projectInstructions = await resolveInstructions(fs, home);
   const session = kv.get<string>("session") ?? Contracts.sessionUuid();
   kv.put("session", session);
+  const readThreads = threadTools([]).filter((t) => t.name !== "t3_thread_wait");
+  const childTools = [...readThreads, ...(native?.tools ?? [])];
+  const childHost: NonNullable<Contracts.RuntimeOptions["tools"]> = {
+    async call(name, input, callSignal) {
+      callSignal.throwIfAborted();
+      if (readThreads.some((t) => t.name === name))
+        return host.conversation(task.threadId, task.threadId, name, input);
+      if (native?.tools.some((t) => t.name === name)) return native.call(name);
+      return { error: "Unknown tool." };
+    },
+  };
   const result = await runAgent({
     sql,
     session,
@@ -100,7 +102,7 @@ export async function execute(
         ? "Use the private /workspace snapshot. Make requested edits there, without committing. T3 will automatically return them as a proposal for review."
         : "This is a standalone investigation in an empty workspace. Only the answer returns."),
     inference: childInference,
-    ...(native ? { delegation: { tools: native.tools, host: { call: native.call } } } : {}),
+    delegation: { tools: childTools, host: childHost },
     workspace: shell.workspace(),
     progress: async (update) => host.progress(task.threadId, task.threadId, update),
     projectInstructions,

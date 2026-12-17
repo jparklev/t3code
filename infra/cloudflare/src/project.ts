@@ -755,6 +755,12 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       ...projectTools,
       ...remote,
     ];
+    const subagentReadOnly = new Set([
+      "t3_thread_search",
+      "t3_thread_list",
+      "t3_thread_read",
+      "project_history",
+    ]);
     const actions: NonNullable<Contracts.RuntimeOptions["tools"]> = {
       async call(name, input, signal, context) {
         signal.throwIfAborted();
@@ -770,7 +776,11 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           });
           return { ok: true, id: report.id, kind: report.kind };
         }
-        if (context.subagent) return { error: "Root tools only." };
+        const subagentAllowed =
+          subagentReadOnly.has(name) ||
+          (name === "project_memory" &&
+            ["list", "read"].includes(String((input as { action?: unknown } | null)?.action)));
+        if (context.subagent && !subagentAllowed) return { error: "Root tools only." };
         if (native?.tools.some((t) => t.name === name)) return native.call(name);
         if (name === delegate?.tool.name) return delegate.host.call(name, input, signal, context);
         if (conversations.some((t) => t.name === name))

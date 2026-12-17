@@ -746,7 +746,13 @@ const make = Effect.fn("Turns.make")(function* (
     const runId = RunId.make(requestId);
     const thread = yield* projections.findThread(source);
     const run = yield* projections.getRun(source, runId);
-    if (!thread || run?.status !== "running" || thread.lineage.relationshipToParent === "subagent")
+    const readOnly =
+      name === "t3_thread_search" || name === "t3_thread_list" || name === "t3_thread_read";
+    if (
+      !thread ||
+      run?.status !== "running" ||
+      (!readOnly && thread.lineage.relationshipToParent === "subagent")
+    )
       return yield* Effect.fail("Inactive root turn.");
     const { projectId } = thread;
     const dir = directory(
@@ -772,7 +778,7 @@ const make = Effect.fn("Turns.make")(function* (
         (!target ||
           target.deletedAt ||
           target.archivedAt ||
-          target.lineage.relationshipToParent === "subagent")
+          (isPost(input) && target.lineage.relationshipToParent === "subagent"))
       )
         return yield* Effect.fail(denied);
       if (!isPost(input)) {
