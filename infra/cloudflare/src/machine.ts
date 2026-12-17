@@ -247,6 +247,21 @@ export async function createLocalHand(
 }
 
 const DEFAULT_RECONNECT_DELAYS_MS = [300, 600, 1000, 1500, 2000, 2000, 2000, 2000] as const;
+const DEFAULT_BUSY_WAIT_MS = [200, 400, 600, 1000, 1500, 2000] as const;
+
+async function waitForIdleBrain(
+  relay: ReturnType<DurableObjectNamespace<HandRelay>["getByName"]>,
+  waitsMs: readonly number[],
+  shouldStop: () => boolean,
+) {
+  if (typeof relay.status !== "function") return;
+  for (const delayMs of waitsMs) {
+    if (shouldStop()) return;
+    const status = await relay.status().catch(() => null);
+    if (!status || status.brains === 0) return;
+    if (delayMs > 0) await Effect.runPromise(Effect.sleep(`${delayMs} millis`));
+  }
+}
 
 async function dialBrain(
   relay: ReturnType<DurableObjectNamespace<HandRelay>["getByName"]>,
@@ -329,13 +344,196 @@ export async function connectHands(
   relays: DurableObjectNamespace<HandRelay>,
   names: readonly string[],
   extras: Readonly<Record<string, HandExecutor>> = {},
-  options?: { retryDelaysMs?: readonly number[] },
+  options?: { retryDelaysMs?: readonly number[]; busyWaitMs?: readonly number[] },
 ): Promise<AttachedHands> {
   const executors = new Map<string, HandExecutor>(Object.entries(extras));
   const retryDelays = options?.retryDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS;
+  const busyWaits = options?.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS;
   await Promise.all(
     names.map(async (name) => {
       const relay = relays.getByName(name);
+      const makeManaged = (first: Awaited<ReturnType<typeof dialBrain>>): HandExecutor => {
+        const base = Remote.restore(first.socket, {
+          catalog: first.catalog,
+          frames: first.extra,
+          policy: { max_frame_bytes: maxFrameBytes, timeout_ms: 300_000, resumes: true },
+          wire: { decoder: first.decoder, encoder: new Remote.WireEncoder() },
+        });
+        let activeSocket = first.socket;
+        let disposed = false;
+        let reconnecting = false;
+        const attach = (socket: Contracts.MessageSocket) => {
+          activeSocket = socket;
+          socket.addEventListener("message", (event) => {
+            if (socket === activeSocket && !disposed) base.receive(event.data);
+          });
+          const onDrop = () => {
+            if (socket !== activeSocket || disposed || base.failure !== undefined) return;
+            base.park("runner disconnected");
+            if (reconnecting) return;
+            reconnecting = true;
+            void (async () => {
+              try {
+                for (const delayMs of retryDelays) {
+                  if (disposed || base.failure !== undefined) return;
+                  if (delayMs > 0) await Effect.runPromise(Effect.sleep(`${delayMs} millis`));
+                  if (disposed || base.failure !== undefined) return;
+                  try {
+                    const next = await dialBrain(relay, 1500);
+                    if (disposed || base.failure !== undefined) {
+                      try {
+                        next.socket.close(1000, "disposed");
+                      } catch {}
+                      return;
+                    }
+                    if (
+                      base.rebind(
+                        next.socket,
+                        next.catalog,
+                        { decoder: next.decoder, encoder: new Remote.WireEncoder() },
+                        next.extra,
+                      )
+                    ) {
+                      attach(next.socket);
+                      return;
+                    }
+                    try {
+                      next.socket.close(1000, "rebind refused");
+                    } catch {}
+                    return;
+                  } catch {}
+                }
+                if (!disposed && base.failure === undefined)
+                  base.disconnected("runner disconnected");
+              } finally {
+                reconnecting = false;
+              }
+            })();
+          };
+          socket.addEventListener("close", onDrop);
+          socket.addEventListener("error", onDrop);
+        };
+        attach(first.socket);
+        return {
+          get failure() {
+            return base.failure;
+          },
+          execute: (request, id) => base.execute(request, id),
+          cancel: (id) => base.cancel(id),
+          async dispose() {
+            disposed = true;
+            await base.dispose();
+          },
+        };
+      };
+
+      // Lazy path: read cached catalog over RPC without opening a brain WebSocket until first send,
+      // so parallel threads that never touch this Hand cannot evict an active brain on HandRelay.
+      if (typeof relay.catalog === "function") {
+        const catalog = await relay.catalog().catch(() => null);
+        if (!catalog || Remote.toolsOnly(catalog)) return;
+        let disposed = false;
+        let failure: string | undefined;
+        let liveExecutor: HandExecutor | undefined;
+        let live: Promise<HandExecutor> | undefined;
+        let parkedPoll:
+          | {
+              id: number;
+              request: Contracts.RemoteRequest;
+              resolve: (value: unknown) => void;
+              reject: (error: unknown) => void;
+            }
+          | undefined;
+        const closeParked = (reason: string) => {
+          if (!parkedPoll) return;
+          const pending = parkedPoll;
+          parkedPoll = undefined;
+          pending.resolve({ closed: reason });
+        };
+        const ensureLive = () =>
+          (live ??= (async () => {
+            await waitForIdleBrain(relay, busyWaits, () => disposed);
+            if (disposed) throw new Contracts.RemoteRefusalError("hand disposed");
+            const first = await dialBrain(relay, 2500);
+            if (disposed) {
+              try {
+                first.socket.close(1000, "hand disposed");
+              } catch {}
+              throw new Contracts.RemoteRefusalError("hand disposed");
+            }
+            const executor = makeManaged(first);
+            liveExecutor = executor;
+            if (parkedPoll) {
+              const pending = parkedPoll;
+              parkedPoll = undefined;
+              void executor
+                .execute(pending.request, pending.id)
+                .then(pending.resolve, pending.reject);
+            }
+            return executor;
+          })().catch((error) => {
+            live = undefined;
+            const reason = error instanceof Error ? error.message : String(error);
+            failure = reason;
+            closeParked(reason);
+            throw error instanceof Contracts.RemoteRefusalError
+              ? error
+              : new Contracts.RemoteRefusalError(reason);
+          }));
+        executors.set(name, {
+          get failure() {
+            return failure ?? liveExecutor?.failure;
+          },
+          async execute(request, id) {
+            if (live) {
+              const executor = await live;
+              return executor.execute(request, id);
+            }
+            switch (request.op) {
+              case "remote_catalog":
+                return { frame: catalog, max_frame_bytes: maxFrameBytes, timeout_ms: 300_000 };
+              case "remote_send": {
+                if (failure !== undefined) throw new Contracts.RemoteRefusalError(failure);
+                const executor = await ensureLive();
+                return executor.execute(request, id);
+              }
+              case "remote_poll":
+                if (failure !== undefined) return { closed: failure };
+                if (disposed) return { closed: "hand disposed" };
+                closeParked("superseded by newer remote_poll");
+                return new Promise((resolve, reject) => {
+                  parkedPoll = { id, request, resolve, reject };
+                });
+              case "remote_close":
+                disposed = true;
+                closeParked(String(request.reason ?? "hand closed"));
+                return null;
+              case "remote_record":
+                return null;
+              default:
+                throw new Error(`unsupported remote operation ${request.op}`);
+            }
+          },
+          cancel(id) {
+            if (parkedPoll?.id === id) {
+              closeParked("cancelled");
+              return;
+            }
+            void live?.then((executor) => executor.cancel(id)).catch(() => {});
+          },
+          async dispose() {
+            disposed = true;
+            closeParked("hand disposed");
+            const active = live;
+            live = undefined;
+            if (!active) return;
+            const executor = await active.catch(() => undefined);
+            await executor?.dispose().catch(() => {});
+          },
+        });
+        return;
+      }
+
       let first: Awaited<ReturnType<typeof dialBrain>>;
       try {
         first = await dialBrain(relay, 2500);
@@ -351,77 +549,7 @@ export async function connectHands(
         } catch {}
         return;
       }
-      const base = Remote.restore(first.socket, {
-        catalog: first.catalog,
-        frames: first.extra,
-        policy: { max_frame_bytes: maxFrameBytes, timeout_ms: 300_000, resumes: true },
-        wire: { decoder: first.decoder, encoder: new Remote.WireEncoder() },
-      });
-      let activeSocket = first.socket;
-      let disposed = false;
-      let reconnecting = false;
-      const attach = (socket: Contracts.MessageSocket) => {
-        activeSocket = socket;
-        socket.addEventListener("message", (event) => {
-          if (socket === activeSocket && !disposed) base.receive(event.data);
-        });
-        const onDrop = () => {
-          if (socket !== activeSocket || disposed || base.failure !== undefined) return;
-          base.park("runner disconnected");
-          if (reconnecting) return;
-          reconnecting = true;
-          void (async () => {
-            try {
-              for (const delayMs of retryDelays) {
-                if (disposed || base.failure !== undefined) return;
-                if (delayMs > 0) await Effect.runPromise(Effect.sleep(`${delayMs} millis`));
-                if (disposed || base.failure !== undefined) return;
-                try {
-                  const next = await dialBrain(relay, 1500);
-                  if (disposed || base.failure !== undefined) {
-                    try {
-                      next.socket.close(1000, "disposed");
-                    } catch {}
-                    return;
-                  }
-                  if (
-                    base.rebind(
-                      next.socket,
-                      next.catalog,
-                      { decoder: next.decoder, encoder: new Remote.WireEncoder() },
-                      next.extra,
-                    )
-                  ) {
-                    attach(next.socket);
-                    return;
-                  }
-                  try {
-                    next.socket.close(1000, "rebind refused");
-                  } catch {}
-                  return;
-                } catch {}
-              }
-              if (!disposed && base.failure === undefined) base.disconnected("runner disconnected");
-            } finally {
-              reconnecting = false;
-            }
-          })();
-        };
-        socket.addEventListener("close", onDrop);
-        socket.addEventListener("error", onDrop);
-      };
-      attach(first.socket);
-      executors.set(name, {
-        get failure() {
-          return base.failure;
-        },
-        execute: (request, id) => base.execute(request, id),
-        cancel: (id) => base.cancel(id),
-        async dispose() {
-          disposed = true;
-          await base.dispose();
-        },
-      });
+      executors.set(name, makeManaged(first));
     }),
   );
   const attached = Array.from(executors.keys())

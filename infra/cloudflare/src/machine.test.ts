@@ -156,4 +156,148 @@ describe("connectHands mid-turn reconnect", () => {
     expect(dialCount).toBe(3);
     await attached.remote.dispose();
   });
+
+  it("does not evict an active brain when a parallel turn attaches without calling that hand", async () => {
+    const catalog = JSON.stringify({
+      type: "catalog",
+      name: "lab-1",
+      runtime_id: "rt-1",
+      definitions: [],
+    });
+    let activeBrain: MockWebSocket | undefined;
+    let activeEncoder!: Remote.WireEncoder;
+    let evicted = 0;
+    let dialCount = 0;
+
+    const relays = {
+      getByName: () => ({
+        async catalog() {
+          return catalog;
+        },
+        async fetch() {
+          dialCount++;
+          if (activeBrain && activeBrain.readyState === 1) {
+            evicted++;
+            activeBrain.close();
+          }
+          const enc = new Remote.WireEncoder();
+          const sock = new MockWebSocket(() => sock.emitBinary(enc.encodeOne(catalog)));
+          activeBrain = sock;
+          activeEncoder = enc;
+          return { webSocket: sock };
+        },
+        async status() {
+          return { brains: activeBrain && activeBrain.readyState === 1 ? 1 : 0, hands: ["lab-1"] };
+        },
+        async probe() {
+          return true;
+        },
+      }),
+    } as unknown as DurableObjectNamespace<HandRelay>;
+
+    // Worker A attaches and runs a command on lab-1.
+    const workerA = await connectHands(relays, ["lab-1"], {}, { retryDelaysMs: [1] });
+    expect(workerA.attached).toEqual([{ connection: "lab-1", hand: "lab-1" }]);
+    const catA = (await workerA.remote.execute(
+      { op: "remote_catalog", connection: "lab-1" } as never,
+      1,
+    )) as { frame?: string };
+    expect(catA.frame).toBe(catalog);
+
+    const sendFrame = JSON.stringify({ type: "call", id: "c-a1" });
+    await workerA.remote.execute(
+      { op: "remote_send", connection: "lab-1", frames: [sendFrame], refused: [] } as never,
+      2,
+    );
+    expect(dialCount).toBe(1);
+
+    // Worker B starts concurrently (reads catalog & polls, never sends to lab-1).
+    const workerB = await connectHands(relays, ["lab-1"], {}, { retryDelaysMs: [1] });
+    const catB = (await workerB.remote.execute(
+      { op: "remote_catalog", connection: "lab-1" } as never,
+      1,
+    )) as { frame?: string };
+    expect(catB.frame).toBe(catalog);
+    const pollB = workerB.remote.execute({ op: "remote_poll", connection: "lab-1" } as never, 2);
+
+    // Worker B must NOT have dialed lab-1 or evicted Worker A's active brain socket.
+    expect(dialCount).toBe(1);
+    expect(evicted).toBe(0);
+
+    // Worker A receives its reply cleanly without reconnect.
+    const replyFrame = JSON.stringify({ type: "result", id: "c-a1", ok: true });
+    activeBrain!.emitBinary(activeEncoder.encodeOne(replyFrame));
+    const replyA = (await workerA.remote.execute(
+      { op: "remote_poll", connection: "lab-1" } as never,
+      3,
+    )) as { frames?: string[] };
+    expect(replyA.frames).toEqual([replyFrame]);
+
+    await workerB.remote.dispose();
+    await expect(pollB).resolves.toEqual({ closed: "hand disposed" });
+    await workerA.remote.dispose();
+  });
+
+  it("waits politely when another brain holds the hand before dialing", async () => {
+    const catalog = JSON.stringify({
+      type: "catalog",
+      name: "lab-1",
+      runtime_id: "rt-1",
+      definitions: [],
+    });
+    let activeBrain: MockWebSocket | undefined;
+    let evicted = 0;
+
+    const relays = {
+      getByName: () => ({
+        async catalog() {
+          return catalog;
+        },
+        async fetch() {
+          if (activeBrain && activeBrain.readyState === 1) {
+            evicted++;
+            activeBrain.close();
+          }
+          const enc = new Remote.WireEncoder();
+          const sock = new MockWebSocket(() => sock.emitBinary(enc.encodeOne(catalog)));
+          activeBrain = sock;
+          return { webSocket: sock };
+        },
+        async status() {
+          return { brains: activeBrain && activeBrain.readyState === 1 ? 1 : 0, hands: ["lab-1"] };
+        },
+        async probe() {
+          return true;
+        },
+      }),
+    } as unknown as DurableObjectNamespace<HandRelay>;
+
+    const workerA = await connectHands(relays, ["lab-1"], {}, { busyWaitMs: [5, 5, 5] });
+    await workerA.remote.execute(
+      {
+        op: "remote_send",
+        connection: "lab-1",
+        frames: ['{"type":"call","id":"a"}'],
+        refused: [],
+      } as never,
+      1,
+    );
+
+    const workerC = await connectHands(relays, ["lab-1"], {}, { busyWaitMs: [10, 10, 10, 10] });
+    const sendC = workerC.remote.execute(
+      {
+        op: "remote_send",
+        connection: "lab-1",
+        frames: ['{"type":"call","id":"c"}'],
+        refused: [],
+      } as never,
+      1,
+    );
+
+    // Worker A finishes and releases its brain before Worker C's courtesy wait ends.
+    await workerA.remote.dispose();
+    await expect(sendC).resolves.toBeNull();
+    expect(evicted).toBe(0);
+    await workerC.remote.dispose();
+  });
 });
