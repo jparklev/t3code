@@ -1,4 +1,5 @@
-// Rewrites per-brain frame IDs onto one monotonic wire namespace so N brains share 1 Hand cleanly.
+// Routes per-brain frames onto one Hand cleanly: passes unique 50-bit IDs through unchanged,
+// rewrites only on collision, and forwards handshake acks (`ids: []`) verbatim.
 export class FrameMux<B> {
   private nextId = 0;
   private readonly byWire = new Map<number, { brain: B; clientId: number }>();
@@ -42,6 +43,13 @@ export class FrameMux<B> {
     this.byBrain.clear();
   }
 
+  private allocWireId(): number {
+    do {
+      this.nextId++;
+    } while (this.byWire.has(this.nextId));
+    return this.nextId;
+  }
+
   fromBrain(brain: B, frame: string): string | null {
     let parsed: Record<string, unknown>;
     try {
@@ -51,18 +59,22 @@ export class FrameMux<B> {
     }
     if (!parsed || typeof parsed !== "object") return frame;
     if (parsed.type === "ack" && Array.isArray(parsed.ids)) {
+      if (parsed.ids.length === 0) return frame;
       const map = this.byBrain.get(brain);
-      if (!map) return null;
+      if (!map) return frame;
+      let changed = false;
       const mapped: number[] = [];
       for (const id of parsed.ids) {
         if (typeof id !== "number") continue;
         const wireId = map.get(id);
         if (wireId === undefined) continue;
+        if (wireId !== id) changed = true;
         mapped.push(wireId);
         map.delete(id);
         this.byWire.delete(wireId);
       }
-      return mapped.length ? JSON.stringify({ ...parsed, ids: mapped }) : null;
+      if (!mapped.length) return null;
+      return changed ? JSON.stringify({ ...parsed, ids: mapped }) : frame;
     }
     if (typeof parsed.id === "number") {
       let map = this.byBrain.get(brain);
@@ -72,11 +84,12 @@ export class FrameMux<B> {
       }
       let wireId = map.get(parsed.id);
       if (wireId === undefined) {
-        wireId = ++this.nextId;
+        const owner = this.byWire.get(parsed.id);
+        wireId = !owner || owner.brain === brain ? parsed.id : this.allocWireId();
         map.set(parsed.id, wireId);
         this.byWire.set(wireId, { brain, clientId: parsed.id });
       }
-      return JSON.stringify({ ...parsed, id: wireId });
+      return wireId === parsed.id ? frame : JSON.stringify({ ...parsed, id: wireId });
     }
     return frame;
   }
@@ -93,6 +106,10 @@ export class FrameMux<B> {
     }
     const route = this.byWire.get(parsed.id);
     if (!route) return null;
-    return { target: route.brain, frame: JSON.stringify({ ...parsed, id: route.clientId }) };
+    return {
+      target: route.brain,
+      frame:
+        route.clientId === parsed.id ? frame : JSON.stringify({ ...parsed, id: route.clientId }),
+    };
   }
 }

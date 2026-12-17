@@ -268,6 +268,18 @@ describe("connectHands mid-turn reconnect", () => {
     const workerC = await connectHands(relays, ["lab-1"]);
     expect(sockets).toHaveLength(0);
 
+    // Empty handshake acks alone must not dial the Hand (keeps unused Hands idle, not busy).
+    await workerA.remote.execute(
+      {
+        op: "remote_send",
+        connection: "lab-1",
+        frames: [Remote.handAccepted],
+        refused: [],
+      } as never,
+      1,
+    );
+    expect(sockets).toHaveLength(0);
+
     await Promise.all([
       workerA.remote.execute(
         {
@@ -276,7 +288,7 @@ describe("connectHands mid-turn reconnect", () => {
           frames: ['{"type":"request","id":1,"cmd":"a"}'],
           refused: [],
         } as never,
-        1,
+        2,
       ),
       workerC.remote.execute(
         {

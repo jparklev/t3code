@@ -427,6 +427,7 @@ export async function connectHands(
         let failure: string | undefined;
         let liveExecutor: HandExecutor | undefined;
         let live: Promise<HandExecutor> | undefined;
+        const deferredAcks: { id: number; request: Contracts.RemoteRequest }[] = [];
         let parkedPoll:
           | {
               id: number;
@@ -460,6 +461,9 @@ export async function connectHands(
                 .execute(pending.request, pending.id)
                 .then(pending.resolve, pending.reject);
             }
+            for (const ack of deferredAcks.splice(0)) {
+              await executor.execute(ack.request, ack.id);
+            }
             return executor;
           })().catch((error) => {
             live = undefined;
@@ -484,6 +488,11 @@ export async function connectHands(
                 return { frame: catalog, max_frame_bytes: maxFrameBytes, timeout_ms: 300_000 };
               case "remote_send": {
                 if (failure !== undefined) throw new Contracts.RemoteRefusalError(failure);
+                const frames = (request as { frames?: readonly string[] }).frames ?? [];
+                if (frames.length > 0 && frames.every((f) => f === Remote.handAccepted)) {
+                  deferredAcks.push({ id, request });
+                  return null;
+                }
                 const executor = await ensureLive();
                 return executor.execute(request, id);
               }

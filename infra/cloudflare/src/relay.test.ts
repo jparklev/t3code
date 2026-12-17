@@ -65,6 +65,20 @@ describe("FrameMux", () => {
     });
   });
 
+  it("forwards empty handshake acks verbatim and preserves unique IDs without rewriting", () => {
+    const mux = new FrameMux<string>();
+    const ack = '{"type":"ack","ids":[]}';
+    expect(mux.fromBrain("brainA", ack)).toBe(ack);
+
+    const uniqueA = '{"type":"request","id":3656135137226884,"cmd":"a"}';
+    const uniqueB = '{"type":"request","id":3656135137226885,"cmd":"b"}';
+    expect(mux.fromBrain("brainA", uniqueA)).toBe(uniqueA);
+    expect(mux.fromBrain("brainB", uniqueB)).toBe(uniqueB);
+
+    const replyB = '{"type":"reply","id":3656135137226885,"ok":true}';
+    expect(mux.fromHand(replyB)).toEqual({ target: "brainB", frame: replyB });
+  });
+
   it("restores per-brain route snapshots after hibernation", () => {
     const mux = new FrameMux<string>();
     const reqA = JSON.parse(

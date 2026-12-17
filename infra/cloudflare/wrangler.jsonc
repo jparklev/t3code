@@ -13,6 +13,8 @@
     "node:sea": "./src/sea.ts",
     "@t3tools/shared/nodeSqliteClient": "./src/sqlite.ts",
     "./plotBundle.ts": "./src/plotBundle.worker.ts",
+    "nanocode-ts/nanocode_wasm_front.wasm": "./src/sea.ts",
+    "nanocode-ts/nanocode_resume.wasm": "./src/sea.ts",
   },
   "durable_objects": {
     "bindings": [
