@@ -5,6 +5,7 @@ import {
   ArtifactQueryRunner,
   artifactHtmlKey,
   artifactMetaKey,
+  copyFromHand,
   listArtifacts,
   normalizeWorkspaceAssetPath,
   parseArtifactAttachmentId,
@@ -450,5 +451,48 @@ describe("cloudflare live artifacts", () => {
       readWorkspace,
     );
     expect(missingRes.status).toBe(404);
+  });
+
+  it("copies binary files from a Hand into /workspace in one call and rejects unsafe paths or oversize files", async () => {
+    const written = new Map<string, Uint8Array>();
+    const mp4 = new Uint8Array(64 * 1024);
+    mp4.set([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70], 0);
+    const deps = {
+      projectId: PROJECT_ID,
+      readHandBytes: async (hand: string, source: string) => {
+        if (hand === "lab-1" && source === "/tmp/demo.mp4") return { bytes: mp4 };
+        if (hand === "lab-1" && source === "/tmp/huge.bin")
+          return { bytes: new Uint8Array(4 * 1024 * 1024 + 1) };
+        return { error: "File not found." };
+      },
+      writeWorkspaceBytes: async (path: string, bytes: Uint8Array) => {
+        written.set(path, bytes);
+      },
+    };
+
+    const ok = await copyFromHand(
+      { hand: "lab-1", source: "/tmp/demo.mp4", dest: "shots/demo.mp4" },
+      deps,
+    );
+    expect(ok).toEqual({ ok: true, path: "/workspace/shots/demo.mp4", bytes: 64 * 1024 });
+    expect(written.get("/workspace/shots/demo.mp4")).toEqual(mp4);
+
+    const traversal = await copyFromHand(
+      { hand: "lab-1", source: "/tmp/demo.mp4", dest: "../escape.mp4" },
+      deps,
+    );
+    expect(traversal).toHaveProperty("error");
+
+    const oversize = await copyFromHand(
+      { hand: "lab-1", source: "/tmp/huge.bin", dest: "shots/huge.bin" },
+      deps,
+    );
+    expect(oversize).toHaveProperty("error");
+
+    const missing = await copyFromHand(
+      { hand: "lab-1", source: "/tmp/missing.mp4", dest: "shots/missing.mp4" },
+      deps,
+    );
+    expect(missing).toEqual({ error: "File not found." });
   });
 });

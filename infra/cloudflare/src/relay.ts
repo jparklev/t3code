@@ -113,8 +113,13 @@ function encodeWireFrame(frames: readonly string[]) {
 export class HandRelay extends DurableObject<unknown> {
   private readonly decoders = new WeakMap<PeerSocket, Remote.WireDecoder>();
   private readonly probes = new Map<PeerSocket, Set<() => void>>();
+  private readonly fileReads = new Map<
+    string,
+    (res: { readonly base64?: string; readonly error?: string }) => void
+  >();
   private readonly mux: FrameMux<PeerSocket>;
   private lastAliveAt = 0;
+  private nextFileReadId = 0;
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -246,6 +251,36 @@ export class HandRelay extends DurableObject<unknown> {
     return alive;
   }
 
+  async readBytes(
+    path: string,
+    timeoutMs = 15_000,
+  ): Promise<{ readonly base64?: string; readonly error?: string }> {
+    const hand = this.hand();
+    if (!hand) return { error: "Hand is offline." };
+    const id = String(++this.nextFileReadId);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (res: { readonly base64?: string; readonly error?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.fileReads.delete(id);
+        resolve(res);
+      };
+      // oxlint-disable-next-line effecttsgo/global-timers -- Bound hand binary file read RPC.
+      const timer = setTimeout(
+        () => finish({ error: "Timed out reading file from hand." }),
+        timeoutMs,
+      );
+      this.fileReads.set(id, finish);
+      try {
+        hand.send(`read_bytes:${JSON.stringify({ id, path })}`);
+      } catch {
+        finish({ error: "Failed to send read request to hand." });
+      }
+    });
+  }
+
   async disconnectHand(reason?: string) {
     const text = (reason ?? "the hand was disconnected").slice(0, 120);
     let closed = false;
@@ -258,6 +293,10 @@ export class HandRelay extends DurableObject<unknown> {
     }
     await this.ctx.storage.delete("catalog");
     this.mux.clear();
+    for (const finish of Array.from(this.fileReads.values())) {
+      finish({ error: "Hand disconnected." });
+    }
+    this.fileReads.clear();
     for (const brain of this.openBrains()) {
       this.decoders.delete(brain);
       try {
@@ -328,6 +367,26 @@ export class HandRelay extends DurableObject<unknown> {
         this.probes.delete(ws);
         for (const done of waiters) done();
       }
+      return;
+    }
+    if (side === "hand" && typeof message === "string" && message.startsWith("read_bytes_res:")) {
+      try {
+        const res = JSON.parse(message.slice("read_bytes_res:".length)) as {
+          id?: unknown;
+          base64?: unknown;
+          error?: unknown;
+        };
+        if (typeof res.id === "string") {
+          const finish = this.fileReads.get(res.id);
+          if (finish) {
+            finish(
+              typeof res.base64 === "string"
+                ? { base64: res.base64 }
+                : { error: typeof res.error === "string" ? res.error : "Read failed." },
+            );
+          }
+        }
+      } catch {}
       return;
     }
     if (typeof message === "string") {
@@ -474,6 +533,10 @@ export class HandRelay extends DurableObject<unknown> {
     if (hasOther) return;
     await this.ctx.storage.delete("catalog");
     this.mux.clear();
+    for (const finish of Array.from(this.fileReads.values())) {
+      finish({ error: "Hand disconnected." });
+    }
+    this.fileReads.clear();
     for (const brain of this.openBrains()) {
       try {
         brain.close(Remote.handLeft, "the hand disconnected");

@@ -284,6 +284,57 @@ export function previewMimeType(path: string): string | null {
   return PREVIEW_MIME[path.slice(dot + 1).toLowerCase()] ?? null;
 }
 
+export const MAX_HAND_COPY_BYTES = 4 * 1024 * 1024;
+
+export const copyFromHandTool: Contracts.HostTool = {
+  name: "copy_from_hand",
+  effect: "external",
+  description:
+    "Copy a binary or text file (up to 4 MB, e.g. PNG screenshot, MP4 video, PDF) from a Hand (lab-1, com-0101, cloudflare) directly into /workspace/<dest> in one call without base64 chunking.",
+  parameters: {
+    type: "object",
+    required: ["hand", "source", "dest"],
+    additionalProperties: false,
+    properties: {
+      hand: { type: "string", description: "Hand name, e.g. lab-1, com-0101, or cloudflare." },
+      source: { type: "string", description: "Path on the Hand (within its allowed roots)." },
+      dest: {
+        type: "string",
+        description: "Destination path inside /workspace (e.g. shots/demo.mp4).",
+      },
+    },
+  },
+};
+
+export async function copyFromHand(
+  raw: unknown,
+  deps: {
+    readonly projectId: string;
+    readonly readHandBytes: (
+      hand: string,
+      source: string,
+    ) => Promise<{ readonly bytes?: Uint8Array; readonly error?: string }>;
+    readonly writeWorkspaceBytes: (path: string, bytes: Uint8Array) => Promise<void>;
+  },
+): Promise<{ ok: true; path: string; bytes: number } | { error: string }> {
+  if (!isObj(raw)) return { error: "Expected { hand, source, dest }." };
+  const hand = typeof raw.hand === "string" ? raw.hand.trim() : "";
+  const source = typeof raw.source === "string" ? raw.source.trim() : "";
+  const dest = typeof raw.dest === "string" ? raw.dest.trim() : "";
+  if (!hand || !/^[\w.-]{1,64}$/.test(hand)) return { error: "Invalid hand name." };
+  if (!source || source.includes("\0")) return { error: "Invalid source path." };
+  const norm = normalizeWorkspaceAssetPath(deps.projectId, dest);
+  if (!norm.ok) return { error: "Destination must be a valid path inside /workspace." };
+  const read = await deps.readHandBytes(hand, source);
+  if (read.error || !read.bytes) return { error: read.error ?? "File not found." };
+  if (read.bytes.byteLength > MAX_HAND_COPY_BYTES) {
+    return { error: `File exceeds ${MAX_HAND_COPY_BYTES} bytes.` };
+  }
+  const fullPath = `/workspace/${norm.relativePath}`;
+  await deps.writeWorkspaceBytes(fullPath, read.bytes);
+  return { ok: true, path: fullPath, bytes: read.bytes.byteLength };
+}
+
 export function normalizeWorkspaceAssetPath(
   projectId: string,
   rawPath: string,

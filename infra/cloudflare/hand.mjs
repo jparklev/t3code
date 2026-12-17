@@ -219,6 +219,33 @@ class Socket extends WebSocket {
       type,
       (event) => {
         if (event.data === "ping") return void super.send("pong");
+        if (typeof event.data === "string" && event.data.startsWith("read_bytes:")) {
+          void (async () => {
+            let id = "";
+            try {
+              const req = JSON.parse(event.data.slice("read_bytes:".length));
+              id = String(req?.id ?? "");
+              const full = assertAllowed(String(req?.path ?? ""));
+              const stat = await NodeFSP.stat(full);
+              if (!stat.isFile()) throw new Error("Not a regular file.");
+              if (stat.size > maxFrameBytes)
+                throw new Error(`File exceeds ${maxFrameBytes} bytes.`);
+              const buf = await NodeFSP.readFile(full);
+              super.send(
+                "read_bytes_res:" + JSON.stringify({ id, base64: buf.toString("base64") }),
+              );
+            } catch (error) {
+              super.send(
+                "read_bytes_res:" +
+                  JSON.stringify({
+                    id,
+                    error: error instanceof Error ? error.message : String(error),
+                  }),
+              );
+            }
+          })();
+          return;
+        }
         if (typeof listener === "function") listener(event);
         else listener?.handleEvent(event);
       },
