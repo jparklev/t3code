@@ -516,7 +516,7 @@ export class Project extends DurableObject<Env> {
     );
     if (pending) await this.delegate(run, pending.call, pending.input, pending.edits);
   }
-  private driving = false;
+  private drivingId: string | null = null;
   transaction(
     id: string,
     kind: Contracts.SqlKind,
@@ -530,7 +530,8 @@ export class Project extends DurableObject<Env> {
   async start(job: Job) {
     const { storage } = this.ctx;
     if (storage.kv.get("cancelled:" + job.requestId)) return;
-    if (this.driving && storage.kv.get<Job>("job")?.requestId === job.requestId) return;
+    if (this.drivingId === job.requestId && storage.kv.get<Job>("job")?.requestId === job.requestId)
+      return;
     storage.kv.put("job", job);
     await this.resume(job);
   }
@@ -539,6 +540,7 @@ export class Project extends DurableObject<Env> {
     storage.kv.put("cancelled:" + requestId, true);
     storage.kv.delete("steers:" + requestId);
     storage.kv.delete("answer:" + requestId);
+    if (this.drivingId === requestId) this.drivingId = null;
     if (storage.kv.get<Job>("job")?.requestId === requestId) {
       storage.kv.delete("job");
       storage.kv.delete("attempts");
@@ -570,11 +572,11 @@ export class Project extends DurableObject<Env> {
   private async resume(job: Job) {
     const { storage } = this.ctx;
     await storage.setAlarm(now() + (this.env.T3_ADMIN ? 30000 : 5000));
-    if (this.driving) return;
-    this.driving = true;
+    if (this.drivingId === job.requestId) return;
+    this.drivingId = job.requestId;
     this.ctx.waitUntil(
       this.drive(job).finally(() => {
-        this.driving = false;
+        if (this.drivingId === job.requestId) this.drivingId = null;
       }),
     );
   }

@@ -222,14 +222,16 @@ NodeHttp.createServer(async (req, res) => {
 
   if (req.method === "POST" && url.pathname === "/sync") {
     try {
-      const files = unpack(await readBody(req, downloadBytes));
+      const { files } = unpack(await readBody(req, downloadBytes));
+      let count = 0;
       for (const { path, bytes, mode } of files) {
         const dest = resolveWorkPath(path);
         NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true, mode: 0o700 });
         NodeFS.writeFileSync(dest, bytes, { mode: mode & 0o111 ? 0o700 : 0o600 });
+        count++;
       }
       chownTree(WORK_DIR);
-      return json(res, 200, { ok: true, files: files.length });
+      return json(res, 200, { ok: true, files: count });
     } catch (error) {
       return json(res, error?.status ?? 500, {
         ok: false,
@@ -268,7 +270,7 @@ NodeHttp.createServer(async (req, res) => {
       } else {
         command = String(req.headers["x-command"] ?? "");
         seconds = Number(req.headers["x-timeout"] ?? "");
-        const files = unpack(await readBody(req, downloadBytes));
+        const { files } = unpack(await readBody(req, downloadBytes));
         for (const { path, bytes, mode } of files) {
           const dest = resolveWorkPath(path);
           NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true, mode: 0o700 });

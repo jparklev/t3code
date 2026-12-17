@@ -348,6 +348,12 @@ export async function runAgent(input: {
       // oxlint-disable-next-line effecttsgo/global-timers -- Poll DO stop/steer control channel while driving a turn.
       controlTimer = setInterval(() => void syncControl(), 1000);
     }
+    // Clear any stale pending turn left behind if a previous turn was stopped mid-flight.
+    for (const stale of await runtime.pending(input.session)) {
+      if (stale.report.request_id !== input.requestId) {
+        await runtime.cancel(input.session, stale.report.request_id, {}).catch(() => {});
+      }
+    }
     const submitted = await runtime.submit(input.session, {
       request_id: input.requestId,
       prompt:
