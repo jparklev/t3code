@@ -2,6 +2,8 @@ import * as NodeBuffer from "node:buffer";
 import { unpack } from "../cloud-test/commands.ts";
 import { checkoutStream, withOverlay } from "./checkout.ts";
 import { feedbackTool, parseFeedbackInput } from "./feedback.ts";
+import { publishArtifact, publishArtifactTool } from "./artifacts.ts";
+import { PUBLISH_ARTIFACT_TOOL_NAME } from "../../../packages/shared/src/htmlRender.ts";
 import { threadTools } from "./threads.ts";
 import { History } from "./history.ts";
 import { fork, merge, type Update } from "./fork.ts";
@@ -763,8 +765,8 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const resolvedDoc = await resolveInstructions(branch.fs, home);
     const computeHint =
       hands && hands.attached.length > 1
-        ? "Compute routing: local WASM has no network and no native binaries (use it for reading, editing, git, and quick scripts); prefer attached personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv) and network/RPC work to save cloud cost; use hand 'cloudflare' only as fallback when personal Hands are offline or for isolated/parallel container bursts."
-        : undefined;
+        ? "Compute routing: local WASM has no network and no native binaries (use it for reading, editing, git, and quick scripts); prefer attached personal Hands (lab-1 first, then com-0101) for native tools (forge, cast, cargo, uv, headless /usr/bin/google-chrome on lab-1) and network/RPC work to save cloud cost; use hand 'cloudflare' only as fallback when personal Hands are offline or for isolated/parallel container bursts. Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional read-only queries) to render interactive visuals inline."
+        : "Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional read-only queries) to render interactive visuals inline.";
     const projectInstructions =
       [resolvedDoc, computeHint].filter(Boolean).join("\n\n") || undefined;
     const progress = async (update: Progress) => {
@@ -790,6 +792,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       ...(native?.tools ?? []),
       ...(delegate ? [delegate.tool] : []),
       feedbackTool,
+      publishArtifactTool,
       ...projectTools,
       ...remote,
     ];
@@ -799,6 +802,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       "t3_thread_read",
       "project_history",
     ]);
+    const revisionsBucket = this.env.REVISIONS;
     const actions: NonNullable<Contracts.RuntimeOptions["tools"]> = {
       async call(name, input, signal, context) {
         signal.throwIfAborted();
@@ -825,6 +829,9 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           return host.conversation(job.threadId, job.requestId, name, input);
         if (name === "project_history") return project.listHistory(job.requestId);
         if (name === "project_memory") return project.memory(job.requestId, input);
+        if (name === PUBLISH_ARTIFACT_TOOL_NAME) {
+          return publishArtifact(revisionsBucket, projectId, input);
+        }
         if (remote.some((t) => t.name === name)) return host.callConnector(projectId, name, input);
         return { error: "Unknown tool." };
       },

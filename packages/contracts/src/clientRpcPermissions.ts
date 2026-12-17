@@ -123,6 +123,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
 const CLOUD_PROJECT_GUARDED_RPC_SCOPES = {
   [CLOUD_PROJECT_WS_METHODS.updateResources]: AuthOrchestrationOperateScope,
   [CLOUD_PROJECT_WS_METHODS.restoreRevision]: AuthFilesystemWriteScope,
+  [CLOUD_PROJECT_WS_METHODS.queryArtifact]: AuthOrchestrationOperateScope,
 } as const;
 const GUARDED_RPC_SCOPES = { ...CLIENT_GUARDED_RPC_SCOPES, ...CLOUD_PROJECT_GUARDED_RPC_SCOPES };
 export type ClientGuardedRpcTag = keyof typeof GUARDED_RPC_SCOPES;

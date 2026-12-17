@@ -1,4 +1,5 @@
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import { ProjectId, type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   HTML_RENDER_COLUMN_WIDTH,
   HTML_RENDER_FULLSCREEN_PARAM,
@@ -12,6 +13,8 @@ import { useEffect, useState } from "react";
 
 import { useAssetUrlRefresh } from "~/assets/assetUrls";
 import { useLongLivedAssetUrl } from "~/assets/longLivedAssetUrls";
+import { cloudProjectEnvironment } from "~/state/cloudProject";
+import { useAtomCommand } from "~/state/use-atom-command";
 
 import { HtmlRenderDocument } from "../files/BrowserDocumentFrame";
 import { Button } from "../ui/button";
@@ -72,6 +75,28 @@ export function HtmlRenderFrame(props: {
   const src = loaded?.src ?? null;
   const failed = loaded === null && assetUrl._tag === "Failure";
   const refresh = useAssetUrlRefresh(props.environmentId, resource);
+  const runArtifactQuery = useAtomCommand(cloudProjectEnvironment.queryArtifact, {
+    reportFailure: false,
+  });
+  const artifactRef = props.htmlRender.artifact;
+  const onQuery = artifactRef
+    ? async (name: string, params: Record<string, unknown>) => {
+        const result = await runArtifactQuery({
+          environmentId: props.environmentId,
+          input: {
+            projectId: ProjectId.make(artifactRef.projectId),
+            artifactId: artifactRef.artifactId,
+            name,
+            params,
+          },
+        });
+        if (result._tag === "Failure") {
+          const failure = squashAtomCommandFailure(result);
+          throw failure instanceof Error ? failure : new Error("Artifact query failed.");
+        }
+        return result.value.data;
+      }
+    : undefined;
   const [expandedSrc, setExpandedSrc] = useState<string | null>(null);
   const { onFullscreenChange } = props;
   // Tied to the viewer's lifetime: unmounting while expanded must still release
@@ -98,6 +123,7 @@ export function HtmlRenderFrame(props: {
               rememberContentHeight(attachmentId, height);
               setContentHeight(height);
             }}
+            onQuery={onQuery}
             onFullscreenChange={onFullscreenChange}
           />
           <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
@@ -140,6 +166,7 @@ export function HtmlRenderFrame(props: {
               src={expandedSrc}
               htmlRender={props.htmlRender}
               threadRef={props.threadRef}
+              onQuery={onQuery}
               onClose={() => setExpandedSrc(null)}
             />
           ) : null}

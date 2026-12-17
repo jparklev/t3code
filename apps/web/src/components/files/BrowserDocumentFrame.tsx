@@ -17,11 +17,14 @@ import {
   htmlRenderThemeFragment,
   htmlRenderThemeMessage,
   htmlRenderHeightFollower,
+  htmlRenderQueryError,
+  htmlRenderQueryResult,
   htmlRenderResult,
   readHtmlRenderContentHeight,
   readHtmlRenderImageRequest,
   readHtmlRenderKeyDown,
   readHtmlRenderLinkRequest,
+  readHtmlRenderQuery,
 } from "@t3tools/shared/htmlRender";
 import {
   isMacPlatform,
@@ -353,6 +356,9 @@ export function HtmlRenderDocument(props: {
   readonly className?: string;
   readonly threadRef?: ScopedThreadRef | undefined;
   readonly onContentHeight?: (height: number) => void;
+  readonly onQuery?:
+    | ((name: string, params: Record<string, unknown>) => Promise<unknown>)
+    | undefined;
   readonly onUnhandledEscape?: () => void;
   /** Keeps the page's scrollIntoView calls from scrolling the host, for frames inline in the chat. */
   readonly containScroll?: boolean | undefined;
@@ -467,6 +473,32 @@ export function HtmlRenderDocument(props: {
     const height = readHtmlRenderContentHeight(event.data);
     if (height !== undefined) {
       props.onContentHeight?.(followHeight(height, event.timeStamp));
+      return;
+    }
+    const queryRequest = readHtmlRenderQuery(event.data);
+    if (queryRequest !== undefined) {
+      const target = frame.contentWindow;
+      if (!target) return;
+      if (!props.onQuery) {
+        target.postMessage(
+          htmlRenderQueryError(queryRequest.id, "Live queries are unavailable in this view."),
+          "*",
+        );
+        return;
+      }
+      void props.onQuery(queryRequest.name, queryRequest.params).then(
+        (result) => {
+          if (frameRef.current?.contentWindow === target) {
+            target.postMessage(htmlRenderQueryResult(queryRequest.id, result), "*");
+          }
+        },
+        (error: unknown) => {
+          if (frameRef.current?.contentWindow === target) {
+            const message = error instanceof Error ? error.message : "Query failed.";
+            target.postMessage(htmlRenderQueryError(queryRequest.id, message), "*");
+          }
+        },
+      );
       return;
     }
     if (frame.ownerDocument.activeElement !== frame) return;

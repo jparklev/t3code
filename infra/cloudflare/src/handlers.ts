@@ -1,10 +1,18 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import { projectServers } from "./connectors.ts";
+import { callConnector, projectServers } from "./connectors.ts";
+import {
+  artifactHtmlKey,
+  ArtifactQueryRunner,
+  getAssetSigningSecret,
+  parseArtifactAttachmentId,
+  signArtifactAssetUrl,
+} from "./artifacts.ts";
 import { disabledTools, makeResources, projectRevisions } from "./resources.ts";
 import type { Hand } from "./machine.ts";
 import type { Env } from "./worker.ts";
 import { proposalKey } from "./proposal.ts";
 import {
+  AssetAttachmentNotFoundError,
   CloudflareWsRpcGroup as group,
   CloudProjectError,
   type CloudProjectRevisions,
@@ -114,6 +122,7 @@ export const handlers = (
       const turns = yield* Turns;
       const { revision, changed, serial, schedule } = turns;
       const resources = yield* makeResources(storage, env, turns.peers, hands);
+      const artifactQueries = new ArtifactQueryRunner();
       const revisions = Effect.fn("CloudProject.revisions")(function* (
         projectId: ProjectId,
         restore?: { revision: string; expected: string },
@@ -617,6 +626,32 @@ export const handlers = (
       };
       return group.of({
         ...turns.peers.reads,
+        "assets.createUrl": Effect.fn("CloudProject.assetsCreateUrl")(function* ({ resource }) {
+          if (resource._tag !== "attachment") {
+            return yield* new AssetAttachmentNotFoundError({ resource });
+          }
+          const parsed = parseArtifactAttachmentId(resource.attachmentId);
+          if (!parsed) {
+            return yield* new AssetAttachmentNotFoundError({ resource });
+          }
+          const head = yield* Effect.tryPromise({
+            try: () => env.REVISIONS.head(artifactHtmlKey(parsed.projectId, parsed.artifactId)),
+            catch: () => new AssetAttachmentNotFoundError({ resource }),
+          });
+          if (!head) {
+            return yield* new AssetAttachmentNotFoundError({ resource });
+          }
+          return yield* Effect.tryPromise({
+            try: () =>
+              signArtifactAssetUrl(
+                getAssetSigningSecret(storage),
+                parsed.projectId,
+                parsed.artifactId,
+                resource.fileName,
+              ),
+            catch: () => new AssetAttachmentNotFoundError({ resource }),
+          });
+        }),
         "tools.list": Effect.fn("CloudProject.tools")(function* ({ threadId, projectId }) {
           const thread = threadId ? yield* projections.findThread(threadId) : null;
           if (threadId && (!thread || thread.lineage.relationshipToParent === "subagent"))
@@ -647,6 +682,40 @@ export const handlers = (
         "cloudProject.revisions": ({ projectId }) => revisions(projectId),
         "cloudProject.restoreRevision": ({ projectId, ...restore }) =>
           revisions(projectId, restore),
+        "cloudProject.queryArtifact": Effect.fn("CloudProject.queryArtifact")(function* ({
+          projectId,
+          artifactId,
+          name,
+          params,
+        }) {
+          if (Option.isNone(yield* projects.get(projectId).pipe(Effect.orDie))) {
+            return yield* new CloudProjectError({ message: "Unknown project." });
+          }
+          return yield* Effect.tryPromise({
+            try: () =>
+              artifactQueries.run(projectId, artifactId, name, params, {
+                bucket: env.REVISIONS,
+                cloudTest: env.CLOUD_TEST,
+                callConnector: (pid, tool, input) =>
+                  callConnector(
+                    pid,
+                    env.T3_CONNECTORS,
+                    disabledTools(storage, pid),
+                    turns.peers,
+                    tool,
+                    input,
+                  ),
+                currentRevision: async (pid) => {
+                  const rev = await env.PROJECT.getByName(pid).revisions();
+                  return "current" in rev && typeof rev.current === "string" ? rev.current : null;
+                },
+              }),
+            catch: (cause) =>
+              new CloudProjectError({
+                message: cause instanceof Error ? cause.message : "Artifact query failed.",
+              }),
+          });
+        }),
         "orchestration.getArchivedShellSnapshot": () =>
           shell("archive").pipe(
             Effect.map(({ snapshot }) => ({ ...snapshot, threads: snapshot.archivedThreads })),

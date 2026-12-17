@@ -2754,6 +2754,7 @@ export const CloudflarePeerReads = RpcGroup.make(
 );
 
 export const CloudflareWsRpcGroup = RpcGroup.make(
+  WsAssetsCreateUrlRpc,
   WsToolsListRpc,
   WsPeerLinksListRpc,
   WsPeerLinksNamesRpc,

@@ -110,6 +110,7 @@ import {
 import { Turns, turnsLayer } from "./turns.ts";
 
 import { hosted, type Hosted } from "./hosted.ts";
+import { getAssetSigningSecret, serveArtifactAsset } from "./artifacts.ts";
 import { browser, environment } from "./browser.ts";
 import { handlers, makeShellReader } from "./handlers.ts";
 
@@ -377,6 +378,9 @@ export class Environment extends DurableObject<Env> {
         headers: { "Cache-Control": "no-store" },
       });
     }
+    if (path.startsWith("/api/assets/")) {
+      return serveArtifactAsset(request, this.env.REVISIONS, getAssetSigningSecret(this.storage));
+    }
     if (path === "/peer") {
       if (
         !this.env.T3_PEER ||
@@ -585,7 +589,8 @@ export default {
         "/api/orchestration/shell",
       ].includes(path) &&
       !path.startsWith("/api/orchestration/threads/") &&
-      !path.startsWith("/api/hooks/")
+      !path.startsWith("/api/hooks/") &&
+      !path.startsWith("/api/assets/")
     )
       return new Response(null, { status: 404 });
     return env.ENVIRONMENT.getByName("default").fetch(request);

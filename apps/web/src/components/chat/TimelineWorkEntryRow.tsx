@@ -27,6 +27,7 @@ import {
   turnItemNeedsDetailFetch,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { claudeSkillInvocation, commandNotificationLabel } from "@t3tools/shared/toolActivity";
+import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { msg, T, useGT, useMessages, Var, select, part } from "gt-react";
 import { memo, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
@@ -55,7 +56,7 @@ import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { useAssetUrls } from "../../assets/assetUrls";
 import { observeResize } from "../../lib/observeResize";
 import { environmentThreadShells } from "../../state/threads";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { environmentPresentations } from "../../state/presentation";
 import { orchestrationEnvironment } from "../../state/orchestration";
@@ -63,7 +64,15 @@ import { useLinkedEnvironments } from "../../state/peerLinks";
 import { useEnvironmentQuerySelector } from "../../state/query";
 import { useTurnItemDetail } from "../../state/queries";
 import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
-import { isCodeModeChildItem, parseHandWorkLabel } from "./cloudHandsUi.logic";
+import {
+  formatResourceLabel,
+  isCodeModeChildItem,
+  parseHandWorkLabel,
+  workEntryResourceKeys,
+  type CodeCellLane,
+  type CodeCellMeta,
+} from "./cloudHandsUi.logic";
+import { activeResource, hoveredResource, pinnedResource } from "./resourceFocus";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import type { MessageResolver } from "~/i18n/messages";
@@ -352,6 +361,7 @@ type WorkEntryRowProps = {
   workspaceRoot: string | undefined;
   displayLabel?: string | undefined;
   groupAnchorKey?: string;
+  cellMeta?: CodeCellMeta | undefined;
 };
 
 export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEntryRowProps) {
@@ -409,8 +419,13 @@ export function ViewedImagesTimelineRow({
 }
 
 function WorkEntryLogRow(props: WorkEntryRowProps) {
-  const { workEntry, workspaceRoot, displayLabel, groupAnchorKey } = props;
+  const { workEntry, workspaceRoot, displayLabel, groupAnchorKey, cellMeta } = props;
   const ctx = use(TimelineRowCtx);
+  const rowKeys = cellMeta?.keys ?? workEntryResourceKeys(workEntry);
+  const resourceHighlighted = useAtomValue(
+    activeResource(ctx.routeThreadKey),
+    (active) => active !== null && rowKeys.includes(active),
+  );
   const serverIcon = useMcpServerIcon(workEntry.toolSource?.key);
   const gt = useGT();
   const m = useMessages();
@@ -731,6 +746,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       data-v2-item-type={workEntry.projectedItem?.item.type}
       data-v2-item-visibility={workEntry.projectedItem?.visibility}
       data-hand-machine={handWork.hand ?? undefined}
+      highlighted={resourceHighlighted}
       onClick={
         canExpandProjectedItem
           ? (event) => {
@@ -769,7 +785,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       label={
         <div className="min-w-0 flex-1 overflow-hidden">
           <p className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
-            {handWork.hand ? <HandMachinePill hand={handWork.hand} /> : null}
+            {handWork.hand ? (
+              <HandMachinePill hand={handWork.hand} threadKey={ctx.routeThreadKey} />
+            ) : null}
             <span
               ref={commandNotice ? undefined : labelRef}
               className={cn(
@@ -824,6 +842,18 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       }
       trailing={
         <>
+          {codeModeChild && cellMeta?.lane ? (
+            <CodeCellLaneBar lane={cellMeta.lane} />
+          ) : !codeModeChild &&
+            item?.type === "dynamic_tool" &&
+            item.toolName === "js" &&
+            (cellMeta?.keys.length || cellMeta?.wallMs !== undefined) ? (
+            <CodeCellMargin
+              threadKey={ctx.routeThreadKey}
+              keys={cellMeta.keys}
+              wallMs={cellMeta.wallMs}
+            />
+          ) : null}
           {/* Notices skip the timestamp so hovering never moves Sign in. */}
           {item?.type !== "system_notice" ? (
             <TimelineRowTimestamp
@@ -950,13 +980,95 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   );
 }
 
-function HandMachinePill({ hand }: { readonly hand: string }) {
+function HandMachinePill({
+  hand,
+  threadKey,
+}: {
+  readonly hand: string;
+  readonly threadKey: string;
+}) {
+  const setHovered = useAtomSet(hoveredResource(threadKey));
+  const resourceKey = `hand:${hand}`;
   return (
-    <span className="shrink-0 text-xs font-medium text-muted-foreground" data-hand-badge={hand}>
+    <span
+      className="shrink-0 text-xs font-medium text-muted-foreground"
+      data-hand-badge={hand}
+      onPointerEnter={() => setHovered(resourceKey)}
+      onPointerLeave={() => setHovered(null)}
+    >
       {hand}
       <span aria-hidden className="ml-1.5 text-muted-foreground/45">
         ·
       </span>
+    </span>
+  );
+}
+
+function CodeCellLaneBar({ lane }: { readonly lane: CodeCellLane }) {
+  const m = useMessages();
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-1.5 text-2xs tabular-nums text-muted-foreground/75"
+      data-code-lane
+    >
+      <span
+        aria-hidden
+        className="relative hidden h-1 w-16 shrink-0 overflow-hidden rounded-full bg-muted sm:block"
+      >
+        <span
+          className={cn(
+            "absolute inset-y-0 rounded-full",
+            lane.failed ? "bg-destructive/50" : "bg-muted-foreground/40",
+          )}
+          style={{
+            insetInlineStart: `${lane.offset}%`,
+            width: `${Math.max(lane.width, 2)}%`,
+          }}
+        />
+      </span>
+      {lane.ms !== null ? (
+        <span className="min-w-10 text-right">{formatDuration(lane.ms, m)}</span>
+      ) : null}
+    </span>
+  );
+}
+
+function CodeCellMargin({
+  threadKey,
+  keys,
+  wallMs,
+}: {
+  readonly threadKey: string;
+  readonly keys: readonly string[];
+  readonly wallMs?: number | undefined;
+}) {
+  const m = useMessages();
+  const setHovered = useAtomSet(hoveredResource(threadKey));
+  const setPinned = useAtomSet(pinnedResource(threadKey));
+  return (
+    <span
+      className="hidden shrink-0 items-center gap-1.5 text-2xs tabular-nums text-muted-foreground/75 sm:inline-flex"
+      data-code-cell-margin
+    >
+      {keys.map((key) => (
+        <button
+          key={key}
+          type="button"
+          className="cursor-pointer rounded-sm px-0.5 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring/70"
+          onPointerEnter={() => setHovered(key)}
+          onPointerLeave={() => setHovered(null)}
+          onClick={(event) => {
+            event.stopPropagation();
+            setPinned((prev) => (prev === key ? null : key));
+          }}
+          onKeyDown={stopRowToggle}
+        >
+          {formatResourceLabel(key)}
+        </button>
+      ))}
+      {wallMs !== undefined ? (
+        <span className="min-w-10 text-right">{formatDuration(wallMs, m)}</span>
+      ) : null}
     </span>
   );
 }

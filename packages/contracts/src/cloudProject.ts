@@ -10,6 +10,7 @@ export const CLOUD_PROJECT_WS_METHODS = {
   updateResources: "cloudProject.updateResources",
   revisions: "cloudProject.revisions",
   restoreRevision: "cloudProject.restoreRevision",
+  queryArtifact: "cloudProject.queryArtifact",
 } as const;
 
 export const CLOUD_PROJECT_TIMEOUT = { min: 30, max: 900, default: 300 } as const;
@@ -93,6 +94,12 @@ export const CloudProjectRevisions = Schema.Struct({
 });
 export type CloudProjectRevisions = typeof CloudProjectRevisions.Type;
 
+export const CloudProjectArtifactQueryResult = Schema.Struct({
+  data: Schema.Unknown,
+  truncated: Schema.Boolean,
+});
+export type CloudProjectArtifactQueryResult = typeof CloudProjectArtifactQueryResult.Type;
+
 export class CloudProjectError extends Schema.TaggedError<CloudProjectError>()(
   "CloudProjectError",
   { message: Schema.String },
@@ -124,6 +131,16 @@ export const CloudProjectRpcGroup = RpcGroup.make(
       expected: RevisionDigest,
     },
     success: CloudProjectRevisions,
+    error,
+  }),
+  Rpc.make(CLOUD_PROJECT_WS_METHODS.queryArtifact, {
+    payload: {
+      projectId: ProjectId,
+      artifactId: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+      name: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+      params: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+    },
+    success: CloudProjectArtifactQueryResult,
     error,
   }),
 );

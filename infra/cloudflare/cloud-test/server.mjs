@@ -87,7 +87,7 @@ function resolveWorkPath(rawPath = ".") {
   return dest;
 }
 
-function runShellJob(command, cwdPath, abortSignal, seconds) {
+function runShellJob(command, cwdPath, abortSignal, seconds, stdin) {
   const workdir = resolveWorkPath(cwdPath || ".");
   if (!NodeFS.existsSync(workdir)) ensureDir(workdir);
   return new Promise((resolve) => {
@@ -97,10 +97,11 @@ function runShellJob(command, cwdPath, abortSignal, seconds) {
     let truncated = false;
     let timedOut = false;
     let done = false;
+    const hasStdin = typeof stdin === "string";
     const child = NodeChildProcess.spawn("bash", ["-c", command], {
       cwd: workdir,
       detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
       ...(dropPrivileges ? { uid: NOBODY, gid: NOBODY } : {}),
       env: {
         PATH: "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -116,6 +117,10 @@ function runShellJob(command, cwdPath, abortSignal, seconds) {
         TERM: "dumb",
       },
     });
+    if (hasStdin && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(stdin, "utf8");
+    }
     const killGroup = (sig) => {
       try {
         if (child.pid) process.kill(-child.pid, sig);
@@ -222,7 +227,7 @@ NodeHttp.createServer(async (req, res) => {
 
   if (req.method === "POST" && url.pathname === "/sync") {
     try {
-      const { files } = unpack(await readBody(req, downloadBytes));
+      const { files } = await unpack(await readBody(req, downloadBytes));
       let count = 0;
       for (const { path, bytes, mode } of files) {
         const dest = resolveWorkPath(path);
@@ -259,10 +264,16 @@ NodeHttp.createServer(async (req, res) => {
       let command = "";
       let cwdPath = ".";
       let seconds = 120;
+      let stdin;
       if (isJson) {
         const payload = JSON.parse((await readBody(req, MAX_FS_BYTES)).toString("utf8"));
         command = String(payload?.command ?? "");
         cwdPath = String(payload?.cwd ?? ".");
+        if (typeof payload?.stdin === "string") {
+          if (Buffer.byteLength(payload.stdin, "utf8") > 64 * 1024)
+            return json(res, 413, fail("stdin too large."));
+          stdin = payload.stdin;
+        }
         seconds = Math.min(
           Math.max(10, Math.ceil((Number(payload?.timeout_ms) || 120_000) / 1000)),
           900,
@@ -270,7 +281,7 @@ NodeHttp.createServer(async (req, res) => {
       } else {
         command = String(req.headers["x-command"] ?? "");
         seconds = Number(req.headers["x-timeout"] ?? "");
-        const { files } = unpack(await readBody(req, downloadBytes));
+        const { files } = await unpack(await readBody(req, downloadBytes));
         for (const { path, bytes, mode } of files) {
           const dest = resolveWorkPath(path);
           NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true, mode: 0o700 });
@@ -280,7 +291,7 @@ NodeHttp.createServer(async (req, res) => {
       }
       if (!validCommand(command) || !validTimeout(seconds))
         return json(res, 400, fail("Invalid command or timeout."));
-      return json(res, 200, await runShellJob(command, cwdPath, abort.signal, seconds));
+      return json(res, 200, await runShellJob(command, cwdPath, abort.signal, seconds, stdin));
     } catch (error) {
       return json(res, error?.status ?? 500, fail(error?.message ?? "Container error."));
     }

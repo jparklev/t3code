@@ -21,5 +21,17 @@ export const generate = Effect.gen(function* () {
     import.meta.dirname + "/schema.json",
     yield* encode(rows.map((row) => row.sql)),
   );
+  const d3Path = import.meta.dirname + "/node_modules/d3/dist/d3.min.js";
+  const plotPath = import.meta.dirname + "/node_modules/@observablehq/plot/dist/plot.umd.min.js";
+  const escapeScript = (code: string) => code.replace(/<\/script/gi, "<\\/script");
+  const d3 = escapeScript(yield* fs.readFileString(d3Path));
+  const plot = escapeScript(yield* fs.readFileString(plotPath));
+  const encodeBundle = Schema.encodeEffect(
+    Schema.fromJsonString(Schema.Struct({ d3: Schema.String, plot: Schema.String })),
+  );
+  yield* fs.writeFileString(
+    import.meta.dirname + "/plot-bundle.json",
+    yield* encodeBundle({ d3, plot }),
+  );
 }).pipe(Effect.provide(layerMemory));
 if (import.meta.main) NodeRuntime.runMain(Effect.provide(generate, NodeServices.layer));

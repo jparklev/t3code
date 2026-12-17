@@ -5,6 +5,7 @@ import {
   CONTAIN_SCROLL_FRAGMENT_KEY,
   HOST_CONTEXT_CHANGED_METHOD,
   OPEN_LINK_METHOD,
+  QUERY_METHOD,
   SIZE_CHANGED_METHOD,
   THEME_FRAGMENT_KEY,
 } from "./protocol.ts";
@@ -104,11 +105,70 @@ function reportHeight() {
   window.addEventListener("load", measure);
 }
 
+function installQueryBridge() {
+  const nativeBridge = window.ReactNativeWebView;
+  if (window.parent === window && typeof nativeBridge?.postMessage !== "function") return;
+  const pending = new Map();
+  let nextId = 0;
+  window.addEventListener("message", ({ data }) => {
+    const msg =
+      typeof data === "string"
+        ? (() => {
+            try {
+              return JSON.parse(data);
+            } catch {
+              return null;
+            }
+          })()
+        : data;
+    if (!msg || msg.jsonrpc !== "2.0" || msg.id == null) return;
+    const entry = pending.get(msg.id);
+    if (!entry) return;
+    pending.delete(msg.id);
+    clearTimeout(entry.timer);
+    if (msg.error) {
+      entry.reject(
+        new Error(typeof msg.error.message === "string" ? msg.error.message : "Query failed"),
+      );
+    } else {
+      entry.resolve(msg.result);
+    }
+  });
+  window.t3 = Object.freeze({
+    query(name, params) {
+      return new Promise((resolve, reject) => {
+        const id = "t3-query-" + ++nextId;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error("Query timed out"));
+        }, 60_000);
+        pending.set(id, { resolve, reject, timer });
+        const payload = {
+          jsonrpc: "2.0",
+          id,
+          method: QUERY_METHOD,
+          params: {
+            name: String(name ?? ""),
+            params: params && typeof params === "object" && !Array.isArray(params) ? params : {},
+          },
+        };
+        if (typeof nativeBridge?.postMessage === "function") {
+          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- ReactNativeWebView.postMessage accepts a single JSON string.
+          nativeBridge.postMessage(JSON.stringify(payload));
+        } else {
+          window.parent.postMessage(payload, "*");
+        }
+      });
+    },
+  });
+}
+
 const sheet = document.getElementById("t3-theme");
 if (sheet) {
   const containScroll = new RegExp(`[#&]${CONTAIN_SCROLL_FRAGMENT_KEY}(?:&|$)`).test(location.hash);
   installTheme(sheet);
   listenForLinks();
+  installQueryBridge();
   document.addEventListener(
     "click",
     (event) => {

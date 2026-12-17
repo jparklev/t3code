@@ -35,5 +35,9 @@ export function createCloudProjectEnvironmentAtoms<R, E>(
       onSettled: ({ environmentId, input: { projectId } }, registry) =>
         Effect.sync(() => registry.refresh(revisions({ environmentId, input: { projectId } }))),
     }),
+    queryArtifact: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:cloud-project:query-artifact",
+      tag: CLOUD_PROJECT_WS_METHODS.queryArtifact,
+    }),
   };
 }

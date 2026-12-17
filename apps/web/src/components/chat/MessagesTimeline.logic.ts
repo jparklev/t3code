@@ -93,6 +93,7 @@ import {
   formatSearchToolLabel,
 } from "@t3tools/shared/toolActivityCopy";
 import { isHostPath } from "@t3tools/shared/path";
+import { workEntryResourceKeys } from "./cloudHandsUi.logic";
 
 export function timelineEntryRunId(entry: TimelineEntry): RunId | null {
   if (entry.kind === "message") {
@@ -652,6 +653,8 @@ type MessagesTimelineRowContent =
       toolIcon?: WorkLogEntry["toolIcon"];
       /** The group's tool source, so a client can show an icon the provider didn't send. */
       toolSourceKey?: string;
+      /** Machine and connector keys touched by entries inside this group, for ledger highlight. */
+      resourceKeys?: readonly string[];
       hasFailure: boolean;
     }
   | {
@@ -2614,6 +2617,9 @@ export function deriveMessagesTimelineRows(
           const latestToolEntry = visibleGroupedEntries.findLast(workLogEntryIsToolLike);
           const singleEntry =
             visibleGroupedEntries.length === 1 ? (visibleGroupedEntries[0] ?? null) : null;
+          const groupResourceKeys = Array.from(
+            new Set(visibleGroupedEntries.flatMap((entry) => workEntryResourceKeys(entry))),
+          );
           nextRows.push({
             kind: "work-toggle",
             id: `work-toggle:${timelineEntry.id}`,
@@ -2631,6 +2637,7 @@ export function deriveMessagesTimelineRows(
             ...(groupToolSurface ? { toolSurface: groupToolSurface } : {}),
             ...(groupToolIcon ? { toolIcon: groupToolIcon } : {}),
             ...(primarySourceKey ? { toolSourceKey: primarySourceKey } : {}),
+            ...(groupResourceKeys.length > 0 ? { resourceKeys: groupResourceKeys } : {}),
             hasFailure:
               latestToolEntry !== undefined &&
               workEntryDisplayIndicatesToolFailure(latestToolEntry),

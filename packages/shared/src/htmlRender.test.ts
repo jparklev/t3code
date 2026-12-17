@@ -5,6 +5,7 @@ import {
   injectHtmlRenderBootstrap,
   readHtmlRenderImageRequest,
   readHtmlRenderLinkRequest,
+  readHtmlRenderQuery,
 } from "./htmlRender.ts";
 import { htmlRenderFromToolItem } from "./toolOutput.ts";
 
@@ -167,5 +168,55 @@ describe("htmlRenderFromToolItem", () => {
     ] as const) {
       expect(htmlRenderFromToolItem({ toolName, output })).toEqual(reference);
     }
+  });
+
+  it("reads publish_artifact references with live artifact metadata", () => {
+    const artifactRef = {
+      attachmentId: "artifact:12345678-1234-1234-1234-123456789abc:abcdef1234567890",
+      title: "Latency chart",
+      height: 360,
+      artifact: {
+        projectId: "12345678-1234-1234-1234-123456789abc",
+        artifactId: "abcdef1234567890",
+      },
+    };
+    expect(
+      htmlRenderFromToolItem({
+        toolName: "publish_artifact",
+        output: JSON.stringify({ htmlRender: artifactRef }),
+      }),
+    ).toEqual(artifactRef);
+  });
+});
+
+describe("readHtmlRenderQuery", () => {
+  it("parses valid t3/query JSON-RPC requests and rejects malformed ones", () => {
+    expect(
+      readHtmlRenderQuery({
+        jsonrpc: "2.0",
+        id: "t3-query-1",
+        method: "t3/query",
+        params: { name: "blocks", params: { limit: 10 } },
+      }),
+    ).toEqual({
+      id: "t3-query-1",
+      name: "blocks",
+      params: { limit: 10 },
+    });
+    expect(
+      readHtmlRenderQuery({
+        jsonrpc: "2.0",
+        id: "t3-query-2",
+        method: "t3/query",
+        params: { name: "   " },
+      }),
+    ).toBeUndefined();
+    expect(
+      readHtmlRenderQuery({
+        jsonrpc: "2.0",
+        method: "t3/query",
+        params: { name: "blocks" },
+      }),
+    ).toBeUndefined();
   });
 });

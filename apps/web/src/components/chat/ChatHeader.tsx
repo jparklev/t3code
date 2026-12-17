@@ -458,6 +458,7 @@ export const ChatHeader = memo(function ChatHeader({
       <CloudHandsStrip
         environmentId={activeThreadEnvironmentId}
         projectId={activeProject?.id ?? null}
+        threadId={activeThreadId}
         onOpenProjectSettings={onOpenProjectSettings}
       />
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}

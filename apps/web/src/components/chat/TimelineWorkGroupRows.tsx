@@ -13,6 +13,7 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { observeResize } from "~/lib/observeResize";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
+import { useAtomValue } from "@effect/atom-react";
 import { T, useGT, useMessages, plural, part } from "gt-react";
 import { memo, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
@@ -65,6 +66,8 @@ import {
   workEntryIconName,
 } from "./TimelineWorkEntryRow.logic";
 import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
+import { codeCells } from "./cloudHandsUi.logic";
+import { activeResource } from "./resourceFocus";
 import { useMcpServerIcon } from "./McpServerIconsContext";
 
 export const WorkGroupSection = memo(function WorkGroupSection({
@@ -100,6 +103,8 @@ export const WorkGroupSection = memo(function WorkGroupSection({
     );
   }
 
+  const cells = codeCells(nonEmptyEntries);
+
   return (
     <section aria-label={gt`Activity`}>
       {nonEmptyEntries.map((workEntry) => (
@@ -109,6 +114,7 @@ export const WorkGroupSection = memo(function WorkGroupSection({
           workspaceRoot={workspaceRoot}
           displayLabel={displayLabel}
           groupAnchorKey={anchorKey}
+          cellMeta={cells.get(workEntry.id)}
         />
       ))}
     </section>
@@ -287,9 +293,15 @@ function ExpandedWorkGroupEntries({
     return observeResize(content ? [element, content] : element, updateLayout);
   }, [updateScrollFades]);
 
+  const cells = codeCells(entries);
   const renderEntry = ({ item }: { item: TimelineWorkEntry }) => (
     <div className="min-h-7">
-      <SimpleWorkEntryRow key={item.id} workEntry={item} workspaceRoot={workspaceRoot} />
+      <SimpleWorkEntryRow
+        key={item.id}
+        workEntry={item}
+        workspaceRoot={workspaceRoot}
+        cellMeta={cells.get(item.id)}
+      />
     </div>
   );
 
@@ -782,6 +794,10 @@ export function WorkGroupToggleTimelineRow({
 }) {
   const ctx = use(TimelineRowCtx);
   const serverIcon = useMcpServerIcon(row.toolSourceKey);
+  const highlighted = useAtomValue(
+    activeResource(ctx.routeThreadKey),
+    (active) => !row.expanded && active !== null && (row.resourceKeys?.includes(active) ?? false),
+  );
   return (
     <WorkGroupHeader
       label={row.summary}
@@ -789,6 +805,7 @@ export function WorkGroupToggleTimelineRow({
       toolIcon={row.toolIcon ?? serverIcon}
       failed={row.hasFailure}
       expanded={row.expanded}
+      highlighted={highlighted}
       createdAt={row.createdAt}
       timestampFormat={ctx.timestampFormat}
       onToggle={() => ctx.onToggleWorkGroup(row.groupId, row.id)}
@@ -802,6 +819,7 @@ function WorkGroupHeader(props: {
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean | undefined;
   expanded: boolean;
+  highlighted?: boolean | undefined;
   createdAt: string;
   timestampFormat: TimestampFormat;
   onToggle: () => void;
@@ -811,6 +829,7 @@ function WorkGroupHeader(props: {
     <WorkLogButton
       aria-label={props.failed ? gt`${{ label: props.label }}, tool call failed` : props.label}
       aria-expanded={props.expanded}
+      highlighted={props.highlighted}
       onClick={props.onToggle}
       icon={
         <ToolActivityIconView

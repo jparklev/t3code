@@ -2,3 +2,4 @@
 .dev.vars*
 public-python/
 schema.json
+plot-bundle.json

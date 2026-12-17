@@ -89,12 +89,13 @@ function WorkLogLine({ icon, label, trailing, wrapLabel, ...lineProps }: RowCont
   );
 }
 
-function useRowClassName(interactive: boolean, focusable = interactive) {
+function useRowClassName(interactive: boolean, focusable = interactive, highlighted = false) {
   const grouped = use(GroupedRows);
   return cn(
     "group/timeline-row relative w-full min-w-0 rounded-md px-0.5 text-left transition-colors",
     grouped ? "py-0" : "py-0.5",
     interactive && "cursor-pointer",
+    highlighted && "bg-accent/45",
     focusable && focusRingClassName,
   );
 }
@@ -104,9 +105,13 @@ export function WorkLogButton({
   label,
   trailing,
   wrapLabel = false,
+  highlighted = false,
   ...buttonProps
-}: RowContent & Omit<ComponentProps<"button">, "className" | "style" | "children">) {
-  const className = useRowClassName(true);
+}: RowContent & { highlighted?: boolean | undefined } & Omit<
+    ComponentProps<"button">,
+    "className" | "style" | "children"
+  >) {
+  const className = useRowClassName(true, true, highlighted);
   return (
     <button {...buttonProps} type="button" className={className}>
       <WorkLogLine icon={icon} label={label} trailing={trailing} wrapLabel={wrapLabel} />
@@ -116,6 +121,7 @@ export function WorkLogButton({
 
 type RowProps = Omit<ComponentProps<"div">, "className" | "style"> & {
   toggle?: LineProps | undefined;
+  highlighted?: boolean | undefined;
 };
 
 /**
@@ -127,11 +133,12 @@ export function WorkLogRow({
   label,
   trailing,
   wrapLabel = false,
+  highlighted = false,
   toggle,
   children,
   ...rowProps
 }: RowContent & RowProps) {
-  const className = useRowClassName(rowProps.onClick !== undefined, false);
+  const className = useRowClassName(rowProps.onClick !== undefined, false, highlighted);
   const detailsId = useId();
   return (
     <div {...rowProps} className={className}>

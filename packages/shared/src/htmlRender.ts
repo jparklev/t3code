@@ -12,6 +12,7 @@ import {
   SHORTCUTS_METHOD,
   KEY_DOWN_METHOD,
   OPEN_IMAGE_METHOD,
+  QUERY_METHOD,
   THEME_FRAGMENT_KEY,
   CONTAIN_SCROLL_FRAGMENT_KEY,
   FILE_PREVIEW_SCROLL_METHOD,
@@ -28,6 +29,7 @@ import {
 import { graphemeCutIndex } from "./String.ts";
 
 export const HTML_RENDER_TOOL_NAME = "html_render";
+export const PUBLISH_ARTIFACT_TOOL_NAME = "publish_artifact";
 export const HTML_RENDER_MIN_HEIGHT = 80;
 export const HTML_RENDER_MAX_HEIGHT = 2000;
 // A client fits the frame to the live page up to this height. It only stops a
@@ -35,11 +37,17 @@ export const HTML_RENDER_MAX_HEIGHT = 2000;
 export const HTML_RENDER_MAX_FIT_HEIGHT = 20_000;
 export const HTML_RENDER_MAX_TITLE_LENGTH = 200;
 
+export interface HtmlRenderArtifactRef {
+  readonly projectId: string;
+  readonly artifactId: string;
+}
+
 export interface HtmlRenderReference {
   readonly attachmentId: string;
   readonly title: string;
   readonly height: number;
   readonly heights?: ReadonlyArray<readonly [width: number, height: number]>;
+  readonly artifact?: HtmlRenderArtifactRef;
 }
 
 export const HTML_RENDER_MEASURE_WIDTHS = [320, 375, 430, 520, 640, 728, 860, 1000, 1144] as const;
@@ -68,9 +76,25 @@ function readMeasuredHeights(value: unknown) {
     : undefined;
 }
 
+function readArtifactRef(value: unknown): HtmlRenderArtifactRef | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { projectId, artifactId } = value as Record<string, unknown>;
+  if (
+    typeof projectId !== "string" ||
+    projectId.length === 0 ||
+    projectId.length > 128 ||
+    typeof artifactId !== "string" ||
+    artifactId.length === 0 ||
+    artifactId.length > 128
+  ) {
+    return undefined;
+  }
+  return { projectId, artifactId };
+}
+
 export function readHtmlRenderReference(value: unknown): HtmlRenderReference | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const { attachmentId, title, height, heights } = value as Record<string, unknown>;
+  const { attachmentId, title, height, heights, artifact } = value as Record<string, unknown>;
   if (
     typeof attachmentId !== "string" ||
     attachmentId.length === 0 ||
@@ -82,11 +106,13 @@ export function readHtmlRenderReference(value: unknown): HtmlRenderReference | u
     return undefined;
   }
   const measured = readMeasuredHeights(heights);
+  const artifactRef = readArtifactRef(artifact);
   return {
     attachmentId,
     title: title.trim().slice(0, HTML_RENDER_MAX_TITLE_LENGTH) || "HTML",
     height: clampHtmlRenderHeight(height),
     ...(measured === undefined ? {} : { heights: measured }),
+    ...(artifactRef === undefined ? {} : { artifact: artifactRef }),
   };
 }
 
@@ -95,6 +121,8 @@ export function htmlRenderReferencesEqual(left: HtmlRenderReference, right: Html
     left.attachmentId === right.attachmentId &&
     left.title === right.title &&
     left.height === right.height &&
+    left.artifact?.projectId === right.artifact?.projectId &&
+    left.artifact?.artifactId === right.artifact?.artifactId &&
     (left.heights ?? []).length === (right.heights ?? []).length &&
     (left.heights ?? []).every(
       ([width, height], index) =>
@@ -463,6 +491,38 @@ export function htmlRenderShortcutsMessage(
 
 export function htmlRenderResult(id: string | number) {
   return { jsonrpc: "2.0", id, result: {} } as const;
+}
+
+export function readHtmlRenderQuery(data: unknown):
+  | {
+      readonly id: string | number;
+      readonly name: string;
+      readonly params: Record<string, unknown>;
+    }
+  | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const { jsonrpc, id, method, params } = data as Record<string, unknown>;
+  if (jsonrpc !== "2.0" || method !== QUERY_METHOD) return undefined;
+  if (typeof id !== "string" && typeof id !== "number") return undefined;
+  if (typeof params !== "object" || params === null) return undefined;
+  const { name, params: queryParams } = params as Record<string, unknown>;
+  if (typeof name !== "string" || name.trim().length === 0 || name.length > 64) return undefined;
+  const resolved =
+    queryParams !== undefined &&
+    queryParams !== null &&
+    typeof queryParams === "object" &&
+    !Array.isArray(queryParams)
+      ? (queryParams as Record<string, unknown>)
+      : {};
+  return { id, name: name.trim(), params: resolved };
+}
+
+export function htmlRenderQueryResult(id: string | number, result: unknown) {
+  return { jsonrpc: "2.0", id, result } as const;
+}
+
+export function htmlRenderQueryError(id: string | number, message: string) {
+  return { jsonrpc: "2.0", id, error: { message } } as const;
 }
 
 export function htmlRenderThemeFragment(theme: HtmlRenderTheme): string {

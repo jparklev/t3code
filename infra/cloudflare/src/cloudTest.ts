@@ -102,17 +102,21 @@ export class CloudTestContainer extends Container<unknown> {
     command: string;
     cwd?: string;
     timeout_ms?: number | null;
+    stdin?: string;
   }): Promise<Contracts.ShellOutput> {
     const seconds = Math.min(Math.max(10, Math.ceil((request.timeout_ms ?? 120_000) / 1000)), 900);
     if (!validCommand(request.command) || !validTimeout(seconds))
       return failure("Invalid command or timeout.");
-    return this.enqueue(() => this.executeJson(request.command, request.cwd ?? ".", seconds));
+    return this.enqueue(() =>
+      this.executeJson(request.command, request.cwd ?? ".", seconds, request.stdin),
+    );
   }
 
   private async executeJson(
     command: string,
     cwd: string,
     seconds: number,
+    stdin?: string,
   ): Promise<Contracts.ShellOutput> {
     const controller = new AbortController();
     let timedOut = false;
@@ -128,7 +132,12 @@ export class CloudTestContainer extends Container<unknown> {
       const response = await this.containerFetch("http://runner.internal/run", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ command, cwd, timeout_ms: seconds * 1000 }),
+        body: JSON.stringify({
+          command,
+          cwd,
+          timeout_ms: seconds * 1000,
+          ...(stdin === undefined ? {} : { stdin }),
+        }),
         signal: controller.signal,
       });
       const text = await response.text();

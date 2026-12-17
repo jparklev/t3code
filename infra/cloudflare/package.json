@@ -36,8 +36,10 @@
     "@cloudflare/workers-types": "catalog:",
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
+    "@observablehq/plot": "^0.6.19",
     "@types/node": "catalog:",
     "@types/ws": "catalog:",
+    "d3": "^7.9.2",
     "wrangler": "4.151.1",
     "ws": "catalog:"
   }
