@@ -94,7 +94,11 @@ export const fleetBoardTool: Contracts.HostTool = {
         type: "string",
         description: "Board task id (for claim, release, reply, finish, cancel).",
       },
-      claim: { type: "string", description: "Optional claim token returned by claim." },
+      claim: {
+        type: "string",
+        description:
+          "Token from the claim response's `claim` field. Omit it to use the item's current claim: all runs share one Board actor, so claims guard against double work, not ownership.",
+      },
       body: { type: "string", description: "Reply text (for reply)." },
       outcome: {
         type: "string",
