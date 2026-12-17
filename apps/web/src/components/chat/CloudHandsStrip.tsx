@@ -1,15 +1,14 @@
 import type { CloudProjectTarget, EnvironmentId, ProjectId } from "@t3tools/contracts";
-import { T, useGT, Var } from "gt-react";
-import { BotIcon, BoxIcon, LaptopIcon, ServerIcon } from "lucide-react";
+import { T, useGT } from "gt-react";
+import { BotIcon, BoxIcon, LaptopIcon, ServerIcon, Settings2Icon } from "lucide-react";
 import { memo } from "react";
 import { cn } from "~/lib/utils";
 import { cloudProjectEnvironment } from "../../state/cloudProject";
 import { useEnvironments } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
-import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { Button } from "../ui/button";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { selectCloudStripTargets } from "./cloudHandsUi.logic";
-
-const MAX_VISIBLE_PILLS = 4;
 
 function targetIcon(target: CloudProjectTarget) {
   if (target.kind === "container") return BoxIcon;
@@ -18,49 +17,20 @@ function targetIcon(target: CloudProjectTarget) {
   return lower.includes("mac") || lower.includes("com-") ? LaptopIcon : ServerIcon;
 }
 
-function targetPillText(target: CloudProjectTarget): string {
-  if (target.kind === "container") return "cloudflare";
-  if (target.kind === "agent") return `${target.label} · peer`;
-  return target.label;
-}
-
-function TargetTooltip({
-  target,
-  hasSettingsAction,
-}: {
-  target: CloudProjectTarget;
-  hasSettingsAction: boolean;
-}) {
-  const detail = [
-    target.status,
-    target.access,
-    target.models.length ? target.models.join(", ") : target.capabilities.join(", "),
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  return (
-    <div className="space-y-0.5 text-xs">
-      <div className="font-medium text-foreground">
-        {target.kind === "machine" ? (
-          <T>
-            Hand: <Var>{target.label}</Var>
-          </T>
-        ) : target.kind === "agent" ? (
-          <T>
-            Linked agent: <Var>{target.label}</Var>
-          </T>
-        ) : (
-          target.label
-        )}
-      </div>
-      <div className="text-muted-foreground">{detail}</div>
-      {hasSettingsAction ? (
-        <div className="text-2xs text-muted-foreground/80">
-          <T>Click to open cloud settings</T>
-        </div>
-      ) : null}
-    </div>
-  );
+function formatHeaderSummary(
+  targets: readonly CloudProjectTarget[],
+  containerLabel: string,
+): string {
+  const display = (t: CloudProjectTarget) => (t.kind === "container" ? containerLabel : t.label);
+  const onlineMachines = targets.filter((t) => t.kind === "machine" && t.status !== "offline");
+  if (onlineMachines.length === 1) return onlineMachines[0]!.label;
+  if (onlineMachines.length === 2)
+    return `${onlineMachines[0]!.label}, ${onlineMachines[1]!.label}`;
+  if (onlineMachines.length > 2)
+    return `${onlineMachines[0]!.label}, ${onlineMachines[1]!.label} +${onlineMachines.length - 2}`;
+  const onlineAny = targets.filter((t) => t.status !== "offline");
+  if (onlineAny.length > 0) return display(onlineAny[0]!);
+  return display(targets[0]!);
 }
 
 const CloudHandsStripBody = memo(function CloudHandsStripBody({
@@ -79,83 +49,101 @@ const CloudHandsStripBody = memo(function CloudHandsStripBody({
   const targets = query.data ? selectCloudStripTargets(query.data.targets) : [];
   if (targets.length === 0) return null;
 
-  const visible = targets.slice(0, MAX_VISIBLE_PILLS);
-  const overflow = targets.slice(MAX_VISIBLE_PILLS);
-  const hasSettings = Boolean(onOpenProjectSettings);
+  const containerLabel = gt`Cloudflare`;
+  const summary = formatHeaderSummary(targets, containerLabel);
+  const displayName = (target: CloudProjectTarget) =>
+    target.kind === "container" ? containerLabel : target.label;
+  const kindLabel = (target: CloudProjectTarget) =>
+    target.kind === "container"
+      ? gt`Container`
+      : target.kind === "agent"
+        ? gt`Linked agent`
+        : gt`Hand`;
 
   return (
-    <div
-      className="hidden shrink-0 items-center gap-1.5 md:flex"
-      aria-label={gt`Cloud compute targets`}
-      data-cloud-hands-strip
-    >
-      {visible.map((target) => {
-        const Icon = targetIcon(target);
-        const online = target.status !== "offline";
-        const key = `${target.kind}:${target.id}`;
-        const pillClass = cn(
-          "inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-2xs font-medium tracking-tight transition-colors",
-          online
-            ? "border-border/70 bg-background/70 text-foreground/85 hover:border-border hover:text-foreground"
-            : "border-border/45 bg-transparent text-muted-foreground/65 hover:border-border/70 hover:text-muted-foreground",
-          hasSettings &&
-            "cursor-pointer focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-        );
-        return (
-          <SharedTooltipTrigger
-            key={key}
-            label={<TargetTooltip target={target} hasSettingsAction={hasSettings} />}
-            render={
-              hasSettings ? (
-                <button
-                  type="button"
-                  onClick={onOpenProjectSettings}
-                  className={pillClass}
-                  data-cloud-target={key}
-                />
-              ) : (
-                <span className={pillClass} data-cloud-target={key} />
-              )
-            }
-          >
-            <span
-              aria-hidden
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                online ? "bg-success" : "bg-muted-foreground/35",
-              )}
-            />
-            <Icon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
-            <span className="max-w-28 truncate font-mono text-2xs">{targetPillText(target)}</span>
-          </SharedTooltipTrigger>
-        );
-      })}
-      {overflow.length > 0 ? (
-        <SharedTooltipTrigger
-          label={
-            <div className="space-y-0.5 text-xs">
-              {overflow.map((target) => (
-                <div key={`${target.kind}:${target.id}`}>
-                  {targetPillText(target)} ({target.status})
-                </div>
-              ))}
-            </div>
-          }
+    <div className="hidden shrink-0 items-center md:flex" data-cloud-hands-strip>
+      <Popover>
+        <PopoverTrigger
           render={
-            hasSettings ? (
-              <button
-                type="button"
-                onClick={onOpenProjectSettings}
-                className="inline-flex h-6 cursor-pointer items-center rounded-full border border-border/60 px-2 font-mono text-2xs text-muted-foreground transition-colors hover:border-border hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              />
-            ) : (
-              <span className="inline-flex h-6 items-center rounded-full border border-border/60 px-2 font-mono text-2xs text-muted-foreground" />
-            )
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost-muted"
+              aria-label={gt`Cloud machines: ${{ summary }}`}
+              className="max-w-52"
+            />
           }
         >
-          +{overflow.length}
-        </SharedTooltipTrigger>
-      ) : null}
+          <ServerIcon aria-hidden className="size-3.5 shrink-0" />
+          <span className="truncate">{summary}</span>
+        </PopoverTrigger>
+        <PopoverPopup align="end" width="sm" padding="compact">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-2xs font-medium text-muted-foreground">
+                <T>Compute</T>
+              </span>
+              {onOpenProjectSettings ? (
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="ghost-muted"
+                  onClick={onOpenProjectSettings}
+                >
+                  <Settings2Icon aria-hidden className="size-3" />
+                  <T>Settings</T>
+                </Button>
+              ) : null}
+            </div>
+            <div className="space-y-0.5">
+              {targets.map((target) => {
+                const Icon = targetIcon(target);
+                const online = target.status !== "offline";
+                const key = `${target.kind}:${target.id}`;
+                const sub = target.models.length ? target.models.join(", ") : kindLabel(target);
+                return (
+                  <div
+                    key={key}
+                    data-cloud-target={key}
+                    className="flex items-center justify-between gap-2 rounded-sm px-1.5 py-1 text-xs"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Icon
+                        aria-hidden
+                        className={cn(
+                          "size-3.5 shrink-0",
+                          online ? "text-muted-foreground" : "text-muted-foreground/45",
+                        )}
+                      />
+                      <div className="min-w-0">
+                        <div
+                          className={cn(
+                            "truncate font-medium leading-tight",
+                            online ? "text-foreground" : "text-muted-foreground",
+                          )}
+                        >
+                          {displayName(target)}
+                        </div>
+                        <div className="truncate text-2xs text-muted-foreground/75">{sub}</div>
+                      </div>
+                    </div>
+                    <span className="inline-flex shrink-0 items-center gap-1.5 text-2xs text-muted-foreground">
+                      <span
+                        aria-hidden
+                        className={cn(
+                          "size-1.5 rounded-full",
+                          online ? "bg-success/80" : "bg-muted-foreground/30",
+                        )}
+                      />
+                      {online ? <T>Online</T> : <T>Offline</T>}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </PopoverPopup>
+      </Popover>
     </div>
   );
 });
@@ -169,15 +157,11 @@ export const CloudHandsStrip = memo(function CloudHandsStrip({
   projectId: ProjectId | null;
   onOpenProjectSettings?: (() => void) | undefined;
 }) {
-  const { environments } = useEnvironments();
-  if (!projectId) return null;
-  const isCloudProjectHost = environments.some(
-    (environment) =>
-      environment.environmentId === environmentId &&
-      environment.connection.phase === "connected" &&
-      environment.serverConfig?.environment.capabilities.cloudProjectResources === true,
-  );
-  if (!isCloudProjectHost) return null;
+  const { presentationById } = useEnvironments();
+  const hasCloudResources =
+    presentationById.get(environmentId)?.serverConfig?.environment.capabilities
+      .cloudProjectResources === true;
+  if (!hasCloudResources || projectId === null) return null;
   return (
     <CloudHandsStripBody
       environmentId={environmentId}
