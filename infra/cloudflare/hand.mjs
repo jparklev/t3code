@@ -213,6 +213,18 @@ class Socket extends WebSocket {
     this.on("pong", () => (alive = true));
     this.on("close", () => clearInterval(beat));
   }
+  addEventListener(type, listener, options) {
+    if (type !== "message") return super.addEventListener(type, listener, options);
+    super.addEventListener(
+      type,
+      (event) => {
+        if (event.data === "ping") return void super.send("pong");
+        if (typeof listener === "function") listener(event);
+        else listener?.handleEvent(event);
+      },
+      options,
+    );
+  }
   send(bytes) {
     super.send(this.encoder.encodeBatch(this.decoder.decode(bytes)));
   }
@@ -221,6 +233,7 @@ class Socket extends WebSocket {
 const url = new URL("/machine", base);
 url.protocol = base.protocol === "https:" ? "wss:" : "ws:";
 url.searchParams.set("name", name);
+url.searchParams.set("probe", "1");
 
 const wasm = new URL(import.meta.resolve("nanocode-ts/nanocode_wasm.wasm"));
 const hand = await Hand.connect(await WebAssembly.compile(NodeFS.readFileSync(wasm)), {

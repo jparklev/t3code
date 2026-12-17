@@ -1,12 +1,23 @@
 import type { DurableObjectStorage, Request } from "@cloudflare/workers-types";
 import {
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
+  ServerSettings,
   authScopeResponse,
   type ServerConfig,
 } from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+
+const decodeSettings = Schema.decodeUnknownOption(ServerSettings);
+export const readSettings = (storage: DurableObjectStorage): ServerSettings =>
+  Option.getOrElse(
+    decodeSettings(storage.kv.get<unknown>("settings")),
+    () => DEFAULT_SERVER_SETTINGS,
+  );
 
 export const environment: ServerConfig["environment"] = {
   environmentId: EnvironmentId.make("cloudflare"),
@@ -21,6 +32,8 @@ export const environment: ServerConfig["environment"] = {
     scheduledTaskThreadModes: true,
     scheduledTaskGateScripts: true,
     cloudProjectResources: true,
+    threadGroups: true,
+    threadStop: true,
   },
 };
 

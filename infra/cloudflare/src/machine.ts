@@ -5,7 +5,7 @@ import type {
 } from "@cloudflare/workers-types";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { AgentRuntime, Contracts, Remote } from "nanocode-ts";
-import type { HandRelay } from "nanocode-ts/cloudflare";
+import type { HandRelay } from "./worker.ts";
 
 export type Hand = { name: string; status: "online" | "busy" | "offline" };
 
@@ -23,7 +23,8 @@ export type AttachedHands = {
 
 const maxFrameBytes = 4 * 1024 * 1024;
 const wire = { upgrade: "websocket", [Remote.wireHeader]: Remote.wireProtocol };
-const relayUrl = (role: "hand" | "brain") => `https://relay.internal/?role=${role}`;
+const relayUrl = (role: "hand" | "brain", probe = false) =>
+  `https://relay.internal/?role=${role}${probe ? "&probe=1" : ""}`;
 const NO_SQL: Contracts.SqlHost = {
   transaction() {
     throw new Error("a hand runs no SQL");
@@ -45,18 +46,25 @@ export class Machines {
   }
 
   async attach(request: WorkerRequest) {
-    const name = new URL(request.url).searchParams.get("name") ?? "";
+    const params = new URL(request.url).searchParams;
+    const name = params.get("name") ?? "";
     if (["auto", "cloudflare"].includes(name) || !/^[\w.-]{1,64}$/.test(name))
       return new Response(null, { status: 400 });
     this.storage.kv.put("machine:" + name, true);
-    return this.relays.getByName(name).fetch(relayUrl("hand"), { headers: wire });
+    return this.relays
+      .getByName(name)
+      .fetch(relayUrl("hand", params.get("probe") === "1"), { headers: wire });
   }
 
   async hands(): Promise<Hand[]> {
     return Promise.all(
       this.names().map(async (name) => {
-        const { hands } = await this.relays.getByName(name).status();
-        return { name, status: hands.length ? "online" : "offline" };
+        const relay = this.relays.getByName(name);
+        const { hands } = await relay.status();
+        if (!hands.length) return { name, status: "offline" as const };
+        const alive =
+          typeof relay.probe === "function" ? await relay.probe(1500).catch(() => false) : true;
+        return { name, status: alive ? ("online" as const) : ("offline" as const) };
       }),
     );
   }

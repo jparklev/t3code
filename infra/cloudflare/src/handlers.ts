@@ -34,6 +34,8 @@ import {
   type OrchestrationV2DomainEvent,
   ScheduledTaskError,
   ThreadId,
+  isListedThreadLineage,
+  sameThreadGroup,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -43,7 +45,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
 import { applyServerSettingsPatch } from "../../../packages/shared/src/serverSettings.ts";
-import { auth, environment } from "./browser.ts";
+import { auth, environment, readSettings } from "./browser.ts";
 import { discoverHomeSkills, mergeSkills, readHome, toAgentToolsSkills } from "./instructions.ts";
 import { releaseTask } from "./releases.ts";
 import { selectionEvents, threadCreated, Turns } from "./turns.ts";
@@ -203,7 +205,15 @@ export const handlers = (
         if (
           cmd.type !== "thread.create" &&
           cmd.type !== "message.dispatch" &&
+          cmd.type !== "run.interrupt" &&
+          cmd.type !== "thread.stop" &&
+          cmd.type !== "queue.resume" &&
+          cmd.type !== "queued-run.start" &&
+          cmd.type !== "queued-run.cancel" &&
+          cmd.type !== "queued-run.edit" &&
+          cmd.type !== "queued-message.promote-to-steer" &&
           cmd.type !== "thread.model-selection.set" &&
+          cmd.type !== "thread.group.set" &&
           cmd.type !== "thread.settle" &&
           cmd.type !== "thread.unsettle" &&
           cmd.type !== "runtime-request.respond" &&
@@ -218,6 +228,16 @@ export const handlers = (
             return yield* Effect.fail("Command ID already used.");
           return { sequence: prior.value.resultSequence };
         }
+        if (cmd.type === "run.interrupt" || cmd.type === "thread.stop")
+          return yield* turns.interrupt(cmd);
+        if (
+          cmd.type === "queue.resume" ||
+          cmd.type === "queued-run.start" ||
+          cmd.type === "queued-run.cancel" ||
+          cmd.type === "queued-run.edit" ||
+          cmd.type === "queued-message.promote-to-steer"
+        )
+          return yield* turns.queueControl(cmd);
         if (cmd.type !== "thread.create" && cmd.type !== "message.dispatch") {
           const { threadId, commandId } = cmd;
           const thread = yield* projections.findThread(threadId);
@@ -314,6 +334,42 @@ export const handlers = (
                 updatedAt: now,
               },
             };
+          } else if (cmd.type === "thread.group.set") {
+            if (!readSettings(storage).threadGroupsEnabled)
+              return yield* Effect.fail(
+                "Thread groups is off on this machine. Turn it on in its Settings → Labs.",
+              );
+            if (
+              cmd.expectedGroup !== undefined &&
+              (cmd.expectedGroup?.id !== thread.group?.id ||
+                cmd.expectedGroup?.name !== thread.group?.name)
+            )
+              return yield* Effect.fail(
+                "The thread group changed. Review its membership and try again.",
+              );
+            if (
+              cmd.group !== null &&
+              (!isListedThreadLineage(thread.lineage) ||
+                thread.delegatedFrom != null ||
+                thread.workflowRun != null)
+            )
+              return yield* Effect.fail("This thread cannot join a group.");
+            if (
+              cmd.group?.icon?.kind === "monogram" &&
+              [
+                ...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(
+                  cmd.group.icon.text.trim(),
+                ),
+              ].length > 2
+            )
+              return yield* Effect.fail("Group monograms must contain at most two characters.");
+            if (sameThreadGroup(cmd.group, thread.group))
+              return { sequence: yield* events.latestApplicationSequence };
+            update = {
+              ...event,
+              type: "thread.tags-updated",
+              payload: { ...thread, group: cmd.group },
+            };
           } else if (cmd.type === "thread.model-selection.set") {
             if (
               !instances.includes(cmd.modelSelection.instanceId) ||
@@ -355,7 +411,6 @@ export const handlers = (
           cmd.worktreePath ||
           cmd.initialMessage?.workspaceStrategy ||
           cmd.titleRenamed ||
-          cmd.group ||
           cmd.toolOverrides ||
           cmd.linkOrigin ||
           cmd.importedNativeThread ||
@@ -374,7 +429,16 @@ export const handlers = (
           !reasoning(cmd.modelSelection)
         )
           return yield* Effect.fail("Unsupported model or reasoning level.");
-        const creation = threadCreated(cmd, now);
+        const creation = threadCreated(
+          {
+            ...cmd,
+            group:
+              cmd.group !== undefined && readSettings(storage).threadGroupsEnabled
+                ? cmd.group
+                : undefined,
+          },
+          now,
+        );
         if (cmd.initialMessage)
           return yield* turns.dispatch(
             {
@@ -529,18 +593,12 @@ export const handlers = (
         settings: DEFAULT_SERVER_SETTINGS,
       };
       const encodeSettings = Schema.encodeEffect(ServerSettings);
-      const decodeSettings = Schema.decodeUnknownOption(ServerSettings);
-      const readSettings = (): ServerSettings =>
-        Option.getOrElse(
-          decodeSettings(storage.kv.get<unknown>("settings")),
-          () => DEFAULT_SERVER_SETTINGS,
-        );
       const currentConfig = () => {
         const homeSkills = discoverHomeSkills(readHome(storage));
         const task = remote && schedule.list().find((t) => t.id === releaseTask && t.enabled);
         const withSkills = {
           ...config,
-          settings: readSettings(),
+          settings: readSettings(storage),
           providers: config.providers.map((entry) => ({ ...entry, skills: homeSkills })),
         };
         return task || linked
@@ -682,7 +740,7 @@ export const handlers = (
           ),
         "orchestration.launchThread": Effect.fn("CloudThread.launch")(
           function* (input) {
-            if (input.workspaceStrategy.type !== "root" || input.reuseExistingThread || input.group)
+            if (input.workspaceStrategy.type !== "root" || input.reuseExistingThread)
               return yield* Effect.fail("Only new root workspace threads are supported.");
             const {
               projectId,
@@ -707,6 +765,7 @@ export const handlers = (
               creationSource: input.creationSource ?? "web",
               branch: input.workspaceStrategy.branch ?? null,
               worktreePath: null,
+              ...(input.group === undefined ? {} : { group: input.group }),
               ...(initialMessage
                 ? {
                     initialMessage: {
@@ -737,10 +796,10 @@ export const handlers = (
         "server.probe": () =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
         "server.getConfig": () => Effect.sync(currentConfig),
-        "server.getSettings": () => Effect.sync(readSettings),
+        "server.getSettings": () => Effect.sync(() => readSettings(storage)),
         "server.updateSettings": Effect.fn("CloudProject.updateSettings")(
           function* ({ patch, sparseResult, settingsDefaultsDigest }) {
-            const next = applyServerSettingsPatch(readSettings(), patch);
+            const next = applyServerSettingsPatch(readSettings(storage), patch);
             storage.kv.put("settings", yield* encodeSettings(next));
             yield* changed;
             return sparseResult === true &&

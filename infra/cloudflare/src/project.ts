@@ -529,9 +529,43 @@ export class Project extends DurableObject<Env> {
   }
   async start(job: Job) {
     const { storage } = this.ctx;
+    if (storage.kv.get("cancelled:" + job.requestId)) return;
     if (this.driving && storage.kv.get<Job>("job")?.requestId === job.requestId) return;
     storage.kv.put("job", job);
     await this.resume(job);
+  }
+  async cancel(requestId: string) {
+    const { storage } = this.ctx;
+    storage.kv.put("cancelled:" + requestId, true);
+    storage.kv.delete("steers:" + requestId);
+    storage.kv.delete("answer:" + requestId);
+    if (storage.kv.get<Job>("job")?.requestId === requestId) {
+      storage.kv.delete("job");
+      storage.kv.delete("attempts");
+      await storage.deleteAlarm();
+    }
+    if (storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name='t3_overlay'").toArray().length)
+      storage.sql.exec("DELETE FROM t3_overlay WHERE scope=?", requestId);
+  }
+  async steer(requestId: string, id: string, text: string) {
+    const { storage } = this.ctx;
+    if (storage.kv.get("cancelled:" + requestId)) return;
+    const key = "steers:" + requestId;
+    const list = storage.kv.get<{ id: string; text: string }[]>(key) ?? [];
+    if (!list.some((item) => item.id === id)) storage.kv.put(key, [...list, { id, text }]);
+  }
+  async poll(
+    requestId: string,
+  ): Promise<{ cancelled: boolean; steers: { id: string; text: string }[] }> {
+    const { storage } = this.ctx;
+    const cancelled =
+      Boolean(storage.kv.get("cancelled:" + requestId)) ||
+      storage.kv.get<Job>("job")?.requestId !== requestId;
+    if (cancelled) return { cancelled: true, steers: [] };
+    const key = "steers:" + requestId;
+    const steers = storage.kv.get<{ id: string; text: string }[]>(key) ?? [];
+    if (steers.length) storage.kv.delete(key);
+    return { cancelled: false, steers };
   }
   private async resume(job: Job) {
     const { storage } = this.ctx;
@@ -560,6 +594,7 @@ export class Project extends DurableObject<Env> {
   private async drive(job: Job) {
     const { storage } = this.ctx;
     const project = this.env.PROJECT.getByName(job.projectId);
+    if (storage.kv.get("cancelled:" + job.requestId)) return;
     const attempts = storage.kv.get<number>("attempts") ?? 0;
     storage.kv.put("attempts", attempts + 1);
     const result =
@@ -567,12 +602,13 @@ export class Project extends DurableObject<Env> {
       (attempts >= 4
         ? { ok: false, text: "Nanocode could not recover this turn after four attempts." }
         : await this.env.RUNNER.run(job));
-    if (!result) return;
+    if (!result || storage.kv.get("cancelled:" + job.requestId)) return;
     storage.kv.put("answer:" + job.requestId, result);
     if (attempts < 4) await project.recover(job.requestId);
     await this.env.ENVIRONMENT.getByName("default").finish(job.threadId, job.requestId, result);
     await project.release(job.requestId);
     storage.kv.delete("answer:" + job.requestId);
+    storage.kv.delete("steers:" + job.requestId);
     if (storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name='t3_overlay'").toArray().length)
       storage.sql.exec("DELETE FROM t3_overlay WHERE scope=?", job.requestId);
     storage.kv.delete("attempts");
@@ -801,6 +837,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         delegation: { tools, host: actions },
         projectInstructions,
         hands,
+        pollControl: () => thread.poll(job.requestId),
       });
       if (text === null) return null;
       try {

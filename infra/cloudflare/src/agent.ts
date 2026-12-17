@@ -63,10 +63,16 @@ export function summarize(socket: Contracts.MessageSocket): Contracts.MessageSoc
   };
 }
 
-function transport(auth: Inference): Contracts.RuntimeOptions {
+function combineSignal(a: AbortSignal | undefined, b: AbortSignal): AbortSignal {
+  return a ? AbortSignal.any([a, b]) : b;
+}
+
+function transport(auth: Inference, stop?: AbortSignal): Contracts.RuntimeOptions {
   if ("claudePlan" in auth || "neonPlan" in auth) {
     const [prefix, dispatch] =
       "claudePlan" in auth ? [anthropic, auth.claudePlan] : [antigravityApi, auth.neonPlan];
+    const outer =
+      auth.signal && stop ? AbortSignal.any([auth.signal, stop]) : (auth.signal ?? stop);
     return {
       dispatch(request, signal) {
         if (!request.endpoint.startsWith(prefix)) throw new Error("Unexpected model endpoint");
@@ -76,12 +82,14 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
             headers: request.headers,
             body: request.body as Uint8Array,
           },
-          auth.signal ? AbortSignal.any([auth.signal, signal]) : signal,
+          combineSignal(outer, signal),
         );
       },
     };
   }
-  if ("neon" in auth)
+  if ("neon" in auth) {
+    const outer =
+      auth.signal && stop ? AbortSignal.any([auth.signal, stop]) : (auth.signal ?? stop);
     return {
       dispatch(request, signal) {
         if (!request.endpoint.startsWith(geminiApi)) throw new Error("Unexpected model endpoint");
@@ -92,12 +100,15 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
           method: "POST",
           headers,
           body: request.body as NonNullable<RequestInit["body"]>,
-          signal: auth.signal ? AbortSignal.any([auth.signal, signal]) : signal,
+          signal: combineSignal(outer, signal),
           redirect: "manual",
         });
       },
     };
-  if ("opus" in auth)
+  }
+  if ("opus" in auth) {
+    const outer =
+      auth.signal && stop ? AbortSignal.any([auth.signal, stop]) : (auth.signal ?? stop);
     return {
       dispatch(request, signal) {
         if (request.endpoint !== anthropic) throw new Error("Unexpected model endpoint");
@@ -108,11 +119,12 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
           method: "POST",
           headers,
           body: request.body as NonNullable<RequestInit["body"]>,
-          signal: auth.signal ? AbortSignal.any([auth.signal, signal]) : signal,
+          signal: combineSignal(outer, signal),
           redirect: "manual",
         });
       },
     };
+  }
   if ("key" in auth)
     return {
       dispatch(request, signal) {
@@ -127,7 +139,7 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
             accept: "text/event-stream",
           },
           body: request.body as NonNullable<RequestInit["body"]>,
-          signal,
+          signal: combineSignal(stop, signal),
           redirect: "manual",
         });
       },
@@ -139,17 +151,25 @@ function transport(auth: Inference): Contracts.RuntimeOptions {
     socket: {
       async admit() {},
       async open(_, signal) {
+        const merged = combineSignal(stop, signal);
+        merged.throwIfAborted();
         const response = (await ("connect" in auth
           ? auth.connect()
           : // oxlint-disable-next-line effecttsgo/global-fetch -- Workers exposes the upgraded socket on the native Response.
             fetch("http://127.0.0.1:" + auth.port, {
               headers: { upgrade: "websocket", authorization: "Bearer " + auth.token },
-              signal,
+              signal: merged,
               redirect: "manual",
             }))) as Response & { webSocket?: Contracts.MessageSocket & { accept(): void } };
         const socket = response.webSocket;
         if (!socket) throw new Error("Codex relay rejected the connection");
         socket.accept();
+        const onAbort = () => {
+          try {
+            socket.close(1000, "interrupted");
+          } catch {}
+        };
+        merged.addEventListener("abort", onAbort, { once: true });
         return {
           status: response.status,
           headers: response.headers,
@@ -186,6 +206,11 @@ function cellDelegation(host: ToolHost) {
   };
 }
 
+export type TurnControl = {
+  cancelled: boolean;
+  steers: { id: string; text: string }[];
+};
+
 export async function runAgent(input: {
   sql: Contracts.SqlHost;
   workspace: Contracts.WorkspaceHost;
@@ -198,6 +223,7 @@ export async function runAgent(input: {
   delegation?: { tools: Contracts.HostTool[]; host: ToolHost };
   projectInstructions?: string | undefined;
   hands?: AttachedHands | undefined;
+  pollControl?: () => Promise<TurnControl>;
 }) {
   const claude = "opus" in input.inference || "claudePlan" in input.inference;
   const neon = "neon" in input.inference || "neonPlan" in input.inference;
@@ -225,10 +251,25 @@ export async function runAgent(input: {
       rows: subscription ? rows : rows.filter((row) => row.type !== "reasoning"),
     }),
   );
+  const stop = new AbortController();
   const runtime = await AgentRuntime.instantiate(nanocode, input.sql, {
     live: publish,
     published: publish,
   });
+  let controlTimer: ReturnType<typeof setInterval> | undefined;
+  const syncControl = async () => {
+    if (!input.pollControl || stop.signal.aborted) return;
+    const ctrl = await input.pollControl().catch(() => null);
+    if (!ctrl) return;
+    if (ctrl.cancelled) {
+      stop.abort();
+      await runtime.cancel(input.session, input.requestId, {}).catch(() => {});
+      return;
+    }
+    for (const s of ctrl.steers) {
+      await runtime.steer(s.id, s.text, input.requestId).catch(() => {});
+    }
+  };
   try {
     const thinking = reasoning(input.selection) as Contracts.Thinking;
     const provider = neon ? "antigravity" : claude ? "claude" : "codex";
@@ -296,11 +337,17 @@ export async function runAgent(input: {
         ...(attachedHands ? { remote: attachedHands.remote } : {}),
         ...(input.delegation ? { tools: queue?.host ?? input.delegation.host } : {}),
         ...(cells ? { cells } : {}),
-        ...transport(input.inference),
+        ...transport(input.inference, stop.signal),
       },
     );
     if (thinking) await runtime.setThinking(thinking);
     await input.progress({ type: "ready" });
+    await syncControl();
+    if (stop.signal.aborted) return null;
+    if (input.pollControl) {
+      // oxlint-disable-next-line effecttsgo/global-timers -- Poll DO stop/steer control channel while driving a turn.
+      controlTimer = setInterval(() => void syncControl(), 1000);
+    }
     const submitted = await runtime.submit(input.session, {
       request_id: input.requestId,
       prompt:
@@ -312,12 +359,16 @@ export async function runAgent(input: {
     if (submitted.submitted !== "accepted" && submitted.submitted !== "existing")
       throw new Error("Nanocode rejected the turn");
     while (
+      !stop.signal.aborted &&
       (await runtime.pending(input.session)).some((t) => t.report.request_id === input.requestId)
     ) {
+      await syncControl();
+      if (stop.signal.aborted) return null;
       const result = await runtime.drive(input.requestId);
-      if (result.retry || result.busy || result.idle) return null;
+      if (stop.signal.aborted || result.retry || result.busy || result.idle) return null;
       if (result.waiting) await Effect.runPromise(Effect.sleep("500 millis"));
     }
+    if (stop.signal.aborted) return null;
     const report = (await runtime.turn(input.session, input.requestId))?.report;
     const ok = report?.ok;
     if (
@@ -330,9 +381,12 @@ export async function runAgent(input: {
       throw new Error("Missing Nanocode reply");
     return ok.message;
   } finally {
-    await runtime.dispose();
+    clearInterval(controlTimer);
+    await runtime.dispose().catch(() => {});
     // A cell can outlive the turn. The project must not finish while its children run.
-    await queue?.settled();
-    await flush();
+    if (!stop.signal.aborted) {
+      await queue?.settled();
+      await flush();
+    }
   }
 }

@@ -6,6 +6,7 @@ import { inventory } from "./src/resources.ts";
 import { openRevision, publish } from "./src/revisions.ts";
 import { fork, merge, listing } from "./src/fork.ts";
 import { MemoryFileSystem, SqlFileSystem } from "nanocode-ts/bash";
+import { Remote } from "nanocode-ts";
 import { mountHome, PROJECT_DOC_SEPARATOR, resolveInstructions } from "./src/instructions.ts";
 import { applyEdits, changes, overlay } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
@@ -1717,5 +1718,370 @@ it.live("exposes /machine/feedback strictly to T3_MACHINE in hosted mode", () =>
     });
     NodeAssert.equal(acked.status, 200);
     NodeAssert.equal(acked.body.acked, 0);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("supports thread groups, swarm auto-grouping, stop, queue, and steer", () =>
+  Effect.gen(function* () {
+    const requests = yield* Queue.unbounded<{ socket: WebSocket; frame: string }>();
+    const relay = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocketServer>((resolve) => {
+            const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+            server.once("listening", () => resolve(server));
+            server.on("connection", (socket) =>
+              socket.on("message", (data) =>
+                Queue.offerUnsafe(requests, { socket, frame: data.toString() }),
+              ),
+            );
+          }),
+      ),
+      (server) =>
+        Effect.sync(() => {
+          for (const client of server.clients) client.terminate();
+          server.close();
+        }),
+    );
+    const address = relay.address();
+    NodeAssert.ok(address && typeof address === "object");
+    const { start, token } = yield* prepare({
+      CODEX_RELAY_PORT: String(address.port),
+      CODEX_RELAY_TOKEN: "test",
+      T3_OPUS: "test",
+    });
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+
+    const config = yield* client["server.getConfig"]({});
+    NodeAssert.equal(config.environment.capabilities.threadGroups, true);
+    NodeAssert.equal(config.environment.capabilities.threadStop, true);
+
+    const { projectId } = yield* client["projects.ensureScratch"]({});
+    const modelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.3-astra",
+    };
+    const launched = yield* client["orchestration.launchThread"]({
+      projectId,
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      title: "Captain",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+    });
+    const groupA = { id: SecureRandom.uuidV4Unsafe(), name: "Alpha" };
+
+    // Disabled by default until enabled in Labs settings.
+    NodeAssert.ok(
+      yield* Effect.isFailure(
+        client["orchestration.dispatchCommand"]({
+          type: "thread.group.set",
+          commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+          threadId: launched.threadId,
+          group: groupA,
+        }),
+      ),
+    );
+    yield* client["server.updateSettings"]({ patch: { threadGroupsEnabled: true } });
+
+    // Set group, reject stale expectedGroup and >2-char monogram, then clear.
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.group.set",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+      group: groupA,
+      expectedGroup: null,
+    });
+    NodeAssert.deepEqual(
+      (yield* client["orchestration.getThreadProjection"]({ threadId: launched.threadId })).thread
+        .group,
+      groupA,
+    );
+    NodeAssert.ok(
+      yield* Effect.isFailure(
+        client["orchestration.dispatchCommand"]({
+          type: "thread.group.set",
+          commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+          threadId: launched.threadId,
+          group: null,
+          expectedGroup: { id: "wrong", name: "Wrong" },
+        }),
+      ),
+    );
+    NodeAssert.ok(
+      yield* Effect.isFailure(
+        client["orchestration.dispatchCommand"]({
+          type: "thread.group.set",
+          commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+          threadId: launched.threadId,
+          group: { ...groupA, icon: { kind: "monogram", text: "ABC", color: "blue" } },
+        }),
+      ),
+    );
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.group.set",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+      group: null,
+      expectedGroup: groupA,
+    });
+    NodeAssert.equal(
+      (yield* client["orchestration.getThreadProjection"]({ threadId: launched.threadId })).thread
+        .group,
+      null,
+    );
+
+    // Launching directly into a group works when enabled.
+    const direct = yield* client["orchestration.launchThread"]({
+      projectId,
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      title: "Direct member",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+      group: groupA,
+    });
+    NodeAssert.deepEqual(direct.projection.thread.group, groupA);
+
+    // Start run 1 on Captain; check capabilities, queue, edit, cancel, steer, swarm auto-group, stop, resume.
+    yield* client["orchestration.dispatchCommand"]({
+      type: "message.dispatch",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+      messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+      text: "Coordinate workers",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+    const req1 = yield* Queue.take(requests);
+    const activeProj = yield* client["orchestration.getThreadProjection"]({
+      threadId: launched.threadId,
+    });
+    const run1 = activeProj.runs.find((r) => r.status === "running");
+    NodeAssert.ok(run1);
+    NodeAssert.equal(activeProj.providerSessions[0]?.capabilities.turns.supportsInterrupt, true);
+    NodeAssert.equal(
+      activeProj.providerSessions[0]?.capabilities.turns.supportsActiveSteering,
+      true,
+    );
+    NodeAssert.equal(
+      activeProj.providerSessions[0]?.capabilities.turns.supportsQueuedMessages,
+      true,
+    );
+
+    // Queue two messages, edit the first, cancel the second, and steer the active run.
+    const q1MsgId = MessageId.make(SecureRandom.uuidV4Unsafe());
+    yield* client["orchestration.dispatchCommand"]({
+      type: "message.dispatch",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+      messageId: q1MsgId,
+      text: "Queued draft",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "queue_after_active" },
+    });
+    const q2MsgId = MessageId.make(SecureRandom.uuidV4Unsafe());
+    yield* client["orchestration.dispatchCommand"]({
+      type: "message.dispatch",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+      messageId: q2MsgId,
+      text: "Drop me",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "queue_after_active" },
+    });
+    const withQueue = yield* client["orchestration.getThreadProjection"]({
+      threadId: launched.threadId,
+    });
+    const q1 = withQueue.runs.find((r) => r.userMessageId === q1MsgId);
+    const q2 = withQueue.runs.find((r) => r.userMessageId === q2MsgId);
+    NodeAssert.equal(q1?.status, "queued");
+    NodeAssert.equal(q2?.status, "queued");
+    yield* client["orchestration.dispatchCommand"]({
+      type: "queued-run.edit",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+      runId: q1!.id,
+      text: "Queued edited",
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "queued-run.cancel",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+      runId: q2!.id,
+    });
+    const steerMsgId = MessageId.make(SecureRandom.uuidV4Unsafe());
+    yield* client["orchestration.dispatchCommand"]({
+      type: "message.dispatch",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+      messageId: steerMsgId,
+      text: "Adjust course",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "steer_active", targetRunId: run1.id },
+    });
+    const steeredProj = yield* client["orchestration.getThreadProjection"]({
+      threadId: launched.threadId,
+    });
+    NodeAssert.equal(steeredProj.messages.find((m) => m.id === q1MsgId)?.text, "Queued edited");
+    NodeAssert.equal(steeredProj.runs.find((r) => r.id === q2!.id)?.status, "cancelled");
+    NodeAssert.ok(
+      steeredProj.turnItems.some(
+        (item) =>
+          item.type === "user_message" &&
+          item.messageId === steerMsgId &&
+          item.inputIntent === "steer",
+      ),
+    );
+
+    // Have Captain call t3_thread_launch -> both Captain and Worker A join one group.
+    for (const event of [
+      { type: "response.created", response: { id: "resp_launch" } },
+      {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          type: "function_call",
+          id: "fc_swarm_1",
+          call_id: "call_swarm_1",
+          name: "t3_thread_launch",
+          arguments: JSON.stringify({
+            environmentId: "cloudflare",
+            model: "claude-opus-5-5",
+            title: "Worker A",
+            message: "Inspect module",
+            clientRequestId: "swarm-1",
+          }),
+        },
+      },
+      { type: "response.completed", response: { id: "resp_launch", output: [] } },
+    ])
+      req1.socket.send(JSON.stringify(event));
+    yield* Queue.take(requests);
+    const allThreads = yield* threads(client);
+    const captain = allThreads.find((t) => t.id === launched.threadId);
+    const workerA = allThreads.find((t) => t.title === "Worker A");
+    NodeAssert.ok(captain?.group);
+    NodeAssert.deepEqual(workerA?.group, captain?.group);
+    NodeAssert.equal(captain?.group?.name, "Captain");
+
+    // Stop Captain -> run1 interrupted immediately, q1 held; then resume q1 and complete it.
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.stop",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+    });
+    const stoppedProj = yield* client["orchestration.getThreadProjection"]({
+      threadId: launched.threadId,
+    });
+    NodeAssert.equal(stoppedProj.runs.find((r) => r.id === run1.id)?.status, "interrupted");
+    NodeAssert.equal(stoppedProj.runs.find((r) => r.id === q1!.id)?.queueHeld, true);
+    yield* client["orchestration.dispatchCommand"]({
+      type: "queue.resume",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: launched.threadId,
+    });
+    const req2 = yield* Queue.take(requests);
+    NodeAssert.ok(req2.frame.includes("Queued edited"));
+    for (const event of [
+      { type: "response.created", response: { id: "resp_q1" } },
+      {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          type: "message",
+          id: "msg_q1",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: "Resumed ok", annotations: [] }],
+        },
+      },
+      { type: "response.completed", response: { id: "resp_q1", output: [] } },
+    ])
+      req2.socket.send(JSON.stringify(event));
+    const pull = yield* Stream.toPull(
+      client["orchestration.subscribeThread"]({ threadId: launched.threadId }),
+    );
+    for (;;) {
+      const update = (yield* pull)[0];
+      if (update.kind !== "snapshot") continue;
+      if (update.projection.runs.find((r) => r.id === q1!.id)?.status !== "completed") continue;
+      NodeAssert.ok(
+        update.projection.messages.some((m) => m.role === "assistant" && m.text === "Resumed ok"),
+      );
+      break;
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("evicts unresponsive hands via liveness probe while keeping responsive hands online", () =>
+  Effect.gen(function* () {
+    const admin = SecureRandom.uuidV4Unsafe();
+    const machine = SecureRandom.uuidV4Unsafe();
+    const { start } = yield* prepare({ T3_ADMIN: admin, T3_MACHINE: machine });
+    const worker = yield* start;
+    const client = yield* connect(worker.port, admin);
+    const { projectId } = yield* client["projects.ensureScratch"]({});
+
+    const attachFakeHand = (name: string, respondToPing: boolean) =>
+      Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<WebSocket>((resolve, reject) => {
+              const ws = new WebSocket(
+                `ws://127.0.0.1:${worker.port}/machine?name=${name}&probe=1`,
+                {
+                  headers: {
+                    Authorization: "Bearer " + machine,
+                    [Remote.wireHeader]: Remote.wireProtocol,
+                  },
+                },
+              );
+              const encoder = new Remote.WireEncoder();
+              ws.once("open", () => {
+                const catalog = JSON.stringify({
+                  type: "catalog",
+                  name,
+                  runtime_id: "rt-" + name,
+                  tools: [{ name: "exec_command" }],
+                });
+                ws.send(encoder.encodeBatch([catalog]), (err) => {
+                  if (err) reject(err);
+                  else resolve(ws);
+                });
+              });
+              ws.on("message", (data, isBinary) => {
+                if (!isBinary && data.toString() === "ping" && respondToPing) ws.send("pong");
+              });
+              ws.once("error", reject);
+            }),
+        ),
+        (ws) =>
+          Effect.sync(() => {
+            try {
+              ws.terminate();
+            } catch {}
+          }),
+      );
+
+    yield* attachFakeHand("awake", true);
+    yield* attachFakeHand("sleepy", false);
+    const res = yield* client["cloudProject.resources"]({ projectId });
+    const byId = Object.fromEntries(
+      res.targets.filter((t) => t.kind === "machine").map((t) => [t.id, t.status]),
+    );
+    NodeAssert.equal(byId.awake, "online");
+    NodeAssert.equal(byId.sleepy, "offline");
   }).pipe(Effect.provide(NodeServices.layer)),
 );

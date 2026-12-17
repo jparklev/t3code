@@ -7,6 +7,7 @@ import { releaseTask, type Releases } from "./releases.ts";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
   ProviderDriverKind,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
@@ -17,11 +18,15 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  isListedThreadLineage,
   type OrchestrationV2Command,
+  type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2UserMessageInputIntent,
   type ScheduledTask,
+  type ThreadGroup,
   withMessageSenderNote,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -40,11 +45,128 @@ import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { modelSelectionsEqual } from "../../../packages/shared/src/model.ts";
 
+import { readSettings } from "./browser.ts";
 import { makeSchedule, supported } from "./schedule.ts";
 
 type Dispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }>;
+type InterruptCmd = Extract<OrchestrationV2Command, { type: "run.interrupt" | "thread.stop" }>;
+type QueueCmd = Extract<
+  OrchestrationV2Command,
+  {
+    type:
+      | "queue.resume"
+      | "queued-run.start"
+      | "queued-run.cancel"
+      | "queued-run.edit"
+      | "queued-message.promote-to-steer";
+  }
+>;
 type ThreadCreated = Extract<OrchestrationV2DomainEvent, { type: "thread.created" }>;
 const uuid = SecureRandom.uuidV4Unsafe;
+
+const CLOUD_CAPABILITIES: OrchestrationV2ProviderCapabilities = {
+  sessions: {
+    supportsMultipleProviderThreadsPerSession: false,
+    supportsModelSwitchInSession: true,
+    supportsProviderSwitchingViaHandoff: true,
+    supportsRuntimeModeSwitchInSession: false,
+    pendingRequestsSurviveRestart: true,
+  },
+  threads: {
+    canCreateEmptyThread: true,
+    canReadThreadSnapshot: true,
+    canRollbackThread: false,
+    canForkThread: false,
+    canForkFromTurn: false,
+    canForkFromSubagentThread: false,
+    exposesNativeThreadId: false,
+  },
+  turns: {
+    exposesNativeTurnId: false,
+    emitsTurnStarted: true,
+    emitsTurnCompleted: true,
+    supportsInterrupt: true,
+    supportsActiveSteering: true,
+    supportsSteeringByInterruptRestart: false,
+    supportsQueuedMessages: true,
+    terminalStatusQuality: "strong",
+  },
+  streaming: {
+    streamsAssistantText: true,
+    streamsReasoning: true,
+    streamsToolOutput: true,
+    streamsPlanText: false,
+    emitsMessageCompleted: true,
+  },
+  tools: {
+    exposesToolItemIds: true,
+    emitsToolStarted: true,
+    emitsToolCompleted: true,
+    emitsToolOutput: true,
+    supportsMcpTools: true,
+    supportsDynamicToolCallbacks: true,
+  },
+  approvals: {
+    supportsCommandApproval: false,
+    supportsFileReadApproval: false,
+    supportsFileChangeApproval: true,
+    supportsApplyPatchApproval: false,
+    approvalsHaveNativeRequestIds: false,
+    approvalCallbacksAreLiveOnly: false,
+    approvalsCanOriginateFromSubagents: true,
+  },
+  planning: {
+    emitsPlanUpdated: false,
+    emitsTodoList: false,
+    emitsProposedPlan: false,
+    supportsStructuredQuestions: false,
+    planDeltasHaveItemIds: false,
+  },
+  subagents: {
+    supportsSubagents: true,
+    exposesSubagentThreadIds: true,
+    emitsSubagentLifecycle: true,
+    canWaitForSubagents: true,
+    canCloseSubagents: true,
+    canForkSubagentThread: false,
+  },
+  context: {
+    acceptsSystemContext: false,
+    acceptsDeveloperContext: false,
+    acceptsSyntheticUserContext: false,
+    canGenerateSummaries: false,
+    canConsumeHandoffSummaries: false,
+    supportsDeltaHandoff: false,
+    supportsFullThreadHandoff: false,
+    maxRecommendedHandoffChars: null,
+  },
+  checkpointing: {
+    appCanCheckpointFilesystem: false,
+    supportsNestedCheckpointScopes: false,
+    providerCanRollbackConversation: false,
+    providerRollbackReturnsSnapshot: false,
+    providerCanReadConversationSnapshot: false,
+  },
+  identity: {
+    nativeThreadIds: "none",
+    nativeTurnIds: "none",
+    nativeItemIds: "none",
+    nativeRequestIds: "none",
+  },
+  runtimePolicy: { enforcement: "client-boundary" },
+};
+
+const groupName = (title: string) => {
+  const clean = title.replace(/[\p{Cc}\s]+/gu, " ").trim();
+  let out = "";
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(
+    clean,
+  )) {
+    if (out.length + segment.length > 80) break;
+    out += segment;
+  }
+  return out.trim() || "Thread group";
+};
 
 export const threadCreated = (
   cmd: Pick<
@@ -58,6 +180,7 @@ export const threadCreated = (
     | "branch"
     | "createdBy"
     | "creationSource"
+    | "group"
   >,
   now: DateTime.Utc,
 ): ThreadCreated => ({
@@ -77,6 +200,7 @@ export const threadCreated = (
     interactionMode: cmd.interactionMode,
     branch: cmd.branch,
     worktreePath: null,
+    ...(cmd.group === undefined ? {} : { group: cmd.group }),
     activeProviderThreadId: null,
     lineage: {
       rootThreadId: cmd.threadId,
@@ -103,6 +227,7 @@ export const selectionEvents = (
 ) => {
   const { id: threadId, createdAt } = thread;
   const { instanceId } = selection;
+  const sessionId = ProviderSessionId.make(threadId + ":" + instanceId);
   const event = { threadId, occurredAt: now };
   return [
     {
@@ -122,12 +247,30 @@ export const selectionEvents = (
     {
       ...event,
       id: EventId.make(uuid()),
+      type: "provider-session.attached",
+      payload: {
+        id: sessionId,
+        driver: ProviderDriverKind.make(instanceId),
+        providerInstanceId: instanceId,
+        status: "ready",
+        cwd: "/workspace",
+        model: selection.model,
+        capabilities: CLOUD_CAPABILITIES,
+        extensionStatuses: [],
+        createdAt,
+        updatedAt: now,
+        lastError: null,
+      },
+    },
+    {
+      ...event,
+      id: EventId.make(uuid()),
       type: "provider-thread.updated",
       payload: {
         id: ProviderThreadId.make(threadId),
         driver: ProviderDriverKind.make(instanceId),
         providerInstanceId: instanceId,
-        providerSessionId: null,
+        providerSessionId: sessionId,
         appThreadId: threadId,
         ownerNodeId: null,
         nativeThreadRef: null,
@@ -155,7 +298,14 @@ function newRun(
   selection: OrchestrationV2Run["modelSelection"],
   now: DateTime.Utc,
   ordinal = 1,
+  options?: {
+    status?: "running" | "queued";
+    queuePosition?: number;
+    queueHeld?: boolean;
+    explicitQueue?: true;
+  },
 ): OrchestrationV2Run {
+  const status = options?.status ?? "running";
   return {
     id: runId,
     threadId,
@@ -165,10 +315,13 @@ function newRun(
     providerThreadId: null,
     userMessageId,
     rootNodeId: NodeId.make(runId),
-    activeAttemptId: RunAttemptId.make(runId),
-    status: "running",
+    activeAttemptId: status === "queued" ? null : RunAttemptId.make(runId),
+    status,
+    ...(options?.queuePosition === undefined ? {} : { queuePosition: options.queuePosition }),
+    ...(options?.queueHeld === undefined ? {} : { queueHeld: options.queueHeld }),
+    ...(options?.explicitQueue ? { explicitQueue: true as const } : {}),
     requestedAt: now,
-    startedAt: now,
+    startedAt: status === "queued" ? null : now,
     completedAt: null,
     checkpointId: null,
     contextHandoffId: null,
@@ -178,7 +331,7 @@ function newRun(
 function providerEvents(
   run: OrchestrationV2Run,
   at: DateTime.Utc,
-  status: "running" | "completed" | "failed",
+  status: "running" | "completed" | "failed" | "interrupted",
 ): OrchestrationV2DomainEvent[] {
   const { threadId } = run;
   const providerTurnId = ProviderTurnId.make(run.id);
@@ -240,11 +393,12 @@ function messageEvents(
     startedAt?: DateTime.Utc | null;
     phase?: Extract<OrchestrationV2TurnItem, { type: "assistant_message" }>["phase"];
     status?: OrchestrationV2TurnItem["status"];
+    inputIntent?: OrchestrationV2UserMessageInputIntent;
   } = {},
 ): OrchestrationV2DomainEvent[] {
   const { threadId, id: runId } = run;
   const messageId = input?.messageId ?? reply.messageId ?? MessageId.make("answer:" + runId);
-  const { phase, status = "completed" } = reply;
+  const { phase, status = "completed", inputIntent = "turn_start" } = reply;
   const startedAt = reply.startedAt ?? at;
   const streaming = status === "running";
   const author = input
@@ -292,7 +446,7 @@ function messageEvents(
         ...(input
           ? {
               type: "user_message" as const,
-              inputIntent: "turn_start" as const,
+              inputIntent,
               attachments: [],
               ...author,
             }
@@ -300,6 +454,40 @@ function messageEvents(
       },
     },
   ];
+}
+
+function closeOpenItems(
+  turnItems: readonly OrchestrationV2TurnItem[],
+  run: OrchestrationV2Run,
+  now: DateTime.Utc,
+  skipId?: TurnItemId,
+): OrchestrationV2DomainEvent[] {
+  return turnItems.flatMap((item): OrchestrationV2DomainEvent[] => {
+    if (item.status !== "running" || item.id === skipId) return [];
+    if (item.type === "assistant_message")
+      return messageEvents(run, item.text, now, undefined, { ...item, status: "interrupted" });
+    if (
+      item.type !== "reasoning" &&
+      item.type !== "command_execution" &&
+      item.type !== "dynamic_tool"
+    )
+      return [];
+    return [
+      {
+        id: EventId.make(uuid()),
+        type: "turn-item.updated",
+        threadId: run.threadId,
+        occurredAt: now,
+        payload: {
+          ...item,
+          ...(item.type === "reasoning" ? { streaming: false } : {}),
+          status: "interrupted",
+          completedAt: now,
+          updatedAt: now,
+        },
+      },
+    ];
+  });
 }
 
 function rowEvents(
@@ -405,6 +593,57 @@ const make = Effect.fn("Turns.make")(function* (
       .toArray();
   const active = (id: string) => running().some((row) => row.project_id === id);
   const pending = () => running().filter((row) => !storage.kv.get("dispatched:" + row.run_id));
+  const promoteQueuedEvents = Effect.fn("Turns.promoteQueued")(function* (
+    threadId: ThreadId,
+    now: DateTime.Utc,
+    options: { unhold?: boolean; runId?: RunId; ignoreRunId?: RunId } = {},
+  ) {
+    const thread = yield* projections.findThread(threadId);
+    if (!thread) return [] as OrchestrationV2DomainEvent[];
+    const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+    if (runs.some((r) => r.status === "running" && r.id !== options.ignoreRunId))
+      return [] as OrchestrationV2DomainEvent[];
+    const queued = runs
+      .filter((r) => r.status === "queued")
+      .toSorted((a, b) => (a.queuePosition ?? a.ordinal) - (b.queuePosition ?? b.ordinal));
+    if (!queued.length) return [] as OrchestrationV2DomainEvent[];
+    const target = options.runId ? queued.find((r) => r.id === options.runId) : queued[0];
+    if (!target || (target.queueHeld && !options.unhold)) return [] as OrchestrationV2DomainEvent[];
+    const events: OrchestrationV2DomainEvent[] = [];
+    if (options.unhold) {
+      for (const q of queued) {
+        if (q.id !== target.id && q.queueHeld)
+          events.push({
+            id: EventId.make(uuid()),
+            threadId,
+            occurredAt: now,
+            type: "run.updated",
+            payload: { ...q, queueHeld: false },
+          });
+      }
+    }
+    if (
+      !thread.activeProviderThreadId ||
+      !modelSelectionsEqual(thread.modelSelection, target.modelSelection)
+    )
+      events.push(...selectionEvents(thread, target.modelSelection, now));
+    events.push({
+      id: EventId.make(uuid()),
+      threadId,
+      occurredAt: now,
+      type: "run.updated",
+      payload: {
+        ...target,
+        status: "running",
+        startedAt: now,
+        activeAttemptId: RunAttemptId.make(target.id),
+        queuePosition: null,
+        queueHeld: false,
+      },
+    });
+    yield* Effect.promise(() => storage.setAlarm(DateTime.toEpochMillis(now)));
+    return events;
+  });
   const dispatch = Effect.fn("Turns.dispatch")(function* (
     cmd: Dispatch,
     creation?: ThreadCreated,
@@ -412,7 +651,9 @@ const make = Effect.fn("Turns.make")(function* (
   ) {
     if (!instances.length) return yield* Effect.fail("No model connection configured.");
     if (
-      cmd.dispatchMode.type !== "start_immediately" ||
+      (cmd.dispatchMode.type !== "start_immediately" &&
+        cmd.dispatchMode.type !== "queue_after_active" &&
+        cmd.dispatchMode.type !== "steer_active") ||
       cmd.attachments.length ||
       !cmd.text.trim() ||
       (!internal && (cmd.createdBy !== "user" || cmd.senderThreadId)) ||
@@ -421,10 +662,9 @@ const make = Effect.fn("Turns.make")(function* (
       cmd.outputSchema ||
       cmd.guestMessageId ||
       cmd.notification ||
-      cmd.sourcePlanRef ||
-      cmd.explicitQueue
+      cmd.sourcePlanRef
     )
-      return yield* Effect.fail("Only immediate plain text messages are supported.");
+      return yield* Effect.fail("Only plain text messages are supported.");
     const { threadId, commandId } = cmd;
     const thread = creation?.payload ?? (yield* projections.findThread(threadId));
     if (!thread) return yield* Effect.fail("Unknown thread.");
@@ -433,8 +673,6 @@ const make = Effect.fn("Turns.make")(function* (
     const selection = cmd.modelSelection ?? thread.modelSelection;
     if (!supported(instances, { ...thread, modelSelection: selection }))
       return yield* Effect.fail("Select an available model in full-access, default mode.");
-    if (running().some((r) => r.thread_id === threadId))
-      return yield* Effect.fail("This thread already has an active turn.");
     if (
       storage.sql
         .exec(
@@ -445,6 +683,41 @@ const make = Effect.fn("Turns.make")(function* (
     )
       return yield* Effect.fail("Message ID already used.");
     const now = yield* DateTime.now;
+    const { runs } = creation
+      ? { runs: [] as OrchestrationV2Run[] }
+      : yield* projections.getThreadRecords(threadId, ["runs"]);
+    const activeRun = runs.findLast((r) => r.status === "running");
+    if (
+      activeRun &&
+      cmd.dispatchMode.type === "start_immediately" &&
+      !cmd.deliveryIntent &&
+      !cmd.explicitQueue
+    )
+      return yield* Effect.fail("This thread already has an active turn.");
+    const wantsSteer =
+      cmd.dispatchMode.type === "steer_active" ||
+      (cmd.deliveryIntent === "steer" && !cmd.explicitQueue && Boolean(activeRun));
+    if (
+      wantsSteer &&
+      activeRun &&
+      (cmd.dispatchMode.type !== "steer_active" || cmd.dispatchMode.targetRunId === activeRun.id)
+    ) {
+      const { receipt } = yield* sink.commitCommand({
+        threadId,
+        commandId,
+        commandType: cmd.type,
+        acceptedAt: now,
+        effects: [],
+        events: messageEvents(activeRun, cmd.text, now, cmd, { inputIntent: "steer" }),
+      });
+      yield* Effect.promise(() =>
+        threadObject(env, threadId).steer(activeRun.id, cmd.messageId, cmd.text),
+      ).pipe(Effect.ignore);
+      yield* changed;
+      return { sequence: receipt.resultSequence };
+    }
+    const queueBehind = Boolean(activeRun);
+    const queuedRuns = runs.filter((r) => r.status === "queued");
     const runId = RunId.make(uuid());
     const run = newRun(
       threadId,
@@ -453,13 +726,38 @@ const make = Effect.fn("Turns.make")(function* (
       selection,
       now,
       creation ? 1 : (yield* projections.getRunCount(threadId)) + 1,
+      queueBehind
+        ? {
+            status: "queued",
+            queuePosition: queuedRuns.length + 1,
+            queueHeld: false,
+            ...(cmd.explicitQueue ? { explicitQueue: true as const } : {}),
+          }
+        : undefined,
     );
+    const unholdEvents: OrchestrationV2DomainEvent[] =
+      cmd.createdBy === "user" && !cmd.scheduledTaskId
+        ? queuedRuns
+            .filter((q) => q.queueHeld)
+            .map((q) => ({
+              id: EventId.make(uuid()),
+              threadId,
+              occurredAt: now,
+              type: "run.updated" as const,
+              payload: { ...q, queueHeld: false },
+            }))
+        : [];
     const selected =
-      thread.activeProviderThreadId && modelSelectionsEqual(thread.modelSelection, selection)
+      queueBehind ||
+      (thread.activeProviderThreadId && modelSelectionsEqual(thread.modelSelection, selection))
         ? []
         : selectionEvents(thread, selection, now);
-    const opening: OrchestrationV2DomainEvent[] = [...(creation ? [creation] : []), ...selected];
-    if (thread.settledOverride !== null)
+    const opening: OrchestrationV2DomainEvent[] = [
+      ...(creation ? [creation] : []),
+      ...unholdEvents,
+      ...selected,
+    ];
+    if (!queueBehind && thread.settledOverride !== null)
       opening.push({
         id: EventId.make(uuid()),
         threadId,
@@ -475,7 +773,7 @@ const make = Effect.fn("Turns.make")(function* (
         },
       });
     // Arm before accepting work. The alarm takes the same permit before looking up the run.
-    yield* Effect.promise(() => storage.setAlarm(DateTime.toEpochMillis(now)));
+    if (!queueBehind) yield* Effect.promise(() => storage.setAlarm(DateTime.toEpochMillis(now)));
     const { receipt } = yield* sink.commitCommand({
       threadId,
       commandId,
@@ -491,9 +789,188 @@ const make = Effect.fn("Turns.make")(function* (
           type: "run.created",
           payload: run,
         },
-        ...messageEvents(run, cmd.text, now, cmd),
+        ...messageEvents(run, cmd.text, now, cmd, {
+          inputIntent: queueBehind ? "queued_turn" : "turn_start",
+        }),
       ],
     });
+    yield* changed;
+    return { sequence: receipt.resultSequence };
+  });
+  const interrupt = Effect.fn("Turns.interrupt")(function* (cmd: InterruptCmd) {
+    const { threadId, commandId } = cmd;
+    const thread = yield* projections.findThread(threadId);
+    if (!thread) return yield* Effect.fail("Unknown thread.");
+    const now = yield* DateTime.now;
+    const { runs, turnItems, subagents } = yield* projections.getThreadRecords(threadId, [
+      "runs",
+      "turnItems",
+      "subagents",
+    ]);
+    const target =
+      cmd.type === "run.interrupt"
+        ? runs.find((r) => r.id === cmd.runId && r.status === "running")
+        : runs.findLast((r) => r.status === "running");
+    const hold = cmd.type === "thread.stop" || cmd.holdQueue === true;
+    const events: OrchestrationV2DomainEvent[] = [];
+    if (hold) {
+      for (const q of runs) {
+        if (q.status === "queued" && !q.queueHeld)
+          events.push({
+            id: EventId.make(uuid()),
+            threadId,
+            occurredAt: now,
+            type: "run.updated",
+            payload: { ...q, queueHeld: true },
+          });
+      }
+    }
+    if (target) {
+      const items = turnItems.filter((i) => i.runId === target.id);
+      events.push(
+        ...providerEvents(target, now, "interrupted"),
+        ...closeOpenItems(items, target, now),
+        {
+          id: EventId.make(uuid()),
+          threadId,
+          occurredAt: now,
+          type: "run.updated",
+          payload: { ...target, status: "interrupted", completedAt: now },
+        },
+      );
+      if (!hold)
+        events.push(...(yield* promoteQueuedEvents(threadId, now, { ignoreRunId: target.id })));
+    }
+    const { receipt } = yield* sink.commitCommand({
+      threadId,
+      commandId,
+      commandType: cmd.type,
+      acceptedAt: now,
+      effects: [],
+      events,
+    });
+    if (target) {
+      storage.kv.delete("dispatched:" + target.id);
+      for (const [key] of storage.kv.list({ prefix: "outgoing:" + target.id + ":" }))
+        storage.kv.delete(key);
+      yield* Effect.promise(() =>
+        Promise.allSettled([
+          threadObject(env, threadId).cancel(target.id),
+          env.PROJECT.getByName(thread.projectId).release(target.id),
+        ]),
+      );
+    }
+    if (cmd.type === "thread.stop" && cmd.stopDelegatedTasks !== false) {
+      for (const task of subagents) {
+        if (!task.completedAt) yield* stop(task).pipe(Effect.ignore);
+      }
+    }
+    yield* changed;
+    return { sequence: receipt.resultSequence };
+  });
+  const queueControl = Effect.fn("Turns.queueControl")(function* (cmd: QueueCmd) {
+    const { threadId, commandId } = cmd;
+    const thread = yield* projections.findThread(threadId);
+    if (!thread) return yield* Effect.fail("Unknown thread.");
+    const now = yield* DateTime.now;
+    const { runs, messages } = yield* projections.getThreadRecords(threadId, ["runs", "messages"]);
+    const events: OrchestrationV2DomainEvent[] = [];
+    let steerTarget: { runId: RunId; messageId: MessageId; text: string } | undefined;
+    if (cmd.type === "queue.resume" || cmd.type === "queued-run.start") {
+      events.push(
+        ...(yield* promoteQueuedEvents(threadId, now, {
+          unhold: true,
+          ...(cmd.type === "queued-run.start" ? { runId: cmd.runId } : {}),
+        })),
+      );
+    } else if (cmd.type === "queued-run.cancel") {
+      const target = runs.find((r) => r.id === cmd.runId && r.status === "queued");
+      if (!target) return yield* Effect.fail("Queued message is no longer pending.");
+      events.push({
+        id: EventId.make(uuid()),
+        threadId,
+        occurredAt: now,
+        type: "run.updated",
+        payload: { ...target, status: "cancelled", completedAt: now },
+      });
+    } else if (cmd.type === "queued-run.edit") {
+      const target = runs.find((r) => r.id === cmd.runId && r.status === "queued");
+      const msg = target && messages.find((m) => m.id === target.userMessageId);
+      if (!target || !msg) return yield* Effect.fail("Queued message is no longer pending.");
+      const selection = cmd.modelSelection ?? target.modelSelection;
+      if (!supported(instances, { ...thread, modelSelection: selection }))
+        return yield* Effect.fail("Select an available model in full-access, default mode.");
+      events.push(
+        ...messageEvents(
+          target,
+          cmd.text,
+          now,
+          {
+            messageId: msg.id,
+            createdBy: msg.createdBy,
+            creationSource: msg.creationSource,
+          },
+          { startedAt: msg.createdAt, inputIntent: "queued_turn" },
+        ),
+      );
+      if (cmd.modelSelection)
+        events.push({
+          id: EventId.make(uuid()),
+          threadId,
+          occurredAt: now,
+          type: "run.updated",
+          payload: {
+            ...target,
+            modelSelection: selection,
+            providerInstanceId: selection.instanceId,
+          },
+        });
+    } else {
+      const queued = runs.find((r) => r.id === cmd.queuedRunId && r.status === "queued");
+      const msg = queued && messages.find((m) => m.id === queued.userMessageId);
+      if (!queued || !msg) return yield* Effect.fail("Queued message is no longer pending.");
+      const activeRun = runs.find((r) => r.id === cmd.targetRunId && r.status === "running");
+      if (activeRun) {
+        const steerId = MessageId.make(uuid());
+        events.push(
+          {
+            id: EventId.make(uuid()),
+            threadId,
+            occurredAt: now,
+            type: "run.updated",
+            payload: { ...queued, status: "cancelled", completedAt: now },
+          },
+          ...messageEvents(
+            activeRun,
+            msg.text,
+            now,
+            { messageId: steerId, createdBy: msg.createdBy, creationSource: msg.creationSource },
+            { inputIntent: "promoted_queued_to_steer" },
+          ),
+        );
+        steerTarget = { runId: activeRun.id, messageId: steerId, text: msg.text };
+      } else {
+        events.push(
+          ...(yield* promoteQueuedEvents(threadId, now, { unhold: true, runId: queued.id })),
+        );
+      }
+    }
+    const { receipt } = yield* sink.commitCommand({
+      threadId,
+      commandId,
+      commandType: cmd.type,
+      acceptedAt: now,
+      effects: [],
+      events,
+    });
+    if (steerTarget)
+      yield* Effect.promise(() =>
+        threadObject(env, threadId).steer(
+          steerTarget.runId,
+          steerTarget.messageId,
+          steerTarget.text,
+        ),
+      ).pipe(Effect.ignore);
     yield* changed;
     return { sequence: receipt.resultSequence };
   });
@@ -647,6 +1124,17 @@ const make = Effect.fn("Turns.make")(function* (
           .toSorted((a, b) => b.ordinal - a.ordinal)[0];
         const streamed = answer.ok && last && answer.text.startsWith(last.text) ? last : undefined;
         const messageId = streamed?.messageId ?? MessageId.make("answer:" + runId);
+        const nextQueued = answer.ok
+          ? yield* promoteQueuedEvents(threadId, now, { ignoreRunId: runId })
+          : (yield* projections.getThreadRecords(threadId, ["runs"])).runs
+              .filter((r) => r.status === "queued" && !r.queueHeld)
+              .map((q): OrchestrationV2DomainEvent => ({
+                id: EventId.make(uuid()),
+                threadId,
+                occurredAt: now,
+                type: "run.updated",
+                payload: { ...q, queueHeld: true },
+              }));
         yield* sink
           .write({
             moveTurnItemToEnd: TurnItemId.make("item:" + messageId),
@@ -664,35 +1152,7 @@ const make = Effect.fn("Turns.make")(function* (
               ),
               ...providerEvents(run, now, answer.ok ? "completed" : "failed"),
               // A retried model call or a lost runner can leave rows open.
-              ...turnItems.flatMap((item): OrchestrationV2DomainEvent[] => {
-                if (item.status !== "running" || item.id === streamed?.id) return [];
-                if (item.type === "assistant_message")
-                  return messageEvents(run, item.text, now, undefined, {
-                    ...item,
-                    status: "interrupted",
-                  });
-                if (
-                  item.type !== "reasoning" &&
-                  item.type !== "command_execution" &&
-                  item.type !== "dynamic_tool"
-                )
-                  return [];
-                return [
-                  {
-                    id: EventId.make(uuid()),
-                    type: "turn-item.updated",
-                    threadId,
-                    occurredAt: now,
-                    payload: {
-                      ...item,
-                      ...(item.type === "reasoning" ? { streaming: false } : {}),
-                      status: "interrupted",
-                      completedAt: now,
-                      updatedAt: now,
-                    },
-                  },
-                ];
-              }),
+              ...closeOpenItems(turnItems, run, now, streamed?.id),
               ...messageEvents(run, answer.text, now, undefined, {
                 messageId,
                 ...(streamed ? { startedAt: streamed.startedAt } : {}),
@@ -705,6 +1165,7 @@ const make = Effect.fn("Turns.make")(function* (
                 type: "run.updated",
                 payload: { ...run, status: answer.ok ? "completed" : "failed", completedAt: now },
               },
+              ...nextQueued,
             ],
           })
           .pipe(
@@ -864,6 +1325,20 @@ const make = Effect.fn("Turns.make")(function* (
               target.archivedAt
         )
           return yield* Effect.fail(denied);
+        let group: ThreadGroup | undefined;
+        let groupParent: ThreadCreated["payload"] | null = null;
+        if ("title" in input && readSettings(storage).threadGroupsEnabled) {
+          const parent = yield* projections.findThread(source);
+          if (
+            parent &&
+            isListedThreadLineage(parent.lineage) &&
+            parent.delegatedFrom == null &&
+            parent.workflowRun == null
+          ) {
+            group = parent.group ?? { id: uuid(), name: groupName(parent.title) };
+            if (!parent.group) groupParent = parent;
+          }
+        }
         const creation =
           "title" in input
             ? threadCreated(
@@ -876,6 +1351,7 @@ const make = Effect.fn("Turns.make")(function* (
                   runtimeMode: "full-access",
                   interactionMode: "default",
                   branch: null,
+                  ...(group ? { group } : {}),
                 },
                 yield* DateTime.now,
               )
@@ -895,6 +1371,26 @@ const make = Effect.fn("Turns.make")(function* (
           creation,
           true,
         );
+        if (group && groupParent) {
+          const now = yield* DateTime.now;
+          yield* sink.commitCommand({
+            threadId: source,
+            commandId: CommandId.make("spawn-group:parent:" + key),
+            commandType: "thread.group.set",
+            acceptedAt: now,
+            effects: [],
+            events: [
+              {
+                id: EventId.make(uuid()),
+                threadId: source,
+                occurredAt: now,
+                type: "thread.tags-updated",
+                payload: { ...groupParent, group },
+              },
+            ],
+          });
+          yield* changed;
+        }
         return {
           ...linked({
             environmentId,
@@ -1094,6 +1590,8 @@ const make = Effect.fn("Turns.make")(function* (
     open,
     active,
     dispatch,
+    interrupt,
+    queueControl,
     alarm,
     schedule,
     progress,

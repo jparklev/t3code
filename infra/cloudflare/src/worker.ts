@@ -9,9 +9,73 @@ import { Releases } from "./releases.ts";
 
 import { Machines, type Hand } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
+import { HandRelay as BaseHandRelay } from "nanocode-ts/cloudflare";
 import { Project, TurnRunner, inference, type Answer, type Progress } from "./project.ts";
 export { Project, TurnRunner };
-export { HandRelay } from "nanocode-ts/cloudflare";
+
+export class HandRelay extends BaseHandRelay {
+  private readonly probes = new Map<PeerSocket, Set<() => void>>();
+
+  override async fetch(request: globalThis.Request): Promise<globalThis.Response> {
+    const query = new URL(request.url).searchParams;
+    if (
+      query.get("role") !== "brain" &&
+      request.headers.get("upgrade")?.toLowerCase() === "websocket"
+    ) {
+      await this.ctx.storage.put("probeable", query.get("probe") === "1");
+    }
+    return super.fetch(request);
+  }
+
+  override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const ws = socket as unknown as PeerSocket;
+    if (message === "pong" && this.ctx.getTags(ws)[0] === "hand") {
+      const waiters = this.probes.get(ws);
+      if (waiters) {
+        this.probes.delete(ws);
+        for (const done of waiters) done();
+      }
+      return;
+    }
+    return super.webSocketMessage(socket, message);
+  }
+
+  async probe(timeoutMs = 1500): Promise<boolean> {
+    const hand = this.ctx
+      .getWebSockets("hand")
+      .find((socket) => socket.readyState === WebSocket.OPEN);
+    if (!hand) return false;
+    if (!(await this.ctx.storage.get<boolean>("probeable"))) return true;
+    const alive = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const set = this.probes.get(hand);
+        set?.delete(onPong);
+        if (set?.size === 0) this.probes.delete(hand);
+        resolve(ok);
+      };
+      const onPong = () => finish(true);
+      // oxlint-disable-next-line effecttsgo/global-timers -- Bound dead-hand WebSocket liveness probe.
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      let set = this.probes.get(hand);
+      if (!set) {
+        set = new Set();
+        this.probes.set(hand, set);
+      }
+      set.add(onPong);
+      try {
+        hand.send("ping");
+      } catch {
+        finish(false);
+      }
+    });
+    if (!alive) await this.disconnectHand("hand did not answer liveness probe");
+    return alive;
+  }
+}
 import type {
   DurableObjectState,
   WebSocket as PeerSocket,
@@ -79,7 +143,7 @@ export interface Env extends Partial<Hosted> {
   PROJECT: DurableObjectNamespace<Project>;
   REVISIONS: import("@cloudflare/workers-types").R2Bucket;
   CLOUD_TEST?: CloudTestNamespace;
-  HANDS: DurableObjectNamespace<import("nanocode-ts/cloudflare").HandRelay>;
+  HANDS: DurableObjectNamespace<HandRelay>;
   T3_PEER?: string;
   T3_CONNECTORS?: string;
   T3_THREAD_SHARES?: string;
