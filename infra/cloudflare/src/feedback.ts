@@ -25,7 +25,8 @@ const PREFIX = "feedback:";
 const MAX_PENDING = 200;
 const BOARD_SCOPE = "fleet-feedback";
 const CLAIM_LEASE_MS = 60 * 60 * 1000;
-const OPEN_STAGES = new Set(["scheduled", "open", "held", "lapsed", "blocked", "stalled"]);
+const CLOSED_STAGES = new Set(["done", "failed", "cancelled"]);
+const isOpenStage = (stage: string) => !CLOSED_STAGES.has(stage);
 
 export const feedbackTool: Contracts.HostTool = {
   name: "submit_feedback",
@@ -236,13 +237,13 @@ export class FeedbackStore {
     return (await b.ready()).length;
   }
 
-  async summary(limit = 25): Promise<CloudProjectBoardTask[]> {
+  async summary(limit = 50): Promise<CloudProjectBoardTask[]> {
     const b = await this.board();
     const all = await b.tasks();
     return all
       .toSorted((x, y) => {
-        const xOpen = OPEN_STAGES.has(x.stage) ? 0 : 1;
-        const yOpen = OPEN_STAGES.has(y.stage) ? 0 : 1;
+        const xOpen = isOpenStage(x.stage) ? 0 : 1;
+        const yOpen = isOpenStage(y.stage) ? 0 : 1;
         if (xOpen !== yOpen) return xOpen - yOpen;
         return y.id.localeCompare(x.id);
       })
@@ -266,8 +267,8 @@ export class FeedbackStore {
           status === "all"
             ? true
             : status === "open"
-              ? OPEN_STAGES.has(t.stage)
-              : !OPEN_STAGES.has(t.stage),
+              ? isOpenStage(t.stage)
+              : !isOpenStage(t.stage),
         )
         .toSorted((x, y) => y.id.localeCompare(x.id))
         .slice(0, 50)
