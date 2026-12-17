@@ -1,0 +1,159 @@
+import type { DurableObjectNamespace } from "@cloudflare/workers-types";
+import { Remote } from "nanocode-ts";
+import { describe, expect, it } from "vite-plus/test";
+import { connectHands } from "./machine.ts";
+import type { HandRelay } from "./worker.ts";
+
+class MockWebSocket extends EventTarget {
+  readyState = 1;
+  readonly sent: Uint8Array[] = [];
+  private onReady: (() => void) | undefined;
+  private fired = false;
+  constructor(onReady?: () => void) {
+    super();
+    this.onReady = onReady;
+  }
+  accept() {}
+  override addEventListener(...args: Parameters<EventTarget["addEventListener"]>) {
+    super.addEventListener(...args);
+    if (args[0] === "message" && !this.fired && this.onReady) {
+      this.fired = true;
+      queueMicrotask(this.onReady);
+    }
+  }
+  send(data: Uint8Array | ArrayBuffer | string) {
+    if (this.readyState !== 1) throw new Error("socket closed");
+    this.sent.push(
+      typeof data === "string"
+        ? new TextEncoder().encode(data)
+        : data instanceof Uint8Array
+          ? data
+          : new Uint8Array(data),
+    );
+  }
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.dispatchEvent(new Event("close"));
+  }
+  emitBinary(bytes: Uint8Array) {
+    this.dispatchEvent(Object.assign(new Event("message"), { data: bytes }));
+  }
+}
+
+describe("connectHands mid-turn reconnect", () => {
+  it("parks on mid-turn socket drop, rebinds when relay returns, and flushes queued sends", async () => {
+    const catalog = JSON.stringify({
+      type: "catalog",
+      name: "lab-1",
+      runtime_id: "rt-1",
+      definitions: [],
+    });
+    const encoder1 = new Remote.WireEncoder();
+    const encoder2 = new Remote.WireEncoder();
+    let sock1!: MockWebSocket;
+    let sock2!: MockWebSocket;
+    let dialCount = 0;
+
+    const relays = {
+      getByName: () => ({
+        async fetch() {
+          dialCount++;
+          if (dialCount === 1) {
+            sock1 = new MockWebSocket(() => sock1.emitBinary(encoder1.encodeOne(catalog)));
+            return { webSocket: sock1 };
+          }
+          if (dialCount === 2) {
+            // Simulate Hand not yet reattached on first retry.
+            const rejected = new MockWebSocket(() => rejected.close());
+            return { webSocket: rejected };
+          }
+          sock2 = new MockWebSocket(() => sock2.emitBinary(encoder2.encodeOne(catalog)));
+          return { webSocket: sock2 };
+        },
+        async probe() {
+          return true;
+        },
+      }),
+    } as unknown as DurableObjectNamespace<HandRelay>;
+
+    const attached = await connectHands(relays, ["lab-1"], {}, { retryDelaysMs: [1, 1, 1] });
+    expect(attached.attached).toEqual([{ connection: "lab-1", hand: "lab-1" }]);
+
+    // Drop initial Brain WebSocket mid-turn (like a HandRelay DO restart on deploy).
+    sock1.close();
+
+    // A new outbound send while parked must queue instead of failing.
+    const sendFrame = JSON.stringify({ type: "call", id: "c1" });
+    await expect(
+      attached.remote.execute(
+        { op: "remote_send", connection: "lab-1", frames: [sendFrame], refused: [] } as never,
+        1,
+      ),
+    ).resolves.toBeNull();
+
+    // Waiting on remote_poll receives the rebound catalog frame and subsequent replies.
+    const polled = (await attached.remote.execute(
+      { op: "remote_poll", connection: "lab-1" } as never,
+      2,
+    )) as { frames?: string[] };
+    expect(polled.frames).toEqual([catalog]);
+    expect(dialCount).toBe(3);
+
+    // Verify the queued frame was flushed onto sock2 after rebind.
+    const decoder = new Remote.WireDecoder(4 * 1024 * 1024);
+    const decoded = sock2.sent.flatMap((bytes) => decoder.decode(bytes));
+    expect(decoded).toEqual([sendFrame]);
+
+    // Verify replies over sock2 flow to remote_poll.
+    const replyFrame = JSON.stringify({ type: "result", id: "c1", ok: true });
+    sock2.emitBinary(encoder2.encodeOne(replyFrame));
+    const reply = (await attached.remote.execute(
+      { op: "remote_poll", connection: "lab-1" } as never,
+      3,
+    )) as { frames?: string[] };
+    expect(reply.frames).toEqual([replyFrame]);
+
+    await attached.remote.dispose();
+  });
+
+  it("fails cleanly if the hand never returns after retries expire", async () => {
+    const catalog = JSON.stringify({
+      type: "catalog",
+      name: "lab-1",
+      runtime_id: "rt-1",
+      definitions: [],
+    });
+    const encoder = new Remote.WireEncoder();
+    let sock!: MockWebSocket;
+    let dialCount = 0;
+
+    const relays = {
+      getByName: () => ({
+        async fetch() {
+          dialCount++;
+          if (dialCount === 1) {
+            sock = new MockWebSocket(() => sock.emitBinary(encoder.encodeOne(catalog)));
+            return { webSocket: sock };
+          }
+          const rejected = new MockWebSocket(() => rejected.close());
+          return { webSocket: rejected };
+        },
+        async probe() {
+          return false;
+        },
+      }),
+    } as unknown as DurableObjectNamespace<HandRelay>;
+
+    const attached = await connectHands(relays, ["lab-1"], {}, { retryDelaysMs: [0, 0] });
+    sock.close();
+
+    const polled = (await attached.remote.execute(
+      { op: "remote_poll", connection: "lab-1" } as never,
+      1,
+    )) as { closed?: string };
+    expect(polled.closed).toBe("runner disconnected");
+    expect(dialCount).toBe(3);
+    await attached.remote.dispose();
+  });
+});

@@ -3,6 +3,7 @@ import type {
   DurableObjectStorage,
   Request as WorkerRequest,
 } from "@cloudflare/workers-types";
+import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { AgentRuntime, Contracts, Remote } from "nanocode-ts";
 import type { HandRelay } from "./worker.ts";
@@ -245,55 +246,176 @@ export async function createLocalHand(
   };
 }
 
+const DEFAULT_RECONNECT_DELAYS_MS = [300, 600, 1000, 1500, 2000, 2000, 2000, 2000] as const;
+
+async function dialBrain(
+  relay: ReturnType<DurableObjectNamespace<HandRelay>["getByName"]>,
+  timeoutMs: number,
+): Promise<{
+  socket: Contracts.MessageSocket;
+  catalog: string;
+  extra: string[];
+  decoder: Remote.WireDecoder;
+}> {
+  let socket: Contracts.MessageSocket | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let done = false;
+  try {
+    return await new Promise((resolve, reject) => {
+      const fail = (reason: string) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try {
+          socket?.close(1000, reason);
+        } catch {}
+        reject(new Error(reason));
+      };
+      // oxlint-disable-next-line effecttsgo/global-timers -- Bound startup/reconnect Hand handshake; keep 300s per-command execution deadline.
+      timer = setTimeout(() => fail("hand handshake timed out"), timeoutMs);
+      void relay
+        .fetch(relayUrl("brain"), { headers: wire })
+        .then(({ webSocket }) => {
+          if (done) {
+            try {
+              webSocket?.close(1000, "hand handshake timed out");
+            } catch {}
+            return;
+          }
+          if (!webSocket) return fail("Hand relay refused brain connection");
+          webSocket.accept();
+          const accepted = webSocket as unknown as Contracts.MessageSocket;
+          socket = accepted;
+          const decoder = new Remote.WireDecoder(maxFrameBytes);
+          const onMessage = (event: { data: unknown }) => {
+            if (done) return;
+            try {
+              const data = event.data;
+              if (!(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data))
+                return fail("hand wire requires binary frames");
+              const frames = decoder.decode(Remote.toBytes(data));
+              if (!frames.length) return;
+              done = true;
+              clearTimeout(timer);
+              resolve({
+                socket: accepted,
+                catalog: frames[0]!,
+                extra: frames.slice(1),
+                decoder,
+              });
+            } catch (error) {
+              fail(error instanceof Error ? error.message : String(error));
+            }
+          };
+          const onClose = () => fail("hand closed before catalog");
+          accepted.addEventListener("message", onMessage);
+          accepted.addEventListener("close", onClose);
+          accepted.addEventListener("error", onClose);
+        })
+        .catch((error) => fail(error instanceof Error ? error.message : String(error)));
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function connectHands(
   relays: DurableObjectNamespace<HandRelay>,
   names: readonly string[],
   extras: Readonly<Record<string, HandExecutor>> = {},
+  options?: { retryDelaysMs?: readonly number[] },
 ): Promise<AttachedHands> {
   const executors = new Map<string, HandExecutor>(Object.entries(extras));
+  const retryDelays = options?.retryDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS;
   await Promise.all(
     names.map(async (name) => {
-      let timedOut = false;
-      const attempt = Remote.connect(
-        async () => {
-          const { webSocket } = await relays.getByName(name).fetch(relayUrl("brain"), {
-            headers: wire,
-          });
-          if (!webSocket) throw new Error("Hand relay refused brain connection");
-          webSocket.accept();
-          return webSocket as unknown as Contracts.MessageSocket;
-        },
-        { max_frame_bytes: maxFrameBytes, timeout_ms: 300_000 },
-      )
-        .then((executor) => {
-          if (timedOut) {
-            void executor.dispose().catch(() => {});
-            return undefined;
-          }
-          return executor;
-        })
-        .catch(() => undefined);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<undefined>((resolve) => {
-        // oxlint-disable-next-line effecttsgo/global-timers -- Bound only startup Hand handshake; keep 300s per-command execution deadline.
-        timer = setTimeout(() => {
-          timedOut = true;
-          resolve(undefined);
-        }, 800);
-      });
-      const executor = await Promise.race([attempt, timeout]);
-      clearTimeout(timer);
-      if (!executor) {
-        if (timedOut)
-          void relays
-            .getByName(name)
-            .probe(800, 0)
-            .catch(() => {});
+      const relay = relays.getByName(name);
+      let first: Awaited<ReturnType<typeof dialBrain>>;
+      try {
+        first = await dialBrain(relay, 800);
+      } catch (error) {
+        if (error instanceof Error && error.message === "hand handshake timed out") {
+          void relay.probe(800, 0).catch(() => {});
+        }
         return;
       }
-      if (executor.catalog && Remote.toolsOnly(executor.catalog))
-        return void (await executor.dispose().catch(() => {}));
-      executors.set(name, executor);
+      if (Remote.toolsOnly(first.catalog)) {
+        try {
+          first.socket.close(1000, "tools-only hand");
+        } catch {}
+        return;
+      }
+      const base = Remote.restore(first.socket, {
+        catalog: first.catalog,
+        frames: first.extra,
+        policy: { max_frame_bytes: maxFrameBytes, timeout_ms: 300_000, resumes: true },
+        wire: { decoder: first.decoder, encoder: new Remote.WireEncoder() },
+      });
+      let activeSocket = first.socket;
+      let disposed = false;
+      let reconnecting = false;
+      const attach = (socket: Contracts.MessageSocket) => {
+        activeSocket = socket;
+        socket.addEventListener("message", (event) => {
+          if (socket === activeSocket && !disposed) base.receive(event.data);
+        });
+        const onDrop = () => {
+          if (socket !== activeSocket || disposed || base.failure !== undefined) return;
+          base.park("runner disconnected");
+          if (reconnecting) return;
+          reconnecting = true;
+          void (async () => {
+            try {
+              for (const delayMs of retryDelays) {
+                if (disposed || base.failure !== undefined) return;
+                if (delayMs > 0) await Effect.runPromise(Effect.sleep(`${delayMs} millis`));
+                if (disposed || base.failure !== undefined) return;
+                try {
+                  const next = await dialBrain(relay, 1500);
+                  if (disposed || base.failure !== undefined) {
+                    try {
+                      next.socket.close(1000, "disposed");
+                    } catch {}
+                    return;
+                  }
+                  if (
+                    base.rebind(
+                      next.socket,
+                      next.catalog,
+                      { decoder: next.decoder, encoder: new Remote.WireEncoder() },
+                      next.extra,
+                    )
+                  ) {
+                    attach(next.socket);
+                    return;
+                  }
+                  try {
+                    next.socket.close(1000, "rebind refused");
+                  } catch {}
+                  return;
+                } catch {}
+              }
+              if (!disposed && base.failure === undefined) base.disconnected("runner disconnected");
+            } finally {
+              reconnecting = false;
+            }
+          })();
+        };
+        socket.addEventListener("close", onDrop);
+        socket.addEventListener("error", onDrop);
+      };
+      attach(first.socket);
+      executors.set(name, {
+        get failure() {
+          return base.failure;
+        },
+        execute: (request, id) => base.execute(request, id),
+        cancel: (id) => base.cancel(id),
+        async dispose() {
+          disposed = true;
+          await base.dispose();
+        },
+      });
     }),
   );
   const attached = Array.from(executors.keys())
