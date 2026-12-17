@@ -11,7 +11,14 @@ import { Releases } from "./releases.ts";
 import { Machines, type Hand } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
 import { HandRelay } from "./relay.ts";
-import { Project, TurnRunner, inference, type Answer, type Progress } from "./project.ts";
+import {
+  openProject,
+  Project,
+  TurnRunner,
+  inference,
+  type Answer,
+  type Progress,
+} from "./project.ts";
 export { HandRelay, Project, TurnRunner };
 import type {
   DurableObjectState,
@@ -384,7 +391,16 @@ export class Environment extends DurableObject<Env> {
       });
     }
     if (path.startsWith("/api/assets/")) {
-      return serveArtifactAsset(request, this.env.REVISIONS, getAssetSigningSecret(this.storage));
+      return serveArtifactAsset(
+        request,
+        this.env.REVISIONS,
+        getAssetSigningSecret(this.storage),
+        async (projectId, relativePath) =>
+          (await openProject(this.storage, this.env, projectId)).read(
+            "/workspace/" + relativePath,
+            true,
+          ),
+      );
     }
     if (path === "/peer") {
       if (

@@ -257,6 +257,79 @@ export function getAssetSigningSecret(storage: DurableObjectStorage): string {
   return created;
 }
 
+const PREVIEW_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  avif: "image/avif",
+  ico: "image/x-icon",
+  pdf: "application/pdf",
+  html: "text/html; charset=utf-8",
+  htm: "text/html; charset=utf-8",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  m4a: "audio/mp4",
+};
+
+export function previewMimeType(path: string): string | null {
+  const dot = path.lastIndexOf(".");
+  if (dot < 0 || dot < path.lastIndexOf("/")) return null;
+  return PREVIEW_MIME[path.slice(dot + 1).toLowerCase()] ?? null;
+}
+
+export function normalizeWorkspaceAssetPath(
+  projectId: string,
+  rawPath: string,
+):
+  | { readonly ok: true; readonly relativePath: string }
+  | { readonly ok: false; readonly kind: "outside" | "invalid"; readonly checkedPath: string } {
+  if (!rawPath || rawPath.includes("\0"))
+    return { ok: false, kind: "invalid", checkedPath: rawPath };
+  const projectPrefix = `/projects/${projectId}/`;
+  let rel: string;
+  if (rawPath.startsWith("/workspace/")) rel = rawPath.slice("/workspace/".length);
+  else if (rawPath.startsWith(projectPrefix)) rel = rawPath.slice(projectPrefix.length);
+  else if (rawPath.startsWith("/")) return { ok: false, kind: "outside", checkedPath: rawPath };
+  else rel = rawPath.replace(/^(?:\.\/)+/, "");
+  const parts = rel.split("/");
+  if (!rel || parts.some((p) => !p || p === "." || p === ".." || p === ".git"))
+    return { ok: false, kind: "invalid", checkedPath: rawPath };
+  return { ok: true, relativePath: rel };
+}
+
+function safeAssetName(fileName: string | undefined, fallback: string) {
+  return (
+    (fileName ?? fallback)
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^\.+/, "")
+      .slice(0, 120) || fallback
+  );
+}
+
+async function signAssetToken(
+  secret: string,
+  claims: Record<string, unknown>,
+  fileName: string | undefined,
+  fallback: string,
+  expiresAt: number,
+) {
+  const payload = b64u(JSON.stringify(claims));
+  const sig = b64u(
+    new Uint8Array(await crypto.subtle.sign("HMAC", await hmac(secret), enc.encode(payload))),
+  );
+  return {
+    relativeUrl: `/api/assets/${payload}.${sig}/${safeAssetName(fileName, fallback)}`,
+    expiresAt,
+  };
+}
+
 export async function signArtifactAssetUrl(
   secret: string,
   projectId: string,
@@ -265,27 +338,50 @@ export async function signArtifactAssetUrl(
   ttlMs = 24 * 60 * 60_000,
 ) {
   const expiresAt = nowMs() + ttlMs;
-  const payload = b64u(JSON.stringify({ p: projectId, a: artifactId, e: expiresAt }));
-  const sig = b64u(
-    new Uint8Array(await crypto.subtle.sign("HMAC", await hmac(secret), enc.encode(payload))),
+  return signAssetToken(
+    secret,
+    { p: projectId, a: artifactId, e: expiresAt },
+    fileName,
+    "artifact.html",
+    expiresAt,
   );
-  const safeName =
-    (fileName ?? "artifact.html")
-      .replace(/[^A-Za-z0-9._-]+/g, "-")
-      .replace(/^\.+/, "")
-      .slice(0, 120) || "artifact.html";
-  return { relativeUrl: `/api/assets/${payload}.${sig}/${safeName}`, expiresAt };
+}
+
+export async function signWorkspaceAssetUrl(
+  secret: string,
+  projectId: string,
+  relativePath: string,
+  disposition?: "attachment",
+  ttlMs = 24 * 60 * 60_000,
+) {
+  const expiresAt = nowMs() + ttlMs;
+  const baseName = relativePath.slice(relativePath.lastIndexOf("/") + 1);
+  const signed = await signAssetToken(
+    secret,
+    {
+      k: "ws",
+      p: projectId,
+      f: relativePath,
+      ...(disposition ? { d: disposition } : {}),
+      e: expiresAt,
+    },
+    baseName,
+    "asset",
+    expiresAt,
+  );
+  return { ...signed, sourcePath: `/workspace/${relativePath}` };
 }
 
 export async function serveArtifactAsset(
   request: { readonly method: string; readonly url: string },
   bucket: R2Bucket,
   secret: string,
+  readWorkspaceFile?: (projectId: string, relativePath: string) => Promise<Uint8Array | null>,
 ) {
   if (request.method !== "GET" && request.method !== "HEAD")
     return new Response(null, { status: 405 });
   const url = new URL(request.url);
-  const m = /^\/api\/assets\/([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\/[^/]+$/.exec(url.pathname);
+  const m = /^\/api\/assets\/([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\/([^/]+)$/.exec(url.pathname);
   if (!m) return new Response(null, { status: 404 });
   const ok = await crypto.subtle.verify(
     "HMAC",
@@ -294,7 +390,7 @@ export async function serveArtifactAsset(
     enc.encode(m[1]!),
   );
   if (!ok) return new Response(null, { status: 403 });
-  let claims: { p?: unknown; a?: unknown; e?: unknown };
+  let claims: { k?: unknown; p?: unknown; a?: unknown; f?: unknown; d?: unknown; e?: unknown };
   try {
     claims = JSON.parse(
       NodeBuffer.Buffer.from(m[1]!, "base64url").toString("utf8"),
@@ -302,13 +398,28 @@ export async function serveArtifactAsset(
   } catch {
     return new Response(null, { status: 403 });
   }
-  if (
-    typeof claims.p !== "string" ||
-    typeof claims.a !== "string" ||
-    typeof claims.e !== "number" ||
-    claims.e <= nowMs()
-  )
+  if (typeof claims.p !== "string" || typeof claims.e !== "number" || claims.e <= nowMs())
     return new Response(null, { status: 403 });
+  if (claims.k === "ws") {
+    if (typeof claims.f !== "string" || !readWorkspaceFile)
+      return new Response(null, { status: 404 });
+    const mime = previewMimeType(claims.f);
+    if (!mime) return new Response(null, { status: 403 });
+    const bytes = await readWorkspaceFile(claims.p, claims.f);
+    if (!bytes) return new Response(null, { status: 404 });
+    const fileName = safeAssetName(claims.f.slice(claims.f.lastIndexOf("/") + 1), "asset");
+    const headers: Record<string, string> = {
+      "Content-Type": mime,
+      "Content-Security-Policy":
+        mime === "text/html; charset=utf-8" ? ARTIFACT_CSP : "sandbox; default-src 'none'",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "private, max-age=60",
+    };
+    if (claims.d === "attachment")
+      headers["Content-Disposition"] = `attachment; filename="${fileName}"`;
+    return new Response(request.method === "HEAD" ? null : bytes.slice(), { status: 200, headers });
+  }
+  if (typeof claims.a !== "string") return new Response(null, { status: 403 });
   const obj = await bucket.get(artifactHtmlKey(claims.p, claims.a));
   if (!obj) return new Response(null, { status: 404 });
   const rawHtml = await obj.text();

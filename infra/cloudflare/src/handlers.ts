@@ -4,8 +4,11 @@ import {
   artifactHtmlKey,
   ArtifactQueryRunner,
   getAssetSigningSecret,
+  normalizeWorkspaceAssetPath,
   parseArtifactAttachmentId,
+  previewMimeType,
   signArtifactAssetUrl,
+  signWorkspaceAssetUrl,
 } from "./artifacts.ts";
 import { disabledTools, makeResources, projectRevisions } from "./resources.ts";
 import type { Hand } from "./machine.ts";
@@ -13,6 +16,12 @@ import type { Env } from "./worker.ts";
 import { proposalKey } from "./proposal.ts";
 import {
   AssetAttachmentNotFoundError,
+  AssetPreviewTypeValidationError,
+  AssetWorkspaceAssetInspectionError,
+  AssetWorkspaceAssetNotFoundError,
+  AssetWorkspaceContextNotFoundError,
+  AssetWorkspaceContextResolutionError,
+  AssetWorkspacePathValidationError,
   CloudflareWsRpcGroup as group,
   CloudProjectError,
   type CloudProjectRevisions,
@@ -652,29 +661,100 @@ export const handlers = (
       return group.of({
         ...turns.peers.reads,
         "assets.createUrl": Effect.fn("CloudProject.assetsCreateUrl")(function* ({ resource }) {
-          if (resource._tag !== "attachment") {
-            return yield* new AssetAttachmentNotFoundError({ resource });
+          if (resource._tag === "attachment") {
+            const parsed = parseArtifactAttachmentId(resource.attachmentId);
+            if (!parsed) {
+              return yield* new AssetAttachmentNotFoundError({ resource });
+            }
+            const head = yield* Effect.tryPromise({
+              try: () => env.REVISIONS.head(artifactHtmlKey(parsed.projectId, parsed.artifactId)),
+              catch: () => new AssetAttachmentNotFoundError({ resource }),
+            });
+            if (!head) {
+              return yield* new AssetAttachmentNotFoundError({ resource });
+            }
+            return yield* Effect.tryPromise({
+              try: () =>
+                signArtifactAssetUrl(
+                  getAssetSigningSecret(storage),
+                  parsed.projectId,
+                  parsed.artifactId,
+                  resource.fileName,
+                ),
+              catch: () => new AssetAttachmentNotFoundError({ resource }),
+            });
           }
-          const parsed = parseArtifactAttachmentId(resource.attachmentId);
-          if (!parsed) {
-            return yield* new AssetAttachmentNotFoundError({ resource });
+          if (
+            resource._tag !== "workspace-file" &&
+            resource._tag !== "media-file" &&
+            resource._tag !== "draft-workspace-file"
+          ) {
+            return yield* new AssetWorkspaceAssetNotFoundError({ resource });
           }
-          const head = yield* Effect.tryPromise({
-            try: () => env.REVISIONS.head(artifactHtmlKey(parsed.projectId, parsed.artifactId)),
-            catch: () => new AssetAttachmentNotFoundError({ resource }),
-          });
-          if (!head) {
-            return yield* new AssetAttachmentNotFoundError({ resource });
+          let projectId: ProjectId;
+          if (resource._tag === "draft-workspace-file") {
+            const project = yield* projects
+              .findActiveByWorkspaceRoot(resource.cwd)
+              .pipe(
+                Effect.mapError(
+                  (cause) => new AssetWorkspaceContextResolutionError({ resource, cause }),
+                ),
+              );
+            if (Option.isNone(project)) {
+              return yield* new AssetWorkspaceContextNotFoundError({ resource });
+            }
+            projectId = project.value.projectId;
+          } else {
+            const thread = yield* projections
+              .findThread(resource.threadId)
+              .pipe(
+                Effect.mapError(
+                  (cause) => new AssetWorkspaceContextResolutionError({ resource, cause }),
+                ),
+              );
+            if (!thread) {
+              return yield* new AssetWorkspaceContextNotFoundError({ resource });
+            }
+            projectId = thread.projectId;
+          }
+          const normalized = normalizeWorkspaceAssetPath(projectId, resource.path);
+          if (!normalized.ok) {
+            if (normalized.kind === "outside") {
+              return yield* new AssetWorkspaceAssetNotFoundError({
+                resource,
+                checkedPath: normalized.checkedPath,
+              });
+            }
+            return yield* new AssetWorkspacePathValidationError({
+              resource,
+              cause: "Invalid workspace file path.",
+            });
+          }
+          if (!previewMimeType(normalized.relativePath)) {
+            return yield* new AssetPreviewTypeValidationError({ resource });
+          }
+          const sh = yield* virtualIO(() => turns.open(projectId)).pipe(
+            Effect.mapError((cause) => new AssetWorkspaceAssetInspectionError({ resource, cause })),
+          );
+          const fullPath = `/workspace/${normalized.relativePath}`;
+          const bytes = yield* virtualIO(() => sh.read(fullPath, true)).pipe(
+            Effect.mapError((cause) => new AssetWorkspaceAssetInspectionError({ resource, cause })),
+          );
+          if (!bytes) {
+            return yield* new AssetWorkspaceAssetNotFoundError({
+              resource,
+              checkedPath: fullPath,
+            });
           }
           return yield* Effect.tryPromise({
             try: () =>
-              signArtifactAssetUrl(
+              signWorkspaceAssetUrl(
                 getAssetSigningSecret(storage),
-                parsed.projectId,
-                parsed.artifactId,
-                resource.fileName,
+                projectId,
+                normalized.relativePath,
+                resource._tag === "workspace-file" ? undefined : resource.disposition,
               ),
-            catch: () => new AssetAttachmentNotFoundError({ resource }),
+            catch: (cause) => new AssetWorkspaceAssetInspectionError({ resource, cause }),
           });
         }),
         "tools.list": Effect.fn("CloudProject.tools")(function* ({ threadId, projectId }) {

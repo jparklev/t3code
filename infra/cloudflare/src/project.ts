@@ -191,7 +191,8 @@ export class Project extends DurableObject<Env> {
   }
   async read(path: string, allowMissing: boolean) {
     const { fs } = await this.shell();
-    if (allowMissing && !(await fs.stat(path))) return null;
+    const stat = await fs.stat(path);
+    if (allowMissing && stat?.kind !== "file") return null;
     return fs.read(path);
   }
   async seed(bytes: Uint8Array) {

@@ -6,10 +6,13 @@ import {
   artifactHtmlKey,
   artifactMetaKey,
   listArtifacts,
+  normalizeWorkspaceAssetPath,
   parseArtifactAttachmentId,
+  previewMimeType,
   publishArtifact,
   serveArtifactAsset,
   signArtifactAssetUrl,
+  signWorkspaceAssetUrl,
 } from "./artifacts.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 
@@ -365,5 +368,87 @@ describe("cloudflare live artifacts", () => {
       runner.run(PROJECT_ID, first.htmlRender.artifact.artifactId, "big", {}, liveDeps),
     ).rejects.toThrow(/truncated|exceeded/i);
     expect(syncCount).toBe(2);
+  });
+
+  it("normalizes, signs, and serves workspace media assets with strict headers", async () => {
+    expect(normalizeWorkspaceAssetPath(PROJECT_ID, "/workspace/shots/cf-dark.png")).toEqual({
+      ok: true,
+      relativePath: "shots/cf-dark.png",
+    });
+    expect(normalizeWorkspaceAssetPath(PROJECT_ID, `/projects/${PROJECT_ID}/a.webp`)).toEqual({
+      ok: true,
+      relativePath: "a.webp",
+    });
+    expect(normalizeWorkspaceAssetPath(PROJECT_ID, "./chart.svg")).toEqual({
+      ok: true,
+      relativePath: "chart.svg",
+    });
+    expect(normalizeWorkspaceAssetPath(PROJECT_ID, "/tmp/cf-dark.png")).toEqual({
+      ok: false,
+      kind: "outside",
+      checkedPath: "/tmp/cf-dark.png",
+    });
+    expect(normalizeWorkspaceAssetPath(PROJECT_ID, "../secret.png")).toMatchObject({
+      ok: false,
+      kind: "invalid",
+    });
+    expect(normalizeWorkspaceAssetPath(PROJECT_ID, ".git/config.png")).toMatchObject({
+      ok: false,
+      kind: "invalid",
+    });
+
+    expect(previewMimeType("shots/cf-dark.png")).toBe("image/png");
+    expect(previewMimeType("report.html")).toBe("text/html; charset=utf-8");
+    expect(previewMimeType("notes.txt")).toBeNull();
+
+    const bucket = memoryBucket();
+    const secret = "ws-signing-secret";
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const files = new Map<string, Uint8Array>([[`${PROJECT_ID}:shots/cf-dark.png`, pngBytes]]);
+    const readWorkspace = async (projectId: string, relativePath: string) =>
+      files.get(`${projectId}:${relativePath}`) ?? null;
+
+    const signed = await signWorkspaceAssetUrl(secret, PROJECT_ID, "shots/cf-dark.png");
+    expect(signed.relativeUrl).toMatch(
+      /^\/api\/assets\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\/cf-dark\.png$/,
+    );
+    expect(signed.sourcePath).toBe("/workspace/shots/cf-dark.png");
+
+    const res = await serveArtifactAsset(
+      { method: "GET", url: `https://example.test${signed.relativeUrl}` },
+      bucket,
+      secret,
+      readWorkspace,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("image/png");
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(res.headers.get("Content-Security-Policy")).toContain("sandbox");
+    expect(res.headers.get("Content-Disposition")).toBeNull();
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(pngBytes);
+
+    const download = await signWorkspaceAssetUrl(
+      secret,
+      PROJECT_ID,
+      "shots/cf-dark.png",
+      "attachment",
+    );
+    const dlRes = await serveArtifactAsset(
+      { method: "GET", url: `https://example.test${download.relativeUrl}` },
+      bucket,
+      secret,
+      readWorkspace,
+    );
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("Content-Disposition")).toBe('attachment; filename="cf-dark.png"');
+
+    const missing = await signWorkspaceAssetUrl(secret, PROJECT_ID, "shots/gone.png");
+    const missingRes = await serveArtifactAsset(
+      { method: "GET", url: `https://example.test${missing.relativeUrl}` },
+      bucket,
+      secret,
+      readWorkspace,
+    );
+    expect(missingRes.status).toBe(404);
   });
 });
