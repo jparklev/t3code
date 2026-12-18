@@ -7,6 +7,7 @@ import {
   artifactMetaKey,
   copyFromHand,
   listArtifacts,
+  makeParents,
   normalizeWorkspaceAssetPath,
   parseArtifactAttachmentId,
   previewMimeType,
@@ -508,5 +509,23 @@ describe("cloudflare live artifacts", () => {
       deps,
     );
     expect(missing).toEqual({ error: "File not found." });
+  });
+
+  it("lets parallel copies share a new parent directory", async () => {
+    const dirs = new Set<string>();
+    const fs = {
+      stat: async (path: string) => dirs.has(path),
+      mkdir: async (path: string) => {
+        await Promise.resolve();
+        if (dirs.has(path)) throw new Error(`${path}: File exists`);
+        dirs.add(path);
+      },
+    };
+    await Promise.all(
+      ["/workspace/inv/cert/a.pem", "/workspace/inv/cert/b.pem", "/workspace/inv/c.txt"].map((p) =>
+        makeParents(fs, p),
+      ),
+    );
+    expect([...dirs].toSorted()).toEqual(["/workspace/inv", "/workspace/inv/cert"]);
   });
 });

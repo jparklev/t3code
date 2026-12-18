@@ -325,6 +325,21 @@ export const copyFromHandTool: Contracts.HostTool = {
   },
 };
 
+/** Creates the missing parents of a /workspace file; a parallel copy may create one first. */
+export async function makeParents(
+  fs: { stat(path: string): Promise<unknown>; mkdir(path: string): Promise<unknown> },
+  fullPath: string,
+) {
+  const parts = fullPath.split("/");
+  for (let i = 3; i < parts.length; i++) {
+    const dir = parts.slice(0, i).join("/");
+    if (await fs.stat(dir)) continue;
+    await fs.mkdir(dir).catch(async (error: unknown) => {
+      if (!(await fs.stat(dir))) throw error;
+    });
+  }
+}
+
 export async function copyFromHand(
   raw: unknown,
   deps: {

@@ -7,6 +7,7 @@ import {
   chatAttachmentKey,
   copyFromHand,
   copyFromHandTool,
+  makeParents,
   isChatAttachmentId,
   publishArtifact,
   publishArtifactTool,
@@ -891,12 +892,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
               return { bytes: new Uint8Array(NodeBuffer.Buffer.from(res.base64, "base64")) };
             },
             writeWorkspaceBytes: async (fullPath, bytes) => {
-              let dir = "/workspace";
-              const parts = fullPath.slice("/workspace/".length).split("/");
-              for (let i = 0; i < parts.length - 1; i++) {
-                dir += "/" + parts[i];
-                if (!(await branch.fs.stat(dir))) await branch.fs.mkdir(dir);
-              }
+              await makeParents(branch.fs, fullPath);
               await branch.fs.write(fullPath, bytes);
             },
           });
