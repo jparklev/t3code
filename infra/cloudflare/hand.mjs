@@ -229,6 +229,31 @@ class Socket extends WebSocket {
       type,
       (event) => {
         if (event.data === "ping") return void super.send("pong");
+        if (typeof event.data === "string" && event.data.startsWith("gate_run:")) {
+          void (async () => {
+            let id = "";
+            try {
+              const req = JSON.parse(event.data.slice("gate_run:".length));
+              id = String(req?.id ?? "");
+              const res = await workspace.run({
+                command: String(req?.command ?? ""),
+                timeout_ms: Math.min(Math.max(1000, Number(req?.timeout_ms) || 15_000), 30_000),
+              });
+              const output = [res.stdout, res.stderr].filter(Boolean).join("\n").slice(0, 4000);
+              super.send("gate_res:" + JSON.stringify({ id, exitCode: res.exit_code, output }));
+            } catch (error) {
+              super.send(
+                "gate_res:" +
+                  JSON.stringify({
+                    id,
+                    exitCode: 1,
+                    output: error instanceof Error ? error.message : String(error),
+                  }),
+              );
+            }
+          })();
+          return;
+        }
         if (typeof event.data === "string" && event.data.startsWith("read_bytes:")) {
           void (async () => {
             let id = "";

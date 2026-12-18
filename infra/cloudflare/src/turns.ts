@@ -16,6 +16,7 @@ import {
   EventId,
   MessageId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
   isListedThreadLineage,
@@ -1036,9 +1037,15 @@ const make = Effect.fn("Turns.make")(function* (
     changed,
     runGate: (projectId, script) =>
       Effect.promise(async () => {
-        if (script.trim() === "@board:fleet-feedback" && feedback) {
+        const trimmed = script.trim();
+        if (trimmed === "@board:fleet-feedback" && feedback) {
           const count = await feedback.readyCount();
           return { ok: count > 0, exitCode: count > 0 ? 0 : 1 };
+        }
+        const handGate = trimmed.match(/^@hand:([\w.-]+):([\s\S]+)$/);
+        if (handGate && env.HANDS) {
+          const [, handName, command] = handGate;
+          return env.HANDS.getByName(handName!).runGate(command!.trim());
         }
         return (await open(projectId)).runGate(script);
       }),
@@ -1064,6 +1071,7 @@ const make = Effect.fn("Turns.make")(function* (
         task.threadId
           ? undefined
           : threadCreated({ ...task, ...author, threadId, branch: null }, yield* DateTime.now),
+        true,
       );
       if (task.threadMode === "fresh_session") {
         storage.kv.delete("session:" + threadId);
@@ -1723,11 +1731,94 @@ const make = Effect.fn("Turns.make")(function* (
       }),
     );
   });
+  const watch = Effect.fn("Turns.watch")(function* (
+    id: string,
+    requestId: string,
+    rawInput: unknown,
+  ) {
+    const source = ThreadId.make(id);
+    const runId = RunId.make(requestId);
+    const thread = yield* projections.findThread(source);
+    const run = yield* projections.getRun(source, runId);
+    if (!thread || run?.status !== "running" || thread.lineage.relationshipToParent === "subagent")
+      return { error: "Inactive root turn." };
+    const input = (rawInput ?? {}) as Record<string, unknown>;
+    const action = typeof input.action === "string" ? input.action : "set";
+    const watchPrefix = `scheduled-task:watch:${source}:`;
+    if (action === "list") {
+      const watches = schedule
+        .list()
+        .filter((t) => t.id.startsWith(watchPrefix))
+        .map((t) => ({
+          id: t.id.slice(watchPrefix.length),
+          title: t.title,
+          enabled: t.enabled,
+          schedule: t.schedule,
+          gateScript: t.gateScript ?? null,
+          nextRunAt: t.nextRunAt,
+          lastRunStatus: t.lastRunStatus,
+        }));
+      return { ok: true, watches };
+    }
+    const key = typeof input.id === "string" ? input.id.trim() : "";
+    if (!/^[\w.-]{1,64}$/.test(key))
+      return { error: "id must be 1-64 letters, digits, dot, underscore, or dash." };
+    const taskId = ScheduledTaskId.make(watchPrefix + key);
+    if (action === "remove") {
+      return yield* serial(schedule.remove(taskId, true)).pipe(
+        Effect.as({ ok: true, id: key, removed: true }),
+        Effect.catch((e) => Effect.succeed({ error: typeof e === "string" ? e : String(e) })),
+      );
+    }
+    if (action !== "set") return { error: "Unknown action. Use set, remove, or list." };
+    const prompt = typeof input.prompt === "string" ? input.prompt.trim().slice(0, 8000) : "";
+    if (!prompt) return { error: "prompt is required." };
+    const runAt = typeof input.runAt === "string" && input.runAt.trim() ? input.runAt.trim() : null;
+    const everyMs = typeof input.everyMs === "number" ? Math.floor(input.everyMs) : null;
+    if (!runAt && (!everyMs || everyMs < 60_000))
+      return { error: "Provide everyMs (>= 60000) or runAt (ISO-8601)." };
+    const title =
+      typeof input.title === "string" && input.title.trim()
+        ? input.title.trim().slice(0, 120)
+        : `Watch ${key}`;
+    const gateScript =
+      typeof input.gateScript === "string" && input.gateScript.trim()
+        ? input.gateScript.trim().slice(0, 4000)
+        : undefined;
+    return yield* serial(
+      schedule.upsert({
+        id: taskId,
+        projectId: thread.projectId,
+        threadId: source,
+        threadMode: "continue",
+        title,
+        prompt,
+        enabled: true,
+        schedule: runAt ? { type: "once", runAt } : { type: "interval", everyMs: everyMs! },
+        workspaceStrategy: { type: "root" },
+        modelSelection: thread.modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+        ...(gateScript ? { gateScript } : {}),
+      }),
+    ).pipe(
+      Effect.map(({ task }) => ({
+        ok: true,
+        id: key,
+        nextRunAt: task.nextRunAt,
+        gateScript: task.gateScript ?? null,
+      })),
+      Effect.catch((e) => Effect.succeed({ error: typeof e === "string" ? e : String(e) })),
+    );
+  });
   return {
     peers,
     stop,
     delegate,
     conversation,
+    watch,
     serial,
     revision,
     details,

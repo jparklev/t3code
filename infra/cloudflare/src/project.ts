@@ -2,6 +2,7 @@ import * as NodeBuffer from "node:buffer";
 import { unpack } from "../cloud-test/commands.ts";
 import { checkoutStream, withOverlay } from "./checkout.ts";
 import { feedbackTool, fleetBoardTool, parseFeedbackInput } from "./feedback.ts";
+import { watchSetTool } from "./schedule.ts";
 import {
   copyFromHand,
   copyFromHandTool,
@@ -814,6 +815,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       ...(delegate ? [delegate.tool] : []),
       feedbackTool,
       fleetBoardTool,
+      watchSetTool,
       publishArtifactTool,
       ...(hands ? [copyFromHandTool] : []),
       ...projectTools,
@@ -850,6 +852,9 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           (name === "project_memory" &&
             ["list", "read"].includes(String((input as { action?: unknown } | null)?.action)));
         if (context.subagent && !subagentAllowed) return { error: "Root tools only." };
+        if (name === watchSetTool.name) {
+          return host.watch(job.threadId, job.requestId, input);
+        }
         if (native?.tools.some((t) => t.name === name)) return native.call(name);
         if (name === delegate?.tool.name) return delegate.host.call(name, input, signal, context);
         if (conversations.some((t) => t.name === name))

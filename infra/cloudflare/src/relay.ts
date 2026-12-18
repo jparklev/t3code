@@ -117,6 +117,10 @@ export class HandRelay extends DurableObject<unknown> {
     string,
     (res: { readonly base64?: string; readonly error?: string }) => void
   >();
+  private readonly gateRuns = new Map<
+    string,
+    (res: { readonly ok: boolean; readonly exitCode: number; readonly output: string }) => void
+  >();
   private readonly mux: FrameMux<PeerSocket>;
   private lastAliveAt = 0;
   private nextFileReadId = 0;
@@ -251,6 +255,40 @@ export class HandRelay extends DurableObject<unknown> {
     return alive;
   }
 
+  async runGate(
+    command: string,
+    timeoutMs = 15_000,
+  ): Promise<{ readonly ok: boolean; readonly exitCode: number; readonly output: string }> {
+    const hand = this.hand();
+    if (!hand) return { ok: false, exitCode: 1, output: "Hand is offline." };
+    const id = String(++this.nextFileReadId);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (res: {
+        readonly ok: boolean;
+        readonly exitCode: number;
+        readonly output: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.gateRuns.delete(id);
+        resolve(res);
+      };
+      // oxlint-disable-next-line effecttsgo/global-timers -- Bound hand gate execution RPC.
+      const timer = setTimeout(
+        () => finish({ ok: false, exitCode: 124, output: "Hand gate timed out." }),
+        timeoutMs + 2000,
+      );
+      this.gateRuns.set(id, finish);
+      try {
+        hand.send(`gate_run:${JSON.stringify({ id, command, timeout_ms: timeoutMs })}`);
+      } catch {
+        finish({ ok: false, exitCode: 1, output: "Failed to send gate command to hand." });
+      }
+    });
+  }
+
   async readBytes(
     path: string,
     timeoutMs = 15_000,
@@ -297,6 +335,10 @@ export class HandRelay extends DurableObject<unknown> {
       finish({ error: "Hand disconnected." });
     }
     this.fileReads.clear();
+    for (const finish of Array.from(this.gateRuns.values())) {
+      finish({ ok: false, exitCode: 1, output: "Hand disconnected." });
+    }
+    this.gateRuns.clear();
     for (const brain of this.openBrains()) {
       this.decoders.delete(brain);
       try {
@@ -367,6 +409,24 @@ export class HandRelay extends DurableObject<unknown> {
         this.probes.delete(ws);
         for (const done of waiters) done();
       }
+      return;
+    }
+    if (side === "hand" && typeof message === "string" && message.startsWith("gate_res:")) {
+      try {
+        const res = JSON.parse(message.slice("gate_res:".length)) as {
+          id?: unknown;
+          exitCode?: unknown;
+          output?: unknown;
+        };
+        if (typeof res.id === "string") {
+          const finish = this.gateRuns.get(res.id);
+          if (finish) {
+            const exitCode = typeof res.exitCode === "number" ? res.exitCode : 1;
+            const output = typeof res.output === "string" ? res.output : "";
+            finish({ ok: exitCode === 0, exitCode, output });
+          }
+        }
+      } catch {}
       return;
     }
     if (side === "hand" && typeof message === "string" && message.startsWith("read_bytes_res:")) {
@@ -537,6 +597,10 @@ export class HandRelay extends DurableObject<unknown> {
       finish({ error: "Hand disconnected." });
     }
     this.fileReads.clear();
+    for (const finish of Array.from(this.gateRuns.values())) {
+      finish({ ok: false, exitCode: 1, output: "Hand disconnected." });
+    }
+    this.gateRuns.clear();
     for (const brain of this.openBrains()) {
       try {
         brain.close(Remote.handLeft, "the hand disconnected");

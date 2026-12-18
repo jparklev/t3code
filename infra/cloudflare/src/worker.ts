@@ -353,6 +353,9 @@ export class Environment extends DurableObject<Env> {
   async fleetBoard(input: unknown, threadId?: string) {
     return this.feedback.boardAction(input, threadId);
   }
+  async watch(threadId: string, runId: string, input: unknown) {
+    return this.services.runPromise(Effect.flatMap(Turns, (t) => t.watch(threadId, runId, input)));
+  }
   async progress(threadId: string, runId: string, update: Progress) {
     await this.services.runPromise(
       Effect.flatMap(Turns, (t) => t.progress(threadId, runId, update)),

@@ -13,7 +13,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
-import { Board } from "nanocode-ts";
+import { Board, type Contracts } from "nanocode-ts";
 import { Sql } from "nanocode-ts/cloudflare";
 import boardModule from "nanocode-ts/nanocode_board.wasm";
 import { ProjectStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectStore.ts";
@@ -38,6 +38,45 @@ import {
 } from "../../../apps/server/src/scheduledTasks/webhookVerification.ts";
 import { reasoning } from "./models.ts";
 import { digest } from "./revisions.ts";
+
+export const watchSetTool: Contracts.HostTool = {
+  name: "watch_set",
+  effect: "idempotent",
+  description:
+    "Arm, update, list, or remove a persistent background watch bound to this thread so you can end your turn instead of polling in a loop. " +
+    "On each tick, gateScript runs at 0 LLM tokens (in project WASM, '@board:fleet-feedback', or '@hand:<name>:<shell cmd>'). " +
+    "Non-zero exit skips the wake; exit 0 wakes this thread with stdout appended to prompt. Remove the watch once handled.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      action: { type: "string", enum: ["set", "remove", "list"], description: "Default 'set'." },
+      id: {
+        type: "string",
+        description: "Short key unique within this thread (1-64 chars: letters, digits, ., _, -).",
+      },
+      everyMs: {
+        type: "integer",
+        minimum: 60000,
+        description: "Interval in ms (min 60000, e.g. 120000 for 2m). Use instead of runAt.",
+      },
+      runAt: {
+        type: "string",
+        description: "ISO-8601 timestamp for a one-shot wake instead of an interval.",
+      },
+      gateScript: {
+        type: "string",
+        description:
+          "Optional 0-token gate: WASM shell, '@board:fleet-feedback', or '@hand:<name>:<cmd>'. Exit 0 wakes this thread with stdout.",
+      },
+      prompt: {
+        type: "string",
+        description: "Wake message sent to this thread when the watch fires (required for set).",
+      },
+      title: { type: "string", description: "Optional short title (default: 'Watch <id>')." },
+    },
+  },
+};
 
 const prefix = "scheduled-task:";
 const maxInterval = 366 * 24 * 60 * 60 * 1000;
@@ -77,7 +116,7 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     runGate: (
       projectId: string,
       script: string,
-    ) => Effect.Effect<{ ok: boolean; exitCode: number }>;
+    ) => Effect.Effect<{ ok: boolean; exitCode: number; output?: string }>;
   },
 ) {
   const sql = yield* SqlClient.SqlClient;
@@ -256,9 +295,14 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     return { task };
   });
 
-  const remove = Effect.fn("Schedule.remove")(function* (id: ScheduledTaskId) {
-    if (find(id)?.lastRunStatus === "running")
+  const remove = Effect.fn("Schedule.remove")(function* (
+    id: ScheduledTaskId,
+    allowRunning = false,
+  ) {
+    if (!allowRunning && find(id)?.lastRunStatus === "running")
       return yield* Effect.fail("Wait for the active run before deleting this task.");
+    const active = kv.get<{ boardTaskId: string; claim: string }>("schedule-board:" + id);
+    if (active) yield* finishBoard(active.boardTaskId, active.claim, { done: "removed" });
     for (const p of [prefix, "webhook-token:", "webhook-secret:", "schedule-board:"])
       kv.delete(p + id);
     yield* rearm;
@@ -308,6 +352,7 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
       return claimed.ok ? claimed.claim : undefined;
     });
 
+    let gateOutput: string | undefined;
     if (task.gateScript) {
       const gate = yield* turns.runGate(task.projectId, task.gateScript);
       if (!gate.ok) {
@@ -316,10 +361,13 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
         yield* turns.changed;
         return { task: saved };
       }
+      gateOutput = gate.output?.trim() || undefined;
     }
 
+    const basePrompt = override?.prompt ?? task.prompt;
+    const prompt = gateOutput ? `${basePrompt}\n\nGate output:\n${gateOutput}` : basePrompt;
     if (claim) kv.put("schedule-board:" + task.id, { boardTaskId, claim });
-    const saved = yield* turns.start(task, override?.prompt).pipe(
+    const saved = yield* turns.start(task, prompt).pipe(
       Effect.map((threadId) =>
         put({
           ...attempt,

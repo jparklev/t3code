@@ -25,6 +25,7 @@ import {
   EnvironmentId,
   MessageId,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
   RunId,
   type OrchestrationV2Command,
@@ -2369,5 +2370,201 @@ it.live("supports inline composer context chips and assistant citations", () =>
     const read2 = JSON.stringify(JSON.parse((yield* Queue.take(turnRequests)).frame).input.at(-1));
     NodeAssert.ok(read2.includes("call_ctx_2"), read2);
     NodeAssert.ok(!read2.includes("unavailable in this project"), read2);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("supports watch_set with @hand gate, stdout wake, and self-removal", () =>
+  Effect.gen(function* () {
+    const turnRequests = yield* Queue.unbounded<{ socket: WebSocket; frame: string }>();
+    const relay = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocketServer>((resolve) => {
+            const server: WebSocketServer = new WebSocketServer(
+              { port: 0, host: "127.0.0.1" },
+              () => resolve(server),
+            );
+            server.on("connection", (socket: WebSocket) =>
+              socket.on("message", (data: WebSocket.RawData) => {
+                const frame = data.toString();
+                const parsed = JSON.parse(frame) as { model?: string; tools?: unknown[] };
+                if (parsed.model === "gpt-6-luna" && parsed.tools?.length === 0) {
+                  for (const event of [
+                    { type: "response.output_text.delta", delta: "Watch test" },
+                    { type: "response.completed", response: { id: "resp_title", output: [] } },
+                  ])
+                    socket.send(JSON.stringify(event));
+                  return;
+                }
+                Queue.offerUnsafe(turnRequests, { socket, frame });
+                const item = frame.includes("call_watch_rm")
+                  ? {
+                      type: "message",
+                      id: "msg_w2",
+                      role: "assistant",
+                      status: "completed",
+                      content: [{ type: "output_text", text: "removed watch", annotations: [] }],
+                    }
+                  : frame.includes("PR #32 checks done")
+                    ? {
+                        type: "function_call",
+                        id: "fc_watch_rm",
+                        call_id: "call_watch_rm",
+                        name: "watch_set",
+                        status: "completed",
+                        arguments: JSON.stringify({ action: "remove", id: "pr-32" }),
+                      }
+                    : frame.includes("call_watch_set")
+                      ? {
+                          type: "message",
+                          id: "msg_w1",
+                          role: "assistant",
+                          status: "completed",
+                          content: [{ type: "output_text", text: "watch armed", annotations: [] }],
+                        }
+                      : {
+                          type: "function_call",
+                          id: "fc_watch_set",
+                          call_id: "call_watch_set",
+                          name: "watch_set",
+                          status: "completed",
+                          arguments: JSON.stringify({
+                            action: "set",
+                            id: "pr-32",
+                            everyMs: 60_000,
+                            gateScript: "@hand:gate-hand:test -f ready.txt && cat ready.txt",
+                            prompt: "PR #32 checks done",
+                          }),
+                        };
+                for (const event of [
+                  { type: "response.created", response: { id: "resp_watch" } },
+                  { type: "response.output_item.done", output_index: 0, item },
+                  { type: "response.completed", response: { id: "resp_watch", output: [] } },
+                ])
+                  socket.send(JSON.stringify(event));
+              }),
+            );
+          }),
+      ),
+      (server) =>
+        Effect.sync(() => {
+          for (const client of server.clients) client.terminate();
+          server.close();
+        }),
+    );
+    const address = relay.address();
+    NodeAssert.ok(address && typeof address === "object");
+    const { start, token } = yield* prepare({
+      CODEX_RELAY_PORT: String(address.port),
+      CODEX_RELAY_TOKEN: "test",
+    });
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+    const { projectId } = yield* client["projects.ensureScratch"]({});
+
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const handle = yield* spawner.spawn(
+      ChildProcess.make(
+        process.execPath,
+        [
+          path.join(import.meta.dirname, "hand.mjs"),
+          `http://127.0.0.1:${worker.port}`,
+          "gate-hand",
+        ],
+        {
+          env: {
+            ...process.env,
+            T3CODE_HAND_TOKEN: token,
+            T3CODE_HAND_SANDBOX: "none",
+            T3CODE_HAND_ROOTS: root,
+            T3CODE_HAND_CWD: root,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      ),
+    );
+    yield* handle.stdout.pipe(
+      Stream.decodeText(),
+      Stream.takeUntil((chunk) => chunk.includes("attached")),
+      Stream.runDrain,
+      Effect.timeout("15 seconds"),
+    );
+
+    const threadId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.create",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      projectId,
+      title: "Watch PR 32",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+      initialMessage: {
+        messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+        text: "Watch PR #32 until checks finish.",
+        attachments: [],
+      },
+    });
+    yield* Queue.take(turnRequests);
+    const setOut = JSON.parse(
+      JSON.parse((yield* Queue.take(turnRequests)).frame).input.at(-1).output,
+    ) as { ok?: boolean; id?: string };
+    NodeAssert.equal(setOut.ok, true);
+    NodeAssert.equal(setOut.id, "pr-32");
+
+    const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
+    const waitIdle = (expectedRuns: number) =>
+      Effect.gen(function* () {
+        for (;;) {
+          const updates = yield* pull;
+          if (
+            updates.some(
+              (u) =>
+                u.kind === "snapshot" &&
+                u.projection.runs.length === expectedRuns &&
+                u.projection.runs.every((r) => r.status === "completed"),
+            )
+          )
+            return;
+        }
+      });
+    yield* waitIdle(1);
+
+    const watchTaskId = ScheduledTaskId.make(`scheduled-task:watch:${threadId}:pr-32`);
+    // Gate fails before ready.txt exists -> skips wake (still 1 run, 0 LLM calls).
+    const skipped = yield* client["scheduledTasks.runNow"]({ id: watchTaskId });
+    NodeAssert.equal(skipped.task.lastRunStatus, "succeeded");
+    const afterSkip = yield* client["orchestration.getThreadProjection"]({ threadId });
+    NodeAssert.equal(afterSkip.runs.length, 1);
+
+    // Create ready.txt -> gate passes and wakes the thread with gate stdout.
+    yield* fs.writeFileString(path.join(root, "ready.txt"), "all 42 checks passed\n");
+    yield* client["scheduledTasks.runNow"]({ id: watchTaskId });
+
+    const wakeReq = yield* Queue.take(turnRequests);
+    NodeAssert.ok(wakeReq.frame.includes("PR #32 checks done"), wakeReq.frame);
+    NodeAssert.ok(wakeReq.frame.includes("all 42 checks passed"), wakeReq.frame);
+    const rmOut = JSON.parse(
+      JSON.parse((yield* Queue.take(turnRequests)).frame).input.at(-1).output,
+    ) as { ok?: boolean; removed?: boolean };
+    NodeAssert.equal(rmOut.ok, true);
+    NodeAssert.equal(rmOut.removed, true);
+    yield* waitIdle(2);
+
+    const finalSnap = yield* client["scheduledTasks.subscribe"]({}).pipe(Stream.runHead);
+    const tasks = Option.isSome(finalSnap) ? finalSnap.value.tasks : [];
+    NodeAssert.ok(
+      !tasks.some((t) => t.id === watchTaskId),
+      `expected watch to be removed, got: ${JSON.stringify(tasks)}`,
+    );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
