@@ -1,4 +1,4 @@
-import { directory, linked, threadInput, signatureOf, isPost } from "./threads.ts";
+import { directory, linked, threadInput, signatureOf, isPost, sameThread } from "./threads.ts";
 import { threadShares } from "./resources.ts";
 import { proposalEvents } from "./proposal.ts";
 import { childEvents, childTask, type Peers } from "./peers.ts";
@@ -1329,11 +1329,17 @@ const make = Effect.fn("Turns.make")(function* (
     const local = environmentId === cloud.environmentId;
     const sender = { environmentId: cloud.environmentId, threadId: source, title: thread.title };
     const denied = "Thread unavailable in this project.";
+    const message = yield* projections.getRunMessage(source, runId);
+    // A thread the user attached to this turn's message is granted like one this project linked.
+    const attached =
+      "threadId" in input
+        ? message?.context?.records.find((r) => "threadId" in r && sameThread(r, input))
+        : undefined;
     if ("threadId" in input) {
       if (input.threadId === source) return yield* Effect.fail("Choose another thread.");
       const target = local ? yield* projections.findThread(input.threadId) : null;
-      const own = local ? target?.projectId === projectId : !!dir.remote(input);
-      if (!own && !dir.shared(input)) return yield* Effect.fail(denied);
+      const own = local ? target?.projectId === projectId : !!(dir.remote(input) ?? attached);
+      if (!own && !attached && !dir.shared(input)) return yield* Effect.fail(denied);
       if (
         local &&
         (!target ||
@@ -1354,7 +1360,6 @@ const make = Effect.fn("Turns.make")(function* (
       if (!own || (target && !cloudTargetFor(target.modelSelection.model)))
         return yield* Effect.fail("Send only to supported project threads.");
     }
-    const message = yield* projections.getRunMessage(source, runId);
     if (message?.createdBy !== "user")
       return yield* Effect.fail("Agent messages cannot start further turns.");
     const { kv, sql } = storage;
@@ -1390,7 +1395,7 @@ const make = Effect.fn("Turns.make")(function* (
       const ref = {
         environmentId,
         threadId: result.threadId,
-        title: "title" in input ? input.title : dir.remote(input)!.title,
+        title: "title" in input ? input.title : (dir.remote(input)?.title ?? attached!.label),
       };
       dir.remember(ref);
       return { ...linked(ref), runId: result.runId };

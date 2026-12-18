@@ -2239,19 +2239,26 @@ it.live("supports inline composer context chips and assistant citations", () =>
                   return;
                 }
                 Queue.offerUnsafe(turnRequests, { socket, frame });
-                for (const event of [
-                  { type: "response.created", response: { id: "resp_ctx" } },
-                  {
-                    type: "response.output_item.done",
-                    output_index: 0,
-                    item: {
+                // First ask to read the attached thread, then answer.
+                const item = frame.includes("call_ctx")
+                  ? {
                       type: "message",
                       id: "msg_ctx",
                       role: "assistant",
                       status: "completed",
                       content: [{ type: "output_text", text: "seen", annotations: [] }],
-                    },
-                  },
+                    }
+                  : {
+                      type: "function_call",
+                      id: "fc_ctx",
+                      call_id: "call_ctx",
+                      name: "t3_thread_read",
+                      status: "completed",
+                      arguments: JSON.stringify({ environmentId: "lab-1", threadId: refThreadId }),
+                    };
+                for (const event of [
+                  { type: "response.created", response: { id: "resp_ctx" } },
+                  { type: "response.output_item.done", output_index: 0, item },
                   { type: "response.completed", response: { id: "resp_ctx", output: [] } },
                 ])
                   socket.send(JSON.stringify(event));
@@ -2323,6 +2330,10 @@ it.live("supports inline composer context chips and assistant citations", () =>
       "expected expanded <assistant_citations> block",
     );
     NodeAssert.ok(req.frame.includes("check with trading"), "expected citation comment in prompt");
+    // The attached lab-1 thread passes the project grant; only the missing machine link stops it.
+    const read = JSON.stringify(JSON.parse((yield* Queue.take(turnRequests)).frame).input.at(-1));
+    NodeAssert.ok(read.includes("call_ctx"), read);
+    NodeAssert.ok(!read.includes("unavailable in this project"), read);
 
     const projection = yield* client["orchestration.getThreadProjection"]({ threadId });
     const userMsg = projection.messages.find((m) => m.role === "user");
