@@ -45,7 +45,8 @@ export const watchSetTool: Contracts.HostTool = {
   description:
     "Arm, update, list, or remove a persistent background watch bound to this thread so you can end your turn instead of polling in a loop. " +
     "On each tick, gateScript runs at 0 LLM tokens (in project WASM, '@board:fleet-feedback', or '@hand:<name>:<shell cmd>'). " +
-    "Non-zero exit skips the wake; exit 0 wakes this thread with stdout appended to prompt. Remove the watch once handled.",
+    "Non-zero exit skips the wake; exit 0 wakes this thread with stdout appended to prompt. " +
+    "Watches wait while a turn runs in this project, so a past nextRunAt and lastRunStatus 'never' mean the first check runs after this turn ends. Remove the watch once handled.",
   parameters: {
     type: "object",
     additionalProperties: false,
