@@ -21,6 +21,7 @@ import {
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
   CommandId,
+  ComposerContextId,
   EnvironmentId,
   MessageId,
   ProviderInstanceId,
@@ -2211,5 +2212,121 @@ it.live("generates thread titles with Luna and supports rename and regenerate", 
     const regenReq = yield* Queue.take(titleRequests);
     sendTitle(regenReq.socket, "Xerx AMM gas comparison");
     yield* waitForTitle("Xerx AMM gas comparison");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("supports inline composer context chips and assistant citations", () =>
+  Effect.gen(function* () {
+    const turnRequests = yield* Queue.unbounded<{ socket: WebSocket; frame: string }>();
+    const relay = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocketServer>((resolve) => {
+            const server: WebSocketServer = new WebSocketServer(
+              { port: 0, host: "127.0.0.1" },
+              () => resolve(server),
+            );
+            server.on("connection", (socket) =>
+              socket.on("message", (data) => {
+                const frame = data.toString();
+                const parsed = JSON.parse(frame) as { model?: string; tools?: unknown[] };
+                if (parsed.model === "gpt-6-luna" && parsed.tools?.length === 0) {
+                  for (const event of [
+                    { type: "response.output_text.delta", delta: "Context check" },
+                    { type: "response.completed", response: { id: "resp_title", output: [] } },
+                  ])
+                    socket.send(JSON.stringify(event));
+                  return;
+                }
+                Queue.offerUnsafe(turnRequests, { socket, frame });
+                for (const event of [
+                  { type: "response.created", response: { id: "resp_ctx" } },
+                  {
+                    type: "response.output_item.done",
+                    output_index: 0,
+                    item: {
+                      type: "message",
+                      id: "msg_ctx",
+                      role: "assistant",
+                      status: "completed",
+                      content: [{ type: "output_text", text: "seen", annotations: [] }],
+                    },
+                  },
+                  { type: "response.completed", response: { id: "resp_ctx", output: [] } },
+                ])
+                  socket.send(JSON.stringify(event));
+              }),
+            );
+          }),
+      ),
+      (server) =>
+        Effect.sync(() => {
+          for (const client of server.clients) client.terminate();
+          server.close();
+        }),
+    );
+    const address = relay.address();
+    NodeAssert.ok(address && typeof address === "object");
+    const { start, token } = yield* prepare({
+      CODEX_RELAY_PORT: String(address.port),
+      CODEX_RELAY_TOKEN: "test",
+    });
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+    const { projectId } = yield* client["projects.ensureScratch"]({});
+    const threadId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    const refThreadId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    const contextId = ComposerContextId.make("thread_trading");
+    const citationHref =
+      "t3-citation://v1/cloudflare/t-1/m-1?text=six+quantlang+items&start=0&end=19&prefix=&suffix=&comment=check+with+trading";
+    const context = {
+      version: 1 as const,
+      records: [
+        {
+          version: 1 as const,
+          kind: "thread" as const,
+          contextId,
+          label: "Review Lab-1 Trading Setup",
+          environmentId: EnvironmentId.make("lab-1"),
+          threadId: refThreadId,
+          title: "Review Lab-1 Trading Setup",
+        },
+      ],
+    };
+
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.create",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      projectId,
+      title: "Context chip test",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+      initialMessage: {
+        messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+        text: `[Assistant quote](${citationHref}) run by [Review Lab-1 Trading Setup](t3-context://v1/thread/${contextId})`,
+        attachments: [],
+        context,
+      },
+    });
+
+    const req = yield* Queue.take(turnRequests);
+    NodeAssert.ok(req.frame.includes("<t3_context"), "expected expanded <t3_context> block");
+    NodeAssert.ok(req.frame.includes(refThreadId), "expected referenced threadId in prompt");
+    NodeAssert.ok(
+      req.frame.includes("<assistant_citations>"),
+      "expected expanded <assistant_citations> block",
+    );
+    NodeAssert.ok(req.frame.includes("check with trading"), "expected citation comment in prompt");
+
+    const projection = yield* client["orchestration.getThreadProjection"]({ threadId });
+    const userMsg = projection.messages.find((m) => m.role === "user");
+    NodeAssert.equal(userMsg?.context?.records.length, 1);
+    NodeAssert.equal(userMsg?.context?.records[0]?.contextId, contextId);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

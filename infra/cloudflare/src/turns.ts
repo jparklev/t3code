@@ -384,13 +384,25 @@ function providerEvents(
   ];
 }
 
+async function expandMessagePrompt(text: string, context?: Dispatch["context"]): Promise<string> {
+  if (
+    !context?.records.length &&
+    !text.includes("t3-context://") &&
+    !text.includes("t3-citation://")
+  )
+    return text;
+  const { projectComposerContextForProvider } =
+    await import("../../../packages/shared/src/composerContextReferences.ts");
+  return projectComposerContextForProvider({ text, records: context?.records ?? [] });
+}
+
 function messageEvents(
   run: OrchestrationV2Run,
   text: string,
   at: DateTime.Utc,
   input?: Pick<
     Dispatch,
-    "messageId" | "createdBy" | "creationSource" | "scheduledTaskId" | "senderThreadId"
+    "messageId" | "createdBy" | "creationSource" | "scheduledTaskId" | "senderThreadId" | "context"
   >,
   reply: {
     messageId?: MessageId;
@@ -413,6 +425,7 @@ function messageEvents(
         ...(input.scheduledTaskId ? { scheduledTaskId: input.scheduledTaskId } : {}),
       }
     : { createdBy: "agent" as const, creationSource: "provider" as const };
+  const context = input?.context ? { context: input.context } : {};
   const message = { threadId, runId, nodeId: null, text, updatedAt: at };
   const event = { threadId, occurredAt: at };
   return [
@@ -423,6 +436,7 @@ function messageEvents(
       payload: {
         ...message,
         ...author,
+        ...context,
         id: messageId,
         role: input ? "user" : "assistant",
         attachments: [],
@@ -453,6 +467,7 @@ function messageEvents(
               inputIntent,
               attachments: [],
               ...author,
+              ...context,
             }
           : { type: "assistant_message" as const, streaming, ...(phase ? { phase } : {}) }),
       },
@@ -674,7 +689,6 @@ const make = Effect.fn("Turns.make")(function* (
       !cmd.text.trim() ||
       (!internal && (cmd.createdBy !== "user" || cmd.senderThreadId)) ||
       cmd.freshContext ||
-      cmd.context ||
       cmd.outputSchema ||
       cmd.guestMessageId ||
       cmd.notification ||
@@ -726,8 +740,9 @@ const make = Effect.fn("Turns.make")(function* (
         effects: [],
         events: messageEvents(activeRun, cmd.text, now, cmd, { inputIntent: "steer" }),
       });
+      const steerText = yield* Effect.promise(() => expandMessagePrompt(cmd.text, cmd.context));
       yield* Effect.promise(() =>
-        threadObject(env, threadId).steer(activeRun.id, cmd.messageId, cmd.text),
+        threadObject(env, threadId).steer(activeRun.id, cmd.messageId, steerText),
       ).pipe(Effect.ignore);
       yield* changed;
       return { sequence: receipt.resultSequence };
@@ -928,6 +943,7 @@ const make = Effect.fn("Turns.make")(function* (
       const selection = cmd.modelSelection ?? target.modelSelection;
       if (!supported(instances, { ...thread, modelSelection: selection }))
         return yield* Effect.fail("Select an available model in full-access, default mode.");
+      const editedContext = cmd.context ?? msg.context;
       events.push(
         ...messageEvents(
           target,
@@ -937,6 +953,7 @@ const make = Effect.fn("Turns.make")(function* (
             messageId: msg.id,
             createdBy: msg.createdBy,
             creationSource: msg.creationSource,
+            ...(editedContext ? { context: editedContext } : {}),
           },
           { startedAt: msg.createdAt, inputIntent: "queued_turn" },
         ),
@@ -972,11 +989,20 @@ const make = Effect.fn("Turns.make")(function* (
             activeRun,
             msg.text,
             now,
-            { messageId: steerId, createdBy: msg.createdBy, creationSource: msg.creationSource },
+            {
+              messageId: steerId,
+              createdBy: msg.createdBy,
+              creationSource: msg.creationSource,
+              ...(msg.context ? { context: msg.context } : {}),
+            },
             { inputIntent: "promoted_queued_to_steer" },
           ),
         );
-        steerTarget = { runId: activeRun.id, messageId: steerId, text: msg.text };
+        steerTarget = {
+          runId: activeRun.id,
+          messageId: steerId,
+          text: yield* Effect.promise(() => expandMessagePrompt(msg.text, msg.context)),
+        };
       } else {
         events.push(
           ...(yield* promoteQueuedEvents(threadId, now, { unhold: true, runId: queued.id })),
@@ -1082,7 +1108,10 @@ const make = Effect.fn("Turns.make")(function* (
             ...(current || legacy ? { handoff: runId } : {}),
           };
     storage.kv.put(slot, session);
-    let prompt = withMessageSenderNote(message, message.text);
+    let prompt = withMessageSenderNote(
+      message,
+      yield* Effect.promise(() => expandMessagePrompt(message.text, message.context)),
+    );
     if (session.handoff === runId) {
       const { projection } = yield* projections.getThreadSnapshot(threadId);
       const completed = new Set(
@@ -1093,7 +1122,11 @@ const make = Effect.fn("Turns.make")(function* (
       let history = "";
       for (const m of projection.messages.toReversed()) {
         if (!m.runId || !completed.has(m.runId)) continue;
-        const line = m.role + ": " + m.text + "\n";
+        const body =
+          m.role === "user"
+            ? yield* Effect.promise(() => expandMessagePrompt(m.text, m.context))
+            : m.text;
+        const line = m.role + ": " + body + "\n";
         if (line.length + history.length > 32000) break;
         history = line + history;
       }
