@@ -192,6 +192,13 @@ export const git = Effect.fn("checkChanged.git")(function* (
     }),
   );
 });
+// CI's Lint job checks the GT catalogs, which gt generates from these apps and the packages they
+// depend on. The cloudflare-do fork keeps upstream's catalogs: regenerating them would rewrite every
+// locale and conflict with each upstream merge.
+export const checksCatalogs = (branch: string, affected: ReadonlyArray<string>) =>
+  branch !== "cloudflare-do" &&
+  ["@t3tools/desktop", "@t3tools/mobile", "@t3tools/web"].some((app) => affected.includes(app));
+
 export const gitLines = (cwd: string, args: ReadonlyArray<string>) =>
   git(cwd, args).pipe(Effect.map((stdout) => stdout.toString().split("\n").filter(Boolean)));
 
@@ -634,10 +641,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     "packages/issue-tracker-linear",
     "packages/source-control-github",
   ].filter((dir) => files.some((file) => file.startsWith(`${dir}/`)));
-  // CI's Lint job checks the GT catalogs, which gt generates from these apps and the
-  // packages they depend on.
-  const runI18n = ["@t3tools/desktop", "@t3tools/mobile", "@t3tools/web"].some((app) =>
-    affected.includes(app),
+  const runI18n = checksCatalogs(
+    (yield* git(root, ["branch", "--show-current"])).toString().trim(),
+    affected,
   );
   // The affected packages include dependents, so a change is checked against its callers too.
   // A change that affects every package checks the whole workspace, root files included.

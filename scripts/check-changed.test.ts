@@ -12,6 +12,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import {
   changedInputCategories,
+  checksCatalogs,
   compactStepOutput,
   runSteps,
   type InputCategoryDigests,
@@ -81,6 +82,12 @@ describe("check:changed", () => {
         assert.strictEqual(maxSerial, 1);
       }),
   );
+
+  it("checks GT catalogs for app changes except on the cloudflare-do fork", () => {
+    assert.isTrue(checksCatalogs("main", ["@t3tools/web"]));
+    assert.isFalse(checksCatalogs("main", ["@t3tools/server"]));
+    assert.isFalse(checksCatalogs("cloudflare-do", ["@t3tools/web"]));
+  });
 
   it("opens the built desktop app only for startup, settlement, and sidebar changes", () => {
     const packages = readWorkspace();
