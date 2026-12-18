@@ -11,6 +11,7 @@ import nanocode from "nanocode-ts/nanocode_wasm.wasm";
 
 const anthropic = "https://api.anthropic.com/v1/messages";
 const api = "https://api.openai.com/v1";
+const codexApi = "https://chatgpt.com/backend-api/codex/";
 const geminiApi = "https://generativelanguage.googleapis.com";
 const antigravityApi = "https://daily-cloudcode-pa.googleapis.com";
 
@@ -23,6 +24,7 @@ export type Inference =
   | {
       loader: LoaderCells.Env["LOADER"];
       connect: () => Promise<Response>;
+      dispatch?: PlanDispatch;
     }
   | { key: string }
   | { opus: string; signal?: AbortSignal; loader?: LoaderCells.Env["LOADER"] }
@@ -145,7 +147,18 @@ function transport(auth: Inference, stop?: AbortSignal): Contracts.RuntimeOption
       },
     };
   return {
-    async dispatch() {
+    dispatch(request, signal) {
+      if ("dispatch" in auth && auth.dispatch) {
+        if (!request.endpoint.startsWith(codexApi)) throw new Error("Unexpected model endpoint");
+        return auth.dispatch(
+          {
+            endpoint: request.endpoint,
+            headers: request.headers,
+            body: request.body as Uint8Array,
+          },
+          combineSignal(stop, signal),
+        );
+      }
       throw new Error("Codex requires the model socket.");
     },
     socket: {

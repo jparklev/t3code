@@ -60,7 +60,11 @@ export type Answer = { ok: boolean; text: string; conflict?: Edit[] };
 // Inference by T3 provider instance. Each configured credential enables one.
 export function inference(env: Env): Record<string, Inference> {
   const codex = env.T3_ADMIN
-    ? { loader: (env as Hosted).LOADER, connect: codexSocket(env as Hosted) }
+    ? {
+        loader: (env as Hosted).LOADER,
+        connect: codexSocket(env as Hosted),
+        dispatch: planModel(env as Hosted, "codex"),
+      }
     : env.CODEX_RELAY_PORT && env.CODEX_RELAY_TOKEN
       ? { port: Number(env.CODEX_RELAY_PORT), token: env.CODEX_RELAY_TOKEN }
       : env.OPENAI_API_KEY

@@ -50,7 +50,7 @@ export function codexSocket(env: Hosted) {
     );
 }
 
-export function planModel(env: Hosted, provider: "antigravity" | "claude") {
+export function planModel(env: Hosted, provider: "antigravity" | "claude" | "codex") {
   const binding = gateway(env);
   return (
     request: { endpoint: string; headers: [string, string][]; body: Uint8Array },

@@ -5,11 +5,9 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeUtil from "node:util";
 import { Hand, Remote } from "nanocode-ts";
 import WebSocket from "ws";
 
-const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 const maxFrameBytes = 4 * 1024 * 1024;
 const home = NodeOS.homedir();
 const tokenFile = NodePath.join(home, ".config/t3-cloudflare/machine");
@@ -179,27 +177,98 @@ const workspace = {
       : useSeatbelt
         ? ["sandbox-exec", ["-p", seatbeltProfile(), "bash", "-c", request.command]]
         : ["bash", ["-c", request.command]];
-    try {
-      const { stdout, stderr } = await execFile(bin, args, {
+    return new Promise((resolve) => {
+      const child = NodeChildProcess.spawn(bin, args, {
         cwd: workdir,
         env: { ...safeBaseEnv, ...request.env },
-        timeout,
-        maxBuffer: 256 * 1024,
-        signal,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
       });
-      return { stdout, stderr, exit_code: 0, truncated: false };
-    } catch (error) {
-      const code = typeof error?.code === "number" ? error.code : 1;
-      const truncated = Boolean(
-        error?.killed || error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
-      );
-      return {
-        stdout: error?.stdout ?? "",
-        stderr: error?.stderr ?? error?.message ?? "Command failed.",
-        exit_code: code,
-        truncated,
+      const maxBytes = 256 * 1024;
+      let stdout = "";
+      let stderr = "";
+      let outBytes = 0;
+      let errBytes = 0;
+      let truncated = false;
+      let timedOut = false;
+      let aborted = false;
+      let forceKill;
+      const killGroup = (sig) => {
+        if (!child.pid) return;
+        try {
+          process.kill(-child.pid, sig);
+        } catch {
+          try {
+            child.kill(sig);
+          } catch {}
+        }
       };
-    }
+      const terminate = () => {
+        killGroup("SIGTERM");
+        forceKill = setTimeout(() => killGroup("SIGKILL"), 3000);
+        forceKill.unref?.();
+      };
+      const onChunk = (isErr) => (chunk) => {
+        const used = isErr ? errBytes : outBytes;
+        const left = maxBytes - used;
+        if (left <= 0) {
+          truncated = true;
+          return;
+        }
+        const slice = chunk.byteLength > left ? chunk.subarray(0, left) : chunk;
+        if (slice.byteLength < chunk.byteLength) truncated = true;
+        const text = slice.toString("utf8");
+        if (isErr) {
+          errBytes += slice.byteLength;
+          stderr += text;
+        } else {
+          outBytes += slice.byteLength;
+          stdout += text;
+        }
+      };
+      child.stdout?.on("data", onChunk(false));
+      child.stderr?.on("data", onChunk(true));
+      const timer = setTimeout(() => {
+        timedOut = true;
+        terminate();
+      }, timeout);
+      const onAbort = () => {
+        aborted = true;
+        terminate();
+      };
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+      let settled = false;
+      const finish = (code, errMsg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (forceKill) clearTimeout(forceKill);
+        signal?.removeEventListener("abort", onAbort);
+        if (timedOut) {
+          const note = `Command timed out after ${timeout}ms (process group terminated).`;
+          resolve({
+            stdout,
+            stderr: stderr ? `${stderr}\n${note}` : note,
+            exit_code: 124,
+            truncated,
+          });
+          return;
+        }
+        if (aborted) {
+          resolve({ stdout, stderr: stderr || "Command aborted.", exit_code: 130, truncated });
+          return;
+        }
+        resolve({
+          stdout,
+          stderr: errMsg ? (stderr ? `${stderr}\n${errMsg}` : errMsg) : stderr,
+          exit_code: typeof code === "number" ? code : 1,
+          truncated,
+        });
+      };
+      child.once("error", (err) => finish(1, err?.message ?? "Command failed."));
+      child.once("close", (code) => finish(code));
+    });
   },
 };
 

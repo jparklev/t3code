@@ -29,7 +29,7 @@ export const feedbackTool: Contracts.HostTool = {
   name: "submit_feedback",
   effect: "external",
   description:
-    "Report a bug, rough edge, slow path, workaround, or concrete improvement for the T3 Cloudflare / Nanocode setup—even when your task succeeds. Set kind to 'improvement', 'kink', or 'bug'. Reports post to the Cloudflare fleet-feedback Board for triage and fixing. Never include secrets.",
+    "Report a bug, rough edge, slow path, or improvement for the shared T3 / Nanocode / Hand setup (not project bugs, repo tests, or research data quirks). Set kind to 'improvement', 'kink', or 'bug'. Reports post to the Cloudflare fleet-feedback Board for triage. Never include secrets.",
   parameters: {
     type: "object",
     properties: {
