@@ -2239,19 +2239,21 @@ it.live("supports inline composer context chips and assistant citations", () =>
                   return;
                 }
                 Queue.offerUnsafe(turnRequests, { socket, frame });
-                // First ask to read the attached thread, then answer.
-                const item = frame.includes("call_ctx")
+                // Turn 1 calls call_ctx; turn 2 (follow-up without chip) calls call_ctx_2.
+                const followUp = frame.includes("Yes, do this");
+                const callId = followUp ? "call_ctx_2" : "call_ctx";
+                const item = frame.includes(callId)
                   ? {
                       type: "message",
-                      id: "msg_ctx",
+                      id: followUp ? "msg_ctx_2" : "msg_ctx",
                       role: "assistant",
                       status: "completed",
                       content: [{ type: "output_text", text: "seen", annotations: [] }],
                     }
                   : {
                       type: "function_call",
-                      id: "fc_ctx",
-                      call_id: "call_ctx",
+                      id: followUp ? "fc_ctx_2" : "fc_ctx",
+                      call_id: callId,
                       name: "t3_thread_read",
                       status: "completed",
                       arguments: JSON.stringify({ environmentId: "lab-1", threadId: refThreadId }),
@@ -2339,5 +2341,33 @@ it.live("supports inline composer context chips and assistant citations", () =>
     const userMsg = projection.messages.find((m) => m.role === "user");
     NodeAssert.equal(userMsg?.context?.records.length, 1);
     NodeAssert.equal(userMsg?.context?.records[0]?.contextId, contextId);
+
+    // Wait for turn 1 to settle, then follow up without re-attaching the chip.
+    const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
+    for (;;) {
+      const updates = yield* pull;
+      if (
+        updates.some(
+          (u) => u.kind === "snapshot" && u.projection.runs.every((r) => r.status === "completed"),
+        )
+      )
+        break;
+    }
+
+    yield* client["orchestration.dispatchCommand"]({
+      type: "message.dispatch",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+      text: "Yes, do this",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+    yield* Queue.take(turnRequests);
+    const read2 = JSON.stringify(JSON.parse((yield* Queue.take(turnRequests)).frame).input.at(-1));
+    NodeAssert.ok(read2.includes("call_ctx_2"), read2);
+    NodeAssert.ok(!read2.includes("unavailable in this project"), read2);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
