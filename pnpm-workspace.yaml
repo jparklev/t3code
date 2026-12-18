@@ -348,6 +348,10 @@ patchedDependencies:
 strictPeerDependencies: true
 
 peerDependencyRules:
+  # nanocode-ts > accounts takes expo-secure-store as an optional peer, which pnpm resolves from
+  # apps/mobile; its react-native chain then peers on @babel/core inside infra/cloudflare.
+  ignoreMissing:
+    - "@babel/core"
   allowAny:
     - typescript
     - vite
