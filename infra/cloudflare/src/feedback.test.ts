@@ -41,7 +41,9 @@ describe("FeedbackStore backed by Nanocode Board", () => {
       title: "Browser label drops across Bash calls",
       stage: "open",
       kind: "kink",
+      threadId: "thread-1",
     });
+    expect(listed.tasks[0]).not.toHaveProperty("environmentId");
 
     const claimed = (await store.boardAction({ action: "claim", id: submitted.id })) as {
       ok: boolean;
@@ -65,11 +67,10 @@ describe("FeedbackStore backed by Nanocode Board", () => {
     };
     expect(reclaimed.ok).toBe(true);
 
-    await store.boardAction({
-      action: "reply",
-      id: submitted.id,
-      body: "Fixed via persistent t3-agent-browser.service.",
-    });
+    await store.boardAction(
+      { action: "reply", id: submitted.id, body: "Fixed via persistent t3-agent-browser.service." },
+      "thread-9",
+    );
 
     const finished = (await store.boardAction({
       action: "finish",
@@ -103,9 +104,18 @@ describe("FeedbackStore backed by Nanocode Board", () => {
       host: "lab-1",
       outcome: "Verified label persistence across bwrap shells.",
     });
-    expect(done.tasks[0]?.replies.some((r) => r.body.includes("t3-agent-browser.service"))).toBe(
-      true,
+    expect(done.tasks[0]?.replies.at(-1)?.body).toBe(
+      "Fixed via persistent t3-agent-browser.service.\n\n(thread thread-9)",
     );
+
+    // A report this Worker's own threads filed names the environment that can open it.
+    const { id: _, created_at: __, ...report } = submitted;
+    const own = await store.submit({ ...report, host: "t3-nanocode", thread_id: "thread-2" });
+    const open = (await store.boardAction({ action: "list" })) as { tasks: { id: string }[] };
+    expect(open.tasks.find((t) => t.id === own.id)).toMatchObject({
+      threadId: "thread-2",
+      environmentId: "cloudflare",
+    });
 
     await board?.close();
     sql.close();

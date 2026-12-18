@@ -1,6 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { Board, type Contracts } from "nanocode-ts";
+import { cloud } from "./peerRpc.ts";
 
 export type FeedbackKind = "bug" | "kink" | "improvement";
 
@@ -144,6 +145,7 @@ function toSummary(task: Board.Task) {
   const details = parts.join("\n\n").slice(0, 4000) || undefined;
   const outcome = formatOutcome(task.outcome);
   const createdAt = report?.created_at;
+  const threadId = report?.thread_id !== "external" ? report?.thread_id : undefined;
   return {
     id: task.id,
     scope: BOARD_SCOPE,
@@ -155,6 +157,9 @@ function toSummary(task: Board.Task) {
     ...(outcome ? { outcome } : {}),
     replies: task.replies.map((r) => ({ by: r.by, body: r.body })),
     ...(createdAt ? { createdAt } : {}),
+    // The thread that filed the report; this Worker's own threads also name their environment.
+    ...(threadId ? { threadId } : {}),
+    ...(threadId && host === "t3-nanocode" ? { environmentId: cloud.environmentId } : {}),
   };
 }
 
@@ -198,7 +203,7 @@ export class FeedbackStore {
     return (await b.ready()).length;
   }
 
-  async boardAction(rawInput: unknown): Promise<unknown> {
+  async boardAction(rawInput: unknown, threadId?: string): Promise<unknown> {
     const input = (rawInput ?? {}) as Record<string, unknown>;
     const action = typeof input.action === "string" ? input.action : "";
     const id = typeof input.id === "string" ? input.id.trim() : "";
@@ -249,7 +254,8 @@ export class FeedbackStore {
     if (action === "reply") {
       const body = typeof input.body === "string" ? input.body.trim().slice(0, 4000) : "";
       if (!body) return { error: "body is required." };
-      const res = await b.reply(id, body);
+      // All runs share one Board actor, so name the replying thread in the note.
+      const res = await b.reply(id, threadId ? `${body}\n\n(thread ${threadId})` : body);
       return res.ok ? { ok: true, id } : { error: `Reply failed: ${res.rejection.kind}` };
     }
 

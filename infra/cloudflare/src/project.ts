@@ -843,7 +843,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           return { ok: true, id: report.id, kind: report.kind };
         }
         if (name === fleetBoardTool.name) {
-          return host.fleetBoard(input);
+          return host.fleetBoard(input, job.threadId);
         }
         const subagentAllowed =
           subagentReadOnly.has(name) ||

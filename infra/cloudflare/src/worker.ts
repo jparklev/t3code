@@ -350,8 +350,8 @@ export class Environment extends DurableObject<Env> {
   async submitFeedback(report: Omit<FeedbackReport, "id" | "created_at">) {
     return this.feedback.submit(report);
   }
-  async fleetBoard(input: unknown) {
-    return this.feedback.boardAction(input);
+  async fleetBoard(input: unknown, threadId?: string) {
+    return this.feedback.boardAction(input, threadId);
   }
   async progress(threadId: string, runId: string, update: Progress) {
     await this.services.runPromise(
