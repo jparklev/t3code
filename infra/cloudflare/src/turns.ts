@@ -79,7 +79,7 @@ const CLOUD_CAPABILITIES: OrchestrationV2ProviderCapabilities = {
     canCreateEmptyThread: true,
     canReadThreadSnapshot: true,
     canRollbackThread: false,
-    canForkThread: false,
+    canForkThread: true,
     canForkFromTurn: false,
     canForkFromSubagentThread: false,
     exposesNativeThreadId: false,
@@ -404,7 +404,8 @@ function messageEvents(
   input?: Pick<
     Dispatch,
     "messageId" | "createdBy" | "creationSource" | "scheduledTaskId" | "senderThreadId" | "context"
-  >,
+  > &
+    Partial<Pick<Dispatch, "attachments">>,
   reply: {
     messageId?: MessageId;
     startedAt?: DateTime.Utc | null;
@@ -440,7 +441,7 @@ function messageEvents(
         ...context,
         id: messageId,
         role: input ? "user" : "assistant",
-        attachments: [],
+        attachments: input?.attachments ?? [],
         streaming,
         createdAt: startedAt,
       },
@@ -466,7 +467,7 @@ function messageEvents(
           ? {
               type: "user_message" as const,
               inputIntent,
-              attachments: [],
+              attachments: input.attachments ?? [],
               ...author,
               ...context,
             }
@@ -686,16 +687,14 @@ const make = Effect.fn("Turns.make")(function* (
       (cmd.dispatchMode.type !== "start_immediately" &&
         cmd.dispatchMode.type !== "queue_after_active" &&
         cmd.dispatchMode.type !== "steer_active") ||
-      cmd.attachments.length ||
-      !cmd.text.trim() ||
+      (!cmd.text.trim() && !cmd.attachments.length) ||
       (!internal && (cmd.createdBy !== "user" || cmd.senderThreadId)) ||
-      cmd.freshContext ||
       cmd.outputSchema ||
       cmd.guestMessageId ||
       cmd.notification ||
       cmd.sourcePlanRef
     )
-      return yield* Effect.fail("Only plain text messages are supported.");
+      return yield* Effect.fail("Unsupported message options.");
     const { threadId, commandId } = cmd;
     const thread = creation?.payload ?? (yield* projections.findThread(threadId));
     if (!thread) return yield* Effect.fail("Unknown thread.");
@@ -829,10 +828,12 @@ const make = Effect.fn("Turns.make")(function* (
         }),
       ],
     });
+    if (cmd.freshContext) storage.kv.put("fresh:" + runId, true);
     yield* changed;
     if (
       runs.length === 0 &&
       cmd.createdBy === "user" &&
+      cmd.text.trim() &&
       shouldGenerateTitle(thread.title, cmd.text, thread.titleRenamed)
     )
       scheduleTitle?.(threadId, cmd.text, false);
@@ -945,6 +946,7 @@ const make = Effect.fn("Turns.make")(function* (
       if (!supported(instances, { ...thread, modelSelection: selection }))
         return yield* Effect.fail("Select an available model in full-access, default mode.");
       const editedContext = cmd.context ?? msg.context;
+      const editedAttachments = cmd.attachments ?? msg.attachments;
       events.push(
         ...messageEvents(
           target,
@@ -954,6 +956,7 @@ const make = Effect.fn("Turns.make")(function* (
             messageId: msg.id,
             createdBy: msg.createdBy,
             creationSource: msg.creationSource,
+            attachments: editedAttachments,
             ...(editedContext ? { context: editedContext } : {}),
           },
           { startedAt: msg.createdAt, inputIntent: "queued_turn" },
@@ -994,6 +997,7 @@ const make = Effect.fn("Turns.make")(function* (
               messageId: steerId,
               createdBy: msg.createdBy,
               creationSource: msg.creationSource,
+              attachments: msg.attachments,
               ...(msg.context ? { context: msg.context } : {}),
             },
             { inputIntent: "promoted_queued_to_steer" },
@@ -1099,6 +1103,12 @@ const make = Effect.fn("Turns.make")(function* (
       yield* changed;
       return null;
     }
+    if (storage.kv.get("fresh:" + runId)) {
+      storage.kv.delete("fresh:" + runId);
+      storage.kv.delete("session:" + threadId);
+      storage.kv.delete("thread-session:" + threadId);
+      storage.kv.delete("project-session:" + threadId);
+    }
     const slot = "thread-session:" + threadId;
     const key = run.modelSelection.model;
     type Session = { id: string; key: string; since: number; handoff?: string };
@@ -1150,14 +1160,21 @@ const make = Effect.fn("Turns.make")(function* (
       }
       return history;
     });
-    if (run.ordinal === 1 && thread.lineage.sideChat === true && thread.lineage.parentThreadId) {
+    if (
+      run.ordinal === 1 &&
+      thread.lineage.relationshipToParent === "fork" &&
+      thread.lineage.parentThreadId
+    ) {
       const parentHistory = yield* recentHistory(thread.lineage.parentThreadId, 1, true);
       if (parentHistory)
         prompt =
-          "Parent thread conversation (side chat context — answer the user's question directly):\n" +
-          parentHistory +
-          "\nSide chat message:\n" +
-          prompt;
+          (thread.lineage.sideChat
+            ? "Parent thread conversation (side chat context — answer the user's question directly):\n" +
+              parentHistory +
+              "\nSide chat message:\n"
+            : "Parent thread conversation (forked thread context):\n" +
+              parentHistory +
+              "\nCurrent message:\n") + prompt;
     } else if (session.handoff === runId) {
       const history = yield* recentHistory(threadId, session.since);
       if (history)
@@ -1174,6 +1191,7 @@ const make = Effect.fn("Turns.make")(function* (
       requestId: runId,
       session: session.id,
       prompt,
+      ...(message.attachments.length ? { attachments: message.attachments } : {}),
       fromAgent: message.createdBy === "agent",
       selection: run.modelSelection,
     } satisfies Job;

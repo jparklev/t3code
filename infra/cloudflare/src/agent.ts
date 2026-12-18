@@ -217,6 +217,7 @@ export async function runAgent(input: {
   session: string;
   requestId: string;
   prompt: string;
+  images?: readonly string[];
   inference: Inference;
   selection: ModelSelection;
   progress: (update: Progress) => Promise<void>;
@@ -362,6 +363,7 @@ export async function runAgent(input: {
         neon && input.projectInstructions
           ? `${input.projectInstructions}\n\n---\n\n${input.prompt}`
           : input.prompt,
+      ...(input.images?.length ? { images: [...input.images] } : {}),
       metadata: {},
     });
     if (submitted.submitted !== "accepted" && submitted.submitted !== "existing")

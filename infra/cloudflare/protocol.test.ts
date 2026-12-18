@@ -12,6 +12,7 @@ import { applyEdits, changes, overlay } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
 import { coordinate } from "./src/delegate.ts";
 import * as NodeAssert from "node:assert/strict";
+import * as NodeBuffer from "node:buffer";
 import { it } from "@effect/vitest";
 import { codexRelay } from "./codex.ts";
 import { generate } from "./schema.ts";
@@ -20,6 +21,7 @@ import {
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
+  ChatAttachmentId,
   CommandId,
   ComposerContextId,
   EnvironmentId,
@@ -2760,5 +2762,385 @@ it.live("supports side chats with parent history context and onlyIfUnused cleanu
     NodeAssert.equal(keptProj.thread.deletedAt, null);
     NodeAssert.equal(keptProj.thread.lineage.sideChat, true);
     NodeAssert.equal(keptProj.thread.lineage.parentThreadId, parentId);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("supports attachments, thread organization, regular forks, and /clear", () =>
+  Effect.gen(function* () {
+    const turnRequests = yield* Queue.unbounded<{ frame: string }>();
+    let seq = 0;
+    const relay = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocketServer>((resolve) => {
+            const server: WebSocketServer = new WebSocketServer(
+              { host: "127.0.0.1", port: 0 },
+              () => resolve(server),
+            );
+            server.on("connection", (socket: WebSocket) =>
+              socket.on("message", (raw: WebSocket.RawData) => {
+                const frame = raw.toString();
+                if (frame.includes("short title for this")) {
+                  for (const event of [
+                    { type: "response.created", response: { id: "resp_title" } },
+                    {
+                      type: "response.output_item.done",
+                      output_index: 0,
+                      item: {
+                        type: "message",
+                        id: "msg_title",
+                        role: "assistant",
+                        status: "completed",
+                        content: [
+                          { type: "output_text", text: "Attachment Test", annotations: [] },
+                        ],
+                      },
+                    },
+                    { type: "response.completed", response: { id: "resp_title", output: [] } },
+                  ])
+                    socket.send(JSON.stringify(event));
+                  return;
+                }
+                const id = `resp_${++seq}`;
+                Queue.offerUnsafe(turnRequests, { frame });
+                for (const event of [
+                  { type: "response.created", response: { id } },
+                  {
+                    type: "response.output_item.done",
+                    output_index: 0,
+                    item: {
+                      type: "message",
+                      id: `msg_${seq}`,
+                      role: "assistant",
+                      status: "completed",
+                      content: [{ type: "output_text", text: `Reply ${seq}`, annotations: [] }],
+                    },
+                  },
+                  { type: "response.completed", response: { id, output: [] } },
+                ])
+                  socket.send(JSON.stringify(event));
+              }),
+            );
+          }),
+      ),
+      (server) =>
+        Effect.sync(() => {
+          for (const client of server.clients) client.terminate();
+          server.close();
+        }),
+    );
+    const address = relay.address();
+    NodeAssert.ok(address && typeof address === "object");
+    const { start, token } = yield* prepare({
+      CODEX_RELAY_PORT: String(address.port),
+      CODEX_RELAY_TOKEN: "test",
+    });
+    const worker = yield* start;
+    const baseUrl = `http://127.0.0.1:${worker.port}`;
+    const client = yield* connect(worker.port, token);
+
+    const config = yield* client["server.getConfig"]({});
+    NodeAssert.equal(config.environment.capabilities.attachmentUploads, true);
+    NodeAssert.equal(config.environment.capabilities.threadSettlement, true);
+    NodeAssert.equal(config.environment.capabilities.threadSnooze, true);
+
+    // 1. Upload an image and a text file via signed R2 upload URLs.
+    const pngBytes = new Uint8Array(
+      NodeBuffer.Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      ),
+    );
+    const fileBytes = new TextEncoder().encode("hello attachment world\n");
+
+    const imgUpload = yield* client["attachments.createUploadUrl"]({
+      type: "image",
+      name: "pixel.png",
+      mimeType: "image/png",
+      sizeBytes: pngBytes.byteLength,
+    });
+    const fileUpload = yield* client["attachments.createUploadUrl"]({
+      type: "file",
+      name: "notes.txt",
+      mimeType: "text/plain",
+      sizeBytes: fileBytes.byteLength,
+    });
+    const dropUpload = yield* client["attachments.createUploadUrl"]({
+      type: "file",
+      name: "drop.txt",
+      mimeType: "text/plain",
+      sizeBytes: 4,
+    });
+
+    const rawFetch = (path: string, init?: RequestInit) =>
+      // oxlint-disable-next-line effecttsgo/global-fetch-in-effect -- Direct local worker HTTP test.
+      Effect.promise(() => fetch(baseUrl + path, init));
+
+    // Wrong size returns 400.
+    const badRes = yield* rawFetch(imgUpload.relativeUrl, {
+      method: "POST",
+      body: new Uint8Array([1, 2]),
+    });
+    NodeAssert.equal(badRes.status, 400);
+
+    const [imgPut, filePut, dropPut] = yield* Effect.all([
+      rawFetch(imgUpload.relativeUrl, { method: "POST", body: pngBytes }),
+      rawFetch(fileUpload.relativeUrl, { method: "POST", body: fileBytes }),
+      rawFetch(dropUpload.relativeUrl, { method: "POST", body: new Uint8Array(4) }),
+    ]);
+    NodeAssert.equal(imgPut.status, 204);
+    NodeAssert.equal(filePut.status, 204);
+    NodeAssert.equal(dropPut.status, 204);
+
+    // Asset URLs serve both image (inline) and file (attachment) with sandbox CSP.
+    const imgAsset = yield* client["assets.createUrl"]({
+      resource: {
+        _tag: "attachment",
+        attachmentId: imgUpload.attachmentId,
+        fileName: "pixel.png",
+        mimeType: "image/png",
+      },
+    });
+    const imgGet = yield* rawFetch(imgAsset.relativeUrl);
+    NodeAssert.equal(imgGet.status, 200);
+    NodeAssert.equal(imgGet.headers.get("content-type"), "image/png");
+    NodeAssert.equal(imgGet.headers.get("content-security-policy"), "sandbox; default-src 'none'");
+    NodeAssert.equal(imgGet.headers.get("content-disposition"), null);
+    NodeAssert.deepEqual(
+      new Uint8Array(yield* Effect.promise(() => imgGet.arrayBuffer())),
+      pngBytes,
+    );
+
+    const fileAsset = yield* client["assets.createUrl"]({
+      resource: {
+        _tag: "attachment",
+        attachmentId: fileUpload.attachmentId,
+        fileName: "notes.txt",
+        mimeType: "text/plain",
+      },
+    });
+    const fileGet = yield* rawFetch(fileAsset.relativeUrl);
+    NodeAssert.equal(fileGet.status, 200);
+    NodeAssert.ok(fileGet.headers.get("content-disposition")?.includes('filename="notes.txt"'));
+    NodeAssert.equal(yield* Effect.promise(() => fileGet.text()), "hello attachment world\n");
+
+    // Deleting an uploaded attachment removes it from R2.
+    yield* client["attachments.delete"]({ attachmentId: dropUpload.attachmentId });
+    const deletedAssetExit = yield* Effect.exit(
+      client["assets.createUrl"]({
+        resource: { _tag: "attachment", attachmentId: dropUpload.attachmentId },
+      }),
+    );
+    NodeAssert.equal(deletedAssetExit._tag, "Failure");
+
+    // 2. Dispatch a turn with image + file attachments (and empty text!).
+    const { projectId } = yield* client["projects.ensureScratch"]({});
+    const threadId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    const waitRunCount = Effect.fn("test.waitRunCount")(function* (
+      tid: ThreadId,
+      expectedCount: number,
+    ) {
+      const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId: tid }));
+      for (;;) {
+        const updates = yield* pull;
+        if (
+          updates.some(
+            (u) =>
+              u.kind === "snapshot" &&
+              u.projection.runs.length >= expectedCount &&
+              u.projection.runs[expectedCount - 1]?.status === "completed",
+          )
+        )
+          return;
+      }
+    });
+
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.create",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      projectId,
+      title: "Attachments & Org",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+      initialMessage: {
+        messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+        text: "",
+        attachments: [
+          {
+            type: "image",
+            id: ChatAttachmentId.make(imgUpload.attachmentId),
+            name: "pixel.png",
+            mimeType: "image/png",
+            sizeBytes: pngBytes.byteLength,
+          },
+          {
+            type: "file",
+            id: ChatAttachmentId.make(fileUpload.attachmentId),
+            name: "notes.txt",
+            mimeType: "text/plain",
+            sizeBytes: fileBytes.byteLength,
+          },
+        ],
+      },
+    });
+    const req1 = yield* Queue.take(turnRequests);
+    NodeAssert.ok(
+      req1.frame.includes("data:image/png;base64,"),
+      "expected base64 PNG image in model request",
+    );
+    NodeAssert.ok(
+      req1.frame.includes("/workspace/.t3-attachments/notes.txt"),
+      "expected file attachment note in model request",
+    );
+    yield* waitRunCount(threadId, 1);
+
+    const saved = yield* client["projects.readFile"]({
+      cwd: "/projects/scratch",
+      relativePath: ".t3-attachments/notes.txt",
+    });
+    NodeAssert.equal(saved.contents, "hello attachment world\n");
+
+    const projAfter1 = yield* client["orchestration.getThreadProjection"]({ threadId });
+    NodeAssert.equal(projAfter1.messages[0]?.attachments.length, 2);
+
+    // 3. Thread organization commands: pin, reorder, snooze, auto-settle, tag, mark-unread, archive.
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.pin",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      orderKey: "a0",
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.pin.reorder",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      orderKey: "a1",
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.active.reorder",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      orderKey: "b0",
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.tag.set",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      tag: "important",
+      tagged: true,
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.auto-settle.set",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      enabled: false,
+    });
+    const snoozeUntil = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 2 }));
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.snooze",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      snoozedUntil: snoozeUntil,
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.mark-unread",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+    });
+    const orgProj = yield* client["orchestration.getThreadProjection"]({ threadId });
+    NodeAssert.ok(orgProj.thread.pinnedAt !== null);
+    NodeAssert.equal(orgProj.thread.pinOrderKey, "a1");
+    NodeAssert.equal(orgProj.thread.activeOrderKey, "b0");
+    NodeAssert.deepEqual(orgProj.thread.tags, ["important"]);
+    NodeAssert.ok(orgProj.thread.autoSettleDisabledAt !== null);
+    NodeAssert.ok(orgProj.thread.snoozedUntil !== null);
+    NodeAssert.ok(orgProj.thread.lastVisitedAt !== null);
+
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.unsnooze",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      reason: "user",
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.unpin",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.archive",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+    });
+    const archived = yield* client["orchestration.getThreadProjection"]({ threadId });
+    NodeAssert.ok(archived.thread.archivedAt !== null);
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.unarchive",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+    });
+    const unarchived = yield* client["orchestration.getThreadProjection"]({ threadId });
+    NodeAssert.equal(unarchived.thread.archivedAt, null);
+
+    // 4. Regular thread fork (non-side-chat) inherits parent history on turn 1.
+    const forkId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.fork",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      sourceThreadId: threadId,
+      targetThreadId: forkId,
+      sourcePoint: { type: "latest_stable" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "message.dispatch",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: forkId,
+      messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+      text: "Continue from the fork.",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+    const forkReq = yield* Queue.take(turnRequests);
+    NodeAssert.ok(
+      forkReq.frame.includes("Parent thread conversation (forked thread context):"),
+      "expected forked thread history header",
+    );
+    NodeAssert.ok(forkReq.frame.includes("Reply 1"), "expected parent reply in fork history");
+    yield* waitRunCount(forkId, 1);
+    const forkProj = yield* client["orchestration.getThreadProjection"]({ threadId: forkId });
+    NodeAssert.equal(forkProj.thread.lineage.relationshipToParent, "fork");
+    NodeAssert.equal(forkProj.thread.lineage.sideChat, undefined);
+
+    // 5. /clear (freshContext: true) resets the Nanocode session (no previous_response_id).
+    yield* client["orchestration.dispatchCommand"]({
+      type: "message.dispatch",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId,
+      messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+      text: "Start fresh after clear.",
+      attachments: [],
+      freshContext: true,
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+    const clearReq = yield* Queue.take(turnRequests);
+    const clearBody = JSON.parse(clearReq.frame) as { previous_response_id?: string };
+    NodeAssert.equal(clearBody.previous_response_id, undefined);
+    NodeAssert.ok(
+      !clearReq.frame.includes("Recent conversation before a model switch"),
+      "expected /clear not to inject prior conversation handoff",
+    );
+    yield* waitRunCount(threadId, 2);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

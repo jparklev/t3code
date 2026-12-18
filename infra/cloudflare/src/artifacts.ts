@@ -1,5 +1,10 @@
 import * as NodeBuffer from "node:buffer";
 import type { DurableObjectStorage, R2Bucket } from "@cloudflare/workers-types";
+import {
+  ATTACHMENT_UPLOAD_URL_TTL_MS,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  type AttachmentCreateUploadUrlInput,
+} from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import type { Contracts } from "nanocode-ts";
@@ -42,6 +47,7 @@ type Meta = {
 };
 
 const ARTIFACT_RE = /^artifact:([a-f0-9-]{36}):([a-zA-Z0-9_-]{8,64})$/;
+const CHAT_ATTACHMENT_ID_RE = /^[a-z0-9_-]{8,128}$/i;
 const NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const PARAM_RE = /^[a-zA-Z0-9_.-]{1,64}$/;
 const CONNECTOR_RE = /^[a-z][a-z0-9-]{0,23}__[A-Za-z0-9_-]+$/;
@@ -63,6 +69,8 @@ export const artifactHtmlKey = (projectId: string, id: string) =>
   `${artifactPrefix(projectId)}${id}.html`;
 export const artifactMetaKey = (projectId: string, id: string) =>
   `${artifactPrefix(projectId)}${id}.json`;
+export const chatAttachmentKey = (attachmentId: string) => `attachments/${attachmentId}`;
+export const isChatAttachmentId = (id: string) => CHAT_ATTACHMENT_ID_RE.test(id);
 
 export type ArtifactSummary = {
   artifactId: string;
@@ -434,6 +442,120 @@ export async function signWorkspaceAssetUrl(
   return { ...signed, sourcePath: `/workspace/${relativePath}` };
 }
 
+export async function signAttachmentUploadUrl(
+  secret: string,
+  input: AttachmentCreateUploadUrlInput,
+) {
+  const attachmentId = "att_" + SecureRandom.uuidV4Unsafe().replaceAll("-", "");
+  const expiresAt = nowMs() + ATTACHMENT_UPLOAD_URL_TTL_MS;
+  const payload = b64u(
+    JSON.stringify({
+      a: attachmentId,
+      t: input.type ?? "image",
+      n: input.name,
+      m: input.mimeType,
+      s: input.sizeBytes,
+      e: expiresAt,
+    }),
+  );
+  const sig = b64u(
+    new Uint8Array(await crypto.subtle.sign("HMAC", await hmac(secret), enc.encode(payload))),
+  );
+  return {
+    attachmentId,
+    relativeUrl: `/api/attachments/upload/${payload}.${sig}`,
+    expiresAt,
+  };
+}
+
+export async function handleAttachmentUpload(
+  request: {
+    readonly method: string;
+    readonly url: string;
+    readonly headers: { get(name: string): string | null };
+    arrayBuffer(): Promise<ArrayBuffer>;
+  },
+  bucket: R2Bucket,
+  secret: string,
+) {
+  if (request.method !== "POST") return new Response(null, { status: 405 });
+  const m = /^\/api\/attachments\/upload\/([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(
+    new URL(request.url).pathname,
+  );
+  if (!m) return new Response("Not Found", { status: 404 });
+  const ok = await crypto.subtle.verify(
+    "HMAC",
+    await hmac(secret),
+    NodeBuffer.Buffer.from(m[2]!, "base64url"),
+    enc.encode(m[1]!),
+  );
+  if (!ok) return new Response("Not Found", { status: 404 });
+  let claims: { a?: unknown; t?: unknown; n?: unknown; m?: unknown; s?: unknown; e?: unknown };
+  try {
+    claims = JSON.parse(
+      NodeBuffer.Buffer.from(m[1]!, "base64url").toString("utf8"),
+    ) as typeof claims;
+  } catch {
+    return new Response("Not Found", { status: 404 });
+  }
+  if (
+    typeof claims.a !== "string" ||
+    !CHAT_ATTACHMENT_ID_RE.test(claims.a) ||
+    (claims.t !== "image" && claims.t !== "file") ||
+    typeof claims.n !== "string" ||
+    typeof claims.m !== "string" ||
+    typeof claims.s !== "number" ||
+    !Number.isInteger(claims.s) ||
+    claims.s < 1 ||
+    typeof claims.e !== "number" ||
+    claims.e <= nowMs()
+  )
+    return new Response("Not Found", { status: 404 });
+  if (claims.s > PROVIDER_SEND_TURN_MAX_FILE_BYTES)
+    return new Response("This connection accepts files up to 50 MB.", { status: 413 });
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null && Number(contentLength) !== claims.s)
+    return new Response("Content-Length must match the upload size.", { status: 400 });
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  if (bytes.byteLength > PROVIDER_SEND_TURN_MAX_FILE_BYTES)
+    return new Response("This connection accepts files up to 50 MB.", { status: 413 });
+  if (bytes.byteLength !== claims.s)
+    return new Response("Uploaded size does not match declared size.", { status: 400 });
+  await bucket.put(chatAttachmentKey(claims.a), bytes, {
+    httpMetadata: { contentType: claims.m },
+    customMetadata: {
+      type: claims.t,
+      name: claims.n,
+      mimeType: claims.m,
+      sizeBytes: String(claims.s),
+    },
+  });
+  return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+}
+
+export async function signChatAttachmentUrl(
+  secret: string,
+  attachmentId: string,
+  options?: { fileName?: string; mimeType?: string; disposition?: "inline" | "attachment" },
+  ttlMs = 24 * 60 * 60_000,
+) {
+  const expiresAt = nowMs() + ttlMs;
+  return signAssetToken(
+    secret,
+    {
+      k: "att",
+      a: attachmentId,
+      ...(options?.fileName ? { n: options.fileName } : {}),
+      ...(options?.mimeType ? { m: options.mimeType } : {}),
+      ...(options?.disposition ? { d: options.disposition } : {}),
+      e: expiresAt,
+    },
+    options?.fileName,
+    "attachment",
+    expiresAt,
+  );
+}
+
 export async function serveArtifactAsset(
   request: { readonly method: string; readonly url: string },
   bucket: R2Bucket,
@@ -452,7 +574,16 @@ export async function serveArtifactAsset(
     enc.encode(m[1]!),
   );
   if (!ok) return new Response(null, { status: 403 });
-  let claims: { k?: unknown; p?: unknown; a?: unknown; f?: unknown; d?: unknown; e?: unknown };
+  let claims: {
+    k?: unknown;
+    p?: unknown;
+    a?: unknown;
+    f?: unknown;
+    n?: unknown;
+    m?: unknown;
+    d?: unknown;
+    e?: unknown;
+  };
   try {
     claims = JSON.parse(
       NodeBuffer.Buffer.from(m[1]!, "base64url").toString("utf8"),
@@ -460,8 +591,35 @@ export async function serveArtifactAsset(
   } catch {
     return new Response(null, { status: 403 });
   }
-  if (typeof claims.p !== "string" || typeof claims.e !== "number" || claims.e <= nowMs())
+  if (typeof claims.e !== "number" || claims.e <= nowMs())
     return new Response(null, { status: 403 });
+  if (claims.k === "att") {
+    if (typeof claims.a !== "string" || !CHAT_ATTACHMENT_ID_RE.test(claims.a))
+      return new Response(null, { status: 403 });
+    const obj = await bucket.get(chatAttachmentKey(claims.a));
+    if (!obj) return new Response(null, { status: 404 });
+    const mime =
+      (typeof claims.m === "string" && claims.m) ||
+      obj.httpMetadata?.contentType ||
+      obj.customMetadata?.mimeType ||
+      "application/octet-stream";
+    const fileName = safeAssetName(
+      (typeof claims.n === "string" ? claims.n : undefined) ?? obj.customMetadata?.name,
+      "attachment",
+    );
+    const inline =
+      claims.d !== "attachment" && (claims.d === "inline" || mime.startsWith("image/"));
+    const headers: Record<string, string> = {
+      "Content-Type": mime,
+      "Content-Security-Policy": "sandbox; default-src 'none'",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "private, max-age=300",
+    };
+    if (!inline) headers["Content-Disposition"] = `attachment; filename="${fileName}"`;
+    const body = request.method === "HEAD" ? null : await obj.arrayBuffer();
+    return new Response(body, { status: 200, headers });
+  }
+  if (typeof claims.p !== "string") return new Response(null, { status: 403 });
   if (claims.k === "ws") {
     if (typeof claims.f !== "string" || !readWorkspaceFile)
       return new Response(null, { status: 404 });

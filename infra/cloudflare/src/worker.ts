@@ -57,7 +57,7 @@ import {
 import { Turns, turnsLayer } from "./turns.ts";
 
 import { hosted, type Hosted } from "./hosted.ts";
-import { getAssetSigningSecret, serveArtifactAsset } from "./artifacts.ts";
+import { getAssetSigningSecret, handleAttachmentUpload, serveArtifactAsset } from "./artifacts.ts";
 import { browser, environment } from "./browser.ts";
 import { handlers, makeShellReader } from "./handlers.ts";
 
@@ -412,6 +412,13 @@ export class Environment extends DurableObject<Env> {
         headers: { "Cache-Control": "no-store" },
       });
     }
+    if (path.startsWith("/api/attachments/upload/")) {
+      return handleAttachmentUpload(
+        request,
+        this.env.REVISIONS,
+        getAssetSigningSecret(this.storage),
+      );
+    }
     if (path.startsWith("/api/assets/")) {
       return serveArtifactAsset(
         request,
@@ -693,7 +700,8 @@ export default {
       ].includes(path) &&
       !path.startsWith("/api/orchestration/threads/") &&
       !path.startsWith("/api/hooks/") &&
-      !path.startsWith("/api/assets/")
+      !path.startsWith("/api/assets/") &&
+      !path.startsWith("/api/attachments/upload/")
     )
       return new Response(null, { status: 404 });
     return env.ENVIRONMENT.getByName("default").fetch(request);

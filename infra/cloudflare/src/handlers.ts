@@ -3,11 +3,15 @@ import { callConnector, projectServers } from "./connectors.ts";
 import {
   artifactHtmlKey,
   ArtifactQueryRunner,
+  chatAttachmentKey,
   getAssetSigningSecret,
+  isChatAttachmentId,
   normalizeWorkspaceAssetPath,
   parseArtifactAttachmentId,
   previewMimeType,
   signArtifactAssetUrl,
+  signAttachmentUploadUrl,
+  signChatAttachmentUrl,
   signWorkspaceAssetUrl,
 } from "./artifacts.ts";
 import { disabledTools, makeResources, projectRevisions } from "./resources.ts";
@@ -22,6 +26,7 @@ import {
   AssetWorkspaceContextNotFoundError,
   AssetWorkspaceContextResolutionError,
   AssetWorkspacePathValidationError,
+  AttachmentUploadSigningKeyError,
   CloudflareWsRpcGroup as group,
   CloudProjectError,
   type CloudProjectRevisions,
@@ -226,6 +231,17 @@ export const handlers = (
           cmd.type !== "queued-message.promote-to-steer" &&
           cmd.type !== "thread.model-selection.set" &&
           cmd.type !== "thread.metadata.update" &&
+          cmd.type !== "thread.archive" &&
+          cmd.type !== "thread.unarchive" &&
+          cmd.type !== "thread.pin" &&
+          cmd.type !== "thread.unpin" &&
+          cmd.type !== "thread.pin.reorder" &&
+          cmd.type !== "thread.active.reorder" &&
+          cmd.type !== "thread.snooze" &&
+          cmd.type !== "thread.unsnooze" &&
+          cmd.type !== "thread.auto-settle.set" &&
+          cmd.type !== "thread.mark-unread" &&
+          cmd.type !== "thread.tag.set" &&
           cmd.type !== "thread.group.set" &&
           cmd.type !== "thread.settle" &&
           cmd.type !== "thread.unsettle" &&
@@ -243,21 +259,23 @@ export const handlers = (
           return { sequence: prior.value.resultSequence };
         }
         if (cmd.type === "thread.fork") {
-          if (cmd.sideChat !== true) return yield* Effect.fail("Only side chats are supported.");
+          const isSideChat = cmd.sideChat === true;
           const source = yield* projections.findThread(cmd.sourceThreadId);
           if (!source || source.deletedAt !== null) return yield* Effect.fail("Unknown thread.");
-          if (source.lineage.sideChat === true)
+          if (isSideChat && source.lineage.sideChat === true)
             return yield* Effect.fail("Cannot open a side chat from another side chat.");
           if (yield* projections.findThread(cmd.targetThreadId))
             return yield* Effect.fail("Thread already exists.");
           const { runs: sourceRuns } = yield* projections.getThreadRecords(source.id, ["runs"]);
           const sourceRun = sourceRuns.at(-1) ?? null;
           const now = cmd.createdAt ?? (yield* DateTime.now);
+          const group =
+            !isSideChat && readSettings(storage).threadGroupsEnabled ? source.group : undefined;
           const created = threadCreated(
             {
               threadId: cmd.targetThreadId,
               projectId: source.projectId,
-              title: cmd.title ?? "Side chat",
+              title: cmd.title ?? (isSideChat ? "Side chat" : `${source.title} fork`),
               titleRenamed: false,
               modelSelection: source.modelSelection,
               runtimeMode: source.runtimeMode,
@@ -265,6 +283,7 @@ export const handlers = (
               branch: source.branch,
               createdBy: cmd.createdBy,
               creationSource: cmd.creationSource,
+              ...(group ? { group } : {}),
             },
             now,
           );
@@ -283,7 +302,7 @@ export const handlers = (
                     parentThreadId: source.id,
                     relationshipToParent: "fork",
                     rootThreadId: source.lineage.rootThreadId,
-                    sideChat: true,
+                    ...(isSideChat ? { sideChat: true } : {}),
                   },
                   forkedFrom: sourceRun
                     ? { type: "run", threadId: source.id, runId: sourceRun.id }
@@ -388,6 +407,125 @@ export const handlers = (
               type: "turn-item.updated",
               payload: { ...item, status: "completed", updatedAt: now, completedAt: now },
             });
+          } else if (cmd.type === "thread.archive") {
+            update = {
+              ...event,
+              type: "thread.archived",
+              payload: { ...thread, archivedAt: now, titleRegeneration: null, updatedAt: now },
+            };
+          } else if (cmd.type === "thread.unarchive") {
+            update = {
+              ...event,
+              type: "thread.unarchived",
+              payload: { ...thread, archivedAt: null, updatedAt: now },
+            };
+          } else if (cmd.type === "thread.pin") {
+            const alreadyPinned = thread.pinnedAt != null;
+            const promotes = thread.settledOverride === "settled" || thread.snoozedUntil != null;
+            update = {
+              ...event,
+              type: "thread.pinned",
+              payload: {
+                ...thread,
+                pinnedAt: alreadyPinned ? thread.pinnedAt : now,
+                ...(alreadyPinned || cmd.orderKey === undefined
+                  ? {}
+                  : { pinOrderKey: cmd.orderKey }),
+                settledOverride:
+                  thread.settledOverride === "settled" ? "active" : thread.settledOverride,
+                settledAt: thread.settledOverride === "settled" ? null : thread.settledAt,
+                ...(thread.settledOverride === "settled" ? { unsettledAt: now } : {}),
+                snoozedUntil: null,
+                snoozedAt: null,
+                lastSnoozeWakeAt: thread.snoozedUntil == null ? thread.lastSnoozeWakeAt : now,
+                updatedAt: alreadyPinned && !promotes ? thread.updatedAt : now,
+              },
+            };
+          } else if (cmd.type === "thread.unpin") {
+            update = {
+              ...event,
+              type: "thread.unpinned",
+              payload: {
+                ...thread,
+                pinnedAt: null,
+                pinOrderKey: null,
+                updatedAt: thread.pinnedAt == null ? thread.updatedAt : now,
+              },
+            };
+          } else if (cmd.type === "thread.pin.reorder") {
+            update = {
+              ...event,
+              type: "thread.pin-reordered",
+              payload: {
+                ...thread,
+                pinOrderKey: cmd.orderKey,
+                updatedAt: thread.pinOrderKey === cmd.orderKey ? thread.updatedAt : now,
+              },
+            };
+          } else if (cmd.type === "thread.active.reorder") {
+            update = {
+              ...event,
+              type: "thread.active-reordered",
+              payload: { ...thread, activeOrderKey: cmd.orderKey, activeOrderAt: now },
+            };
+          } else if (cmd.type === "thread.snooze") {
+            const snoozedUntil = DateTime.makeUnsafe(cmd.snoozedUntil);
+            update = {
+              ...event,
+              type: "thread.snoozed",
+              payload: { ...thread, snoozedUntil, snoozedAt: now, updatedAt: now },
+            };
+          } else if (cmd.type === "thread.unsnooze") {
+            const alreadyAwake = thread.snoozedUntil == null;
+            update = {
+              ...event,
+              type: "thread.unsnoozed",
+              payload: {
+                ...thread,
+                snoozedUntil: null,
+                snoozedAt: null,
+                lastSnoozeWakeAt: alreadyAwake ? thread.lastSnoozeWakeAt : now,
+                updatedAt: alreadyAwake ? thread.updatedAt : now,
+              },
+            };
+          } else if (cmd.type === "thread.auto-settle.set") {
+            const unchanged = cmd.enabled === (thread.autoSettleDisabledAt == null);
+            update = {
+              ...event,
+              type: "thread.auto-settle-set",
+              payload: {
+                ...thread,
+                autoSettleDisabledAt: cmd.enabled ? null : (thread.autoSettleDisabledAt ?? now),
+                updatedAt: unchanged ? thread.updatedAt : now,
+              },
+            };
+          } else if (cmd.type === "thread.mark-unread") {
+            const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+            const completedAt = runs.findLast((r) => r.completedAt !== null)?.completedAt ?? null;
+            if (!completedAt)
+              return yield* Effect.fail("Thread has no completed run to mark unread.");
+            update = {
+              ...event,
+              type: "thread.marked-unread",
+              payload: {
+                ...thread,
+                lastVisitedAt: DateTime.subtract(completedAt, { milliseconds: 1 }),
+              },
+            };
+          } else if (cmd.type === "thread.tag.set") {
+            const current = thread.tags ?? [];
+            update = {
+              ...event,
+              type: "thread.tags-updated",
+              payload: {
+                ...thread,
+                tags: cmd.tagged
+                  ? current.includes(cmd.tag)
+                    ? current
+                    : [...current, cmd.tag]
+                  : current.filter((t) => t !== cmd.tag),
+              },
+            };
           } else if (cmd.type === "thread.settle") {
             const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
             if (
@@ -745,27 +883,64 @@ export const handlers = (
       };
       return group.of({
         ...turns.peers.reads,
+        "attachments.createUploadUrl": Effect.fn("CloudProject.attachmentsCreateUploadUrl")(
+          function* (input) {
+            return yield* Effect.tryPromise({
+              try: () => signAttachmentUploadUrl(getAssetSigningSecret(storage), input),
+              catch: (cause) => new AttachmentUploadSigningKeyError({ cause }),
+            });
+          },
+        ),
+        "attachments.delete": Effect.fn("CloudProject.attachmentsDelete")(function* ({
+          attachmentId,
+        }) {
+          if (!isChatAttachmentId(attachmentId)) return;
+          yield* Effect.promise(() => env.REVISIONS.delete(chatAttachmentKey(attachmentId))).pipe(
+            Effect.ignore,
+          );
+        }),
         "assets.createUrl": Effect.fn("CloudProject.assetsCreateUrl")(function* ({ resource }) {
           if (resource._tag === "attachment") {
             const parsed = parseArtifactAttachmentId(resource.attachmentId);
-            if (!parsed) {
+            if (parsed) {
+              const head = yield* Effect.tryPromise({
+                try: () => env.REVISIONS.head(artifactHtmlKey(parsed.projectId, parsed.artifactId)),
+                catch: () => new AssetAttachmentNotFoundError({ resource }),
+              });
+              if (!head) {
+                return yield* new AssetAttachmentNotFoundError({ resource });
+              }
+              return yield* Effect.tryPromise({
+                try: () =>
+                  signArtifactAssetUrl(
+                    getAssetSigningSecret(storage),
+                    parsed.projectId,
+                    parsed.artifactId,
+                    resource.fileName,
+                  ),
+                catch: () => new AssetAttachmentNotFoundError({ resource }),
+              });
+            }
+            if (!isChatAttachmentId(resource.attachmentId)) {
               return yield* new AssetAttachmentNotFoundError({ resource });
             }
             const head = yield* Effect.tryPromise({
-              try: () => env.REVISIONS.head(artifactHtmlKey(parsed.projectId, parsed.artifactId)),
+              try: () => env.REVISIONS.head(chatAttachmentKey(resource.attachmentId)),
               catch: () => new AssetAttachmentNotFoundError({ resource }),
             });
             if (!head) {
               return yield* new AssetAttachmentNotFoundError({ resource });
             }
+            const fileName = resource.fileName ?? head.customMetadata?.name;
+            const mimeType =
+              resource.mimeType ?? head.httpMetadata?.contentType ?? head.customMetadata?.mimeType;
             return yield* Effect.tryPromise({
               try: () =>
-                signArtifactAssetUrl(
-                  getAssetSigningSecret(storage),
-                  parsed.projectId,
-                  parsed.artifactId,
-                  resource.fileName,
-                ),
+                signChatAttachmentUrl(getAssetSigningSecret(storage), resource.attachmentId, {
+                  ...(fileName ? { fileName } : {}),
+                  ...(mimeType ? { mimeType } : {}),
+                  ...(resource.disposition ? { disposition: resource.disposition } : {}),
+                }),
               catch: () => new AssetAttachmentNotFoundError({ resource }),
             });
           }

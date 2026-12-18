@@ -4,8 +4,10 @@ import { checkoutStream, withOverlay } from "./checkout.ts";
 import { feedbackTool, fleetBoardTool, parseFeedbackInput } from "./feedback.ts";
 import { watchSetTool } from "./schedule.ts";
 import {
+  chatAttachmentKey,
   copyFromHand,
   copyFromHandTool,
+  isChatAttachmentId,
   publishArtifact,
   publishArtifactTool,
 } from "./artifacts.ts";
@@ -24,7 +26,11 @@ import { coordinate, delegation as makeDelegation } from "./delegate.ts";
 import { Board, type Contracts } from "nanocode-ts";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import type { ModelSelection } from "@t3tools/contracts";
+import {
+  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  type ChatAttachment,
+  type ModelSelection,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { Bash, SqlFileSystem } from "nanocode-ts/bash";
 import { Cas, Sql } from "nanocode-ts/cloudflare";
@@ -44,6 +50,7 @@ export type Job = {
   requestId: string;
   session: string;
   prompt: string;
+  attachments?: readonly ChatAttachment[];
   fromAgent?: boolean;
   selection: ModelSelection;
 };
@@ -898,9 +905,43 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         return { error: "Unknown tool." };
       },
     };
+    const images: string[] = [];
+    const attachmentNotes: string[] = [];
+    if (job.attachments?.length) {
+      const attDir = "/workspace/.t3-attachments";
+      for (const att of job.attachments) {
+        if (!isChatAttachmentId(att.id)) continue;
+        const obj = await this.env.REVISIONS.get(chatAttachmentKey(att.id));
+        if (!obj) continue;
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        if (att.type === "image" && bytes.byteLength <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+          images.push(
+            `data:${att.mimeType};base64,${NodeBuffer.Buffer.from(bytes).toString("base64")}`,
+          );
+          continue;
+        }
+        if (!(await branch.fs.stat(attDir))) await branch.fs.mkdir(attDir);
+        const safe =
+          att.name
+            .replace(/[^A-Za-z0-9._-]+/g, "-")
+            .replace(/^\.+/, "")
+            .slice(0, 100) || att.id;
+        let dest = `${attDir}/${safe}`;
+        if (await branch.fs.stat(dest)) dest = `${attDir}/${att.id.slice(-8)}-${safe}`;
+        await branch.fs.write(dest, bytes);
+        attachmentNotes.push(
+          `[Attached file: ${att.name} (${att.mimeType}, ${bytes.byteLength} bytes) saved at ${dest}]`,
+        );
+      }
+    }
+    const prompt =
+      [job.prompt.trim(), attachmentNotes.join("\n")].filter(Boolean).join("\n\n") ||
+      (images.length ? "See attached image." : "See attached.");
     try {
       const text = await runAgent({
         ...job,
+        prompt,
+        ...(images.length ? { images } : {}),
         sql,
         workspace,
         inference: auth,
