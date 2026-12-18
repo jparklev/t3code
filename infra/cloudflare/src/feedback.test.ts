@@ -117,6 +117,14 @@ describe("FeedbackStore backed by Nanocode Board", () => {
       environmentId: "cloudflare",
     });
 
+    for (let i = 0; i < 50; i++) await store.submit({ ...report, title: `bulk ${i}` });
+    const many = (await store.boardAction({ action: "list" })) as {
+      count: number;
+      tasks: unknown[];
+    };
+    expect(many.count).toBe(51);
+    expect(many.tasks).toHaveLength(50);
+
     await board?.close();
     sql.close();
   });

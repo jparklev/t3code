@@ -222,10 +222,15 @@ export class FeedbackStore {
               ? isOpenStage(t.stage)
               : !isOpenStage(t.stage),
         )
-        .toSorted((x, y) => y.id.localeCompare(x.id))
-        .slice(0, 50)
-        .map((t) => ({ ...toSummary(t), ...(t.claim ? { claim: t.claim } : {}) }));
-      return { ok: true, count: tasks.length, tasks };
+        .toSorted((x, y) => y.id.localeCompare(x.id));
+      // count is the full total; tasks holds the newest 50, so triage can tell when more remain.
+      return {
+        ok: true,
+        count: tasks.length,
+        tasks: tasks
+          .slice(0, 50)
+          .map((t) => ({ ...toSummary(t), ...(t.claim ? { claim: t.claim } : {}) })),
+      };
     }
 
     if (!id) return { error: "id is required." };
