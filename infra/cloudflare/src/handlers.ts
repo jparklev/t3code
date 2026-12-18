@@ -214,6 +214,8 @@ export const handlers = (
         }
         if (
           cmd.type !== "thread.create" &&
+          cmd.type !== "thread.fork" &&
+          cmd.type !== "thread.delete" &&
           cmd.type !== "message.dispatch" &&
           cmd.type !== "run.interrupt" &&
           cmd.type !== "thread.stop" &&
@@ -233,11 +235,94 @@ export const handlers = (
           return yield* Effect.fail("Unsupported command.");
         if (cmd.type === "message.dispatch" && cmd.scheduledTaskId)
           return yield* Effect.fail("Use the scheduled task to start a scheduled turn.");
+        const cmdThreadId = cmd.type === "thread.fork" ? cmd.targetThreadId : cmd.threadId;
         const prior = yield* receipts.getByCommandId(cmd.commandId);
         if (Option.isSome(prior)) {
-          if (prior.value.threadId !== cmd.threadId || prior.value.commandType !== cmd.type)
+          if (prior.value.threadId !== cmdThreadId || prior.value.commandType !== cmd.type)
             return yield* Effect.fail("Command ID already used.");
           return { sequence: prior.value.resultSequence };
+        }
+        if (cmd.type === "thread.fork") {
+          if (cmd.sideChat !== true) return yield* Effect.fail("Only side chats are supported.");
+          const source = yield* projections.findThread(cmd.sourceThreadId);
+          if (!source || source.deletedAt !== null) return yield* Effect.fail("Unknown thread.");
+          if (source.lineage.sideChat === true)
+            return yield* Effect.fail("Cannot open a side chat from another side chat.");
+          if (yield* projections.findThread(cmd.targetThreadId))
+            return yield* Effect.fail("Thread already exists.");
+          const { runs: sourceRuns } = yield* projections.getThreadRecords(source.id, ["runs"]);
+          const sourceRun = sourceRuns.at(-1) ?? null;
+          const now = cmd.createdAt ?? (yield* DateTime.now);
+          const created = threadCreated(
+            {
+              threadId: cmd.targetThreadId,
+              projectId: source.projectId,
+              title: cmd.title ?? "Side chat",
+              titleRenamed: false,
+              modelSelection: source.modelSelection,
+              runtimeMode: source.runtimeMode,
+              interactionMode: source.interactionMode,
+              branch: source.branch,
+              createdBy: cmd.createdBy,
+              creationSource: cmd.creationSource,
+            },
+            now,
+          );
+          const { receipt } = yield* sink.commitCommand({
+            threadId: cmd.targetThreadId,
+            commandId: cmd.commandId,
+            commandType: cmd.type,
+            acceptedAt: now,
+            effects: [],
+            events: [
+              {
+                ...created,
+                payload: {
+                  ...created.payload,
+                  lineage: {
+                    parentThreadId: source.id,
+                    relationshipToParent: "fork",
+                    rootThreadId: source.lineage.rootThreadId,
+                    sideChat: true,
+                  },
+                  forkedFrom: sourceRun
+                    ? { type: "run", threadId: source.id, runId: sourceRun.id }
+                    : null,
+                },
+              },
+            ],
+          });
+          yield* changed;
+          return { sequence: receipt.resultSequence };
+        }
+        if (cmd.type === "thread.delete") {
+          const now = yield* DateTime.now;
+          const thread = yield* projections.findThread(cmd.threadId);
+          if (!thread || thread.deletedAt !== null)
+            return { sequence: yield* events.latestApplicationSequence };
+          const usage = yield* projections.getThreadRecords(cmd.threadId, ["runs", "messages"]);
+          if (cmd.onlyIfUnused === true && (usage.runs.length > 0 || usage.messages.length > 0))
+            return { sequence: yield* events.latestApplicationSequence };
+          if (usage.runs.some((r) => r.status === "running"))
+            return yield* Effect.fail("Wait for the active run before deleting this thread.");
+          const { receipt } = yield* sink.commitCommand({
+            threadId: cmd.threadId,
+            commandId: cmd.commandId,
+            commandType: cmd.type,
+            acceptedAt: now,
+            effects: [],
+            events: [
+              {
+                id: EventId.make(SecureRandom.uuidV4Unsafe()),
+                type: "thread.deleted",
+                threadId: cmd.threadId,
+                occurredAt: now,
+                payload: { ...thread, deletedAt: now, updatedAt: now },
+              },
+            ],
+          });
+          yield* changed;
+          return { sequence: receipt.resultSequence };
         }
         if (cmd.type === "run.interrupt" || cmd.type === "thread.stop")
           return yield* turns.interrupt(cmd);

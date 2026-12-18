@@ -33,6 +33,7 @@ export const environment: ServerConfig["environment"] = {
     scheduledTaskGateScripts: true,
     cloudProjectResources: true,
     inlineMessageContext: true,
+    sideChats: true,
     threadGroups: true,
     threadStop: true,
   },

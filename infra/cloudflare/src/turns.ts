@@ -1120,16 +1120,26 @@ const make = Effect.fn("Turns.make")(function* (
       message,
       yield* Effect.promise(() => expandMessagePrompt(message.text, message.context)),
     );
-    if (session.handoff === runId) {
-      const { projection } = yield* projections.getThreadSnapshot(threadId);
+    const recentHistory = Effect.fn("Turns.recentHistory")(function* (
+      sourceId: ThreadId,
+      minOrdinal: number,
+      includeRunningUser = false,
+    ) {
+      const { projection } = yield* projections.getThreadSnapshot(sourceId);
       const completed = new Set(
         projection.runs
-          .filter((r) => r.ordinal >= session.since && r.status === "completed")
+          .filter((r) => r.ordinal >= minOrdinal && r.status === "completed")
           .map((r) => r.id),
       );
+      const runningIds = includeRunningUser
+        ? new Set(projection.runs.filter((r) => r.status === "running").map((r) => r.id))
+        : undefined;
       let history = "";
       for (const m of projection.messages.toReversed()) {
-        if (!m.runId || !completed.has(m.runId)) continue;
+        if (!m.runId) continue;
+        const ok =
+          completed.has(m.runId) || (m.role === "user" && Boolean(runningIds?.has(m.runId)));
+        if (!ok) continue;
         const body =
           m.role === "user"
             ? yield* Effect.promise(() => expandMessagePrompt(m.text, m.context))
@@ -1138,6 +1148,18 @@ const make = Effect.fn("Turns.make")(function* (
         if (line.length + history.length > 32000) break;
         history = line + history;
       }
+      return history;
+    });
+    if (run.ordinal === 1 && thread.lineage.sideChat === true && thread.lineage.parentThreadId) {
+      const parentHistory = yield* recentHistory(thread.lineage.parentThreadId, 1, true);
+      if (parentHistory)
+        prompt =
+          "Parent thread conversation (side chat context — answer the user's question directly):\n" +
+          parentHistory +
+          "\nSide chat message:\n" +
+          prompt;
+    } else if (session.handoff === runId) {
+      const history = yield* recentHistory(threadId, session.since);
       if (history)
         prompt =
           "Recent conversation before a model switch (for context):\n" +

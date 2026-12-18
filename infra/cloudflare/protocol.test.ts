@@ -2568,3 +2568,197 @@ it.live("supports watch_set with @hand gate, stdout wake, and self-removal", () 
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("supports side chats with parent history context and onlyIfUnused cleanup", () =>
+  Effect.gen(function* () {
+    const turnRequests = yield* Queue.unbounded<{ socket: WebSocket; frame: string }>();
+    const relay = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocketServer>((resolve) => {
+            const server: WebSocketServer = new WebSocketServer(
+              { port: 0, host: "127.0.0.1" },
+              () => resolve(server),
+            );
+            server.on("connection", (socket: WebSocket) =>
+              socket.on("message", (data: WebSocket.RawData) => {
+                const frame = data.toString();
+                const parsed = JSON.parse(frame) as { model?: string; tools?: unknown[] };
+                if (parsed.model === "gpt-6-luna" && parsed.tools?.length === 0) {
+                  for (const event of [
+                    { type: "response.output_text.delta", delta: "Side chat title" },
+                    { type: "response.completed", response: { id: "resp_title", output: [] } },
+                  ])
+                    socket.send(JSON.stringify(event));
+                  return;
+                }
+                Queue.offerUnsafe(turnRequests, { socket, frame });
+                const answer = frame.includes("What about Plasma sampling")
+                  ? "Plasma sampling needs reconciliation."
+                  : "Silver handles Mainnet execution.";
+                for (const event of [
+                  { type: "response.created", response: { id: "resp_sc" } },
+                  {
+                    type: "response.output_item.done",
+                    output_index: 0,
+                    item: {
+                      type: "message",
+                      id: "msg_sc",
+                      role: "assistant",
+                      status: "completed",
+                      content: [{ type: "output_text", text: answer, annotations: [] }],
+                    },
+                  },
+                  { type: "response.completed", response: { id: "resp_sc", output: [] } },
+                ])
+                  socket.send(JSON.stringify(event));
+              }),
+            );
+          }),
+      ),
+      (server) =>
+        Effect.sync(() => {
+          for (const client of server.clients) client.terminate();
+          server.close();
+        }),
+    );
+    const address = relay.address();
+    NodeAssert.ok(address && typeof address === "object");
+    const { start, token } = yield* prepare({
+      CODEX_RELAY_PORT: String(address.port),
+      CODEX_RELAY_TOKEN: "test",
+    });
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+    const config = yield* client["server.getConfig"]({});
+    NodeAssert.equal(config.environment.capabilities.sideChats, true);
+
+    const { projectId } = yield* client["projects.ensureScratch"]({});
+    const parentId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.create",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: parentId,
+      projectId,
+      title: "Silver migration",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+      initialMessage: {
+        messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+        text: "Summarize the Silver migration plan.",
+        attachments: [],
+      },
+    });
+    yield* Queue.take(turnRequests);
+    const parentPull = yield* Stream.toPull(
+      client["orchestration.subscribeThread"]({ threadId: parentId }),
+    );
+    for (;;) {
+      const updates = yield* parentPull;
+      if (
+        updates.some(
+          (u) =>
+            u.kind === "snapshot" &&
+            u.projection.runs.length === 1 &&
+            u.projection.runs[0]?.status === "completed",
+        )
+      )
+        break;
+    }
+
+    // Unused side chat is deleted by thread.delete(onlyIfUnused: true).
+    const unusedSideId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.fork",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      sourceThreadId: parentId,
+      targetThreadId: unusedSideId,
+      sourcePoint: { type: "latest_stable" },
+      title: "Side chat",
+      sideChat: true,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.delete",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: unusedSideId,
+      onlyIfUnused: true,
+    });
+    const deletedExit = yield* Effect.exit(
+      client["orchestration.getThreadProjection"]({ threadId: unusedSideId }),
+    );
+    NodeAssert.equal(deletedExit._tag, "Failure");
+
+    // Used side chat inherits parent conversation on first turn and survives onlyIfUnused delete.
+    const sideId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    const forkCmdId = CommandId.make(SecureRandom.uuidV4Unsafe());
+    const forkCmd = {
+      type: "thread.fork" as const,
+      commandId: forkCmdId,
+      sourceThreadId: parentId,
+      targetThreadId: sideId,
+      sourcePoint: { type: "latest_stable" as const },
+      title: "Side chat",
+      sideChat: true,
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+    };
+    yield* client["orchestration.dispatchCommand"](forkCmd);
+    // Idempotent retry of the same fork command succeeds.
+    yield* client["orchestration.dispatchCommand"](forkCmd);
+
+    yield* client["orchestration.dispatchCommand"]({
+      type: "message.dispatch",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: sideId,
+      messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+      text: "What about Plasma sampling?",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+    const sideReq = yield* Queue.take(turnRequests);
+    NodeAssert.ok(
+      sideReq.frame.includes("Silver handles Mainnet execution."),
+      "expected parent history in side chat prompt",
+    );
+    NodeAssert.ok(
+      sideReq.frame.includes("What about Plasma sampling?"),
+      "expected side chat message in prompt",
+    );
+
+    const sidePull = yield* Stream.toPull(
+      client["orchestration.subscribeThread"]({ threadId: sideId }),
+    );
+    for (;;) {
+      const updates = yield* sidePull;
+      if (
+        updates.some(
+          (u) =>
+            u.kind === "snapshot" &&
+            u.projection.runs.length === 1 &&
+            u.projection.runs[0]?.status === "completed",
+        )
+      )
+        break;
+    }
+
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.delete",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: sideId,
+      onlyIfUnused: true,
+    });
+    const keptProj = yield* client["orchestration.getThreadProjection"]({ threadId: sideId });
+    NodeAssert.equal(keptProj.thread.deletedAt, null);
+    NodeAssert.equal(keptProj.thread.lineage.sideChat, true);
+    NodeAssert.equal(keptProj.thread.lineage.parentThreadId, parentId);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
