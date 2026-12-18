@@ -1,30 +1,12 @@
-import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { Board } from "nanocode-ts";
 import { describe, expect, it } from "vite-plus/test";
 import { FeedbackStore } from "./feedback.ts";
 
-function memoryStorage(): DurableObjectStorage {
-  const map = new Map<string, unknown>();
-  return {
-    kv: {
-      get: <T>(key: string) => map.get(key) as T | undefined,
-      put: (key: string, value: unknown) => {
-        map.set(key, value);
-      },
-      delete: (key: string) => map.delete(key),
-      list: <T>({ prefix = "" }: { prefix?: string } = {}) =>
-        Array.from(map.entries())
-          .filter(([k]) => k.startsWith(prefix))
-          .toSorted(([a], [b]) => a.localeCompare(b)) as [string, T][],
-    },
-  } as unknown as DurableObjectStorage;
-}
-
 describe("FeedbackStore backed by Nanocode Board", () => {
-  it("posts reports to the Board, gates on readyCount, and supports claim/reply/finish lifecycle", async () => {
+  it("posts reports to the Board, gates on readyCount, and supports claim/release/reply/finish", async () => {
     const sql = await Board.memorySql();
     let board: Board.Board | undefined;
-    const store = new FeedbackStore(memoryStorage(), async () => {
+    const store = new FeedbackStore(async () => {
       board ??= await Board.open({
         sql,
         scope: "fleet-feedback",
@@ -97,13 +79,22 @@ describe("FeedbackStore backed by Nanocode Board", () => {
       summary: "Verified label persistence across bwrap shells.",
     })) as { ok: boolean };
     expect(finished.ok).toBe(true);
-
     expect(await store.readyCount()).toBe(0);
-    expect(store.list()).toHaveLength(0);
 
-    const summary = await store.summary();
-    expect(summary).toHaveLength(1);
-    expect(summary[0]).toMatchObject({
+    const done = (await store.boardAction({ action: "list", status: "done" })) as {
+      tasks: {
+        id: string;
+        scope: string;
+        title: string;
+        stage: string;
+        kind?: string;
+        host?: string;
+        outcome?: string;
+        replies: { body: string }[];
+      }[];
+    };
+    expect(done.tasks).toHaveLength(1);
+    expect(done.tasks[0]).toMatchObject({
       id: submitted.id,
       scope: "fleet-feedback",
       title: "Browser label drops across Bash calls",
@@ -112,7 +103,9 @@ describe("FeedbackStore backed by Nanocode Board", () => {
       host: "lab-1",
       outcome: "Verified label persistence across bwrap shells.",
     });
-    expect(summary[0]?.replies.some((r) => r.body.includes("t3-agent-browser.service"))).toBe(true);
+    expect(done.tasks[0]?.replies.some((r) => r.body.includes("t3-agent-browser.service"))).toBe(
+      true,
+    );
 
     await board?.close();
     sql.close();

@@ -192,7 +192,7 @@ export class Environment extends DurableObject<Env> {
     this.storage = ctx.storage;
     this.releases = new Releases(ctx.storage);
     this.machine = new Machines(ctx.storage, env.HANDS);
-    this.feedback = new FeedbackStore(ctx.storage, () =>
+    this.feedback = new FeedbackStore(() =>
       Board.open({
         module: boardModule,
         sql: Sql.create(ctx.storage),
@@ -442,15 +442,6 @@ export class Environment extends DurableObject<Env> {
         return new Response(null, { status: 426 });
       return this.machine.attach(request);
     }
-    if (path === "/machine/feedback" && request.method === "GET") {
-      const authHeader = request.headers.get("Authorization");
-      const expected = this.env.T3_ADMIN ? this.env.T3_MACHINE : this.env.T3_TOKEN;
-      if (!(await bearerMatches(authHeader, expected))) return new Response(null, { status: 401 });
-      return Response.json(
-        { reports: this.feedback.list() },
-        { headers: { "Cache-Control": "no-store" } },
-      );
-    }
     if (path === "/machine/feedback" && request.method === "POST") {
       const authHeader = request.headers.get("Authorization");
       const isMachine = await bearerMatches(
@@ -490,16 +481,6 @@ export class Environment extends DurableObject<Env> {
           { status: 400 },
         );
       }
-    }
-    if (path === "/machine/feedback/ack" && request.method === "POST") {
-      const authHeader = request.headers.get("Authorization");
-      const expected = this.env.T3_ADMIN ? this.env.T3_MACHINE : this.env.T3_TOKEN;
-      if (!(await bearerMatches(authHeader, expected))) return new Response(null, { status: 401 });
-      const body = await request.json<{ ids?: string[] }>().catch(() => ({ ids: [] }));
-      return Response.json(
-        { acked: this.feedback.ack(Array.isArray(body.ids) ? body.ids : []) },
-        { headers: { "Cache-Control": "no-store" } },
-      );
     }
     if (this.env.T3_ADMIN) {
       const history = path.match(/^\/admin\/projects\/([a-f0-9-]{36})\/(revisions|seed)$/);
@@ -703,7 +684,6 @@ export default {
         "/peer",
         "/machine",
         "/machine/feedback",
-        "/machine/feedback/ack",
         "/api/auth/session",
         "/api/auth/browser-session",
         "/api/orchestration/shell",

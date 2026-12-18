@@ -1,22 +1,8 @@
-import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { Board, type Contracts } from "nanocode-ts";
 
 export type FeedbackKind = "bug" | "kink" | "improvement";
-
-export type BoardTaskSummary = {
-  id: string;
-  scope: string;
-  title: string;
-  stage: string;
-  kind?: string;
-  host?: string;
-  details?: string;
-  outcome?: string;
-  replies: { by: string; body: string }[];
-  createdAt?: string;
-};
 
 export type FeedbackReport = {
   id: string;
@@ -33,8 +19,6 @@ export type FeedbackReport = {
   created_at: string;
 };
 
-const PREFIX = "feedback:";
-const MAX_PENDING = 200;
 const BOARD_SCOPE = "fleet-feedback";
 const CLAIM_LEASE_MS = 60 * 60 * 1000;
 const CLOSED_STAGES = new Set(["done", "failed", "cancelled"]);
@@ -147,7 +131,7 @@ function formatOutcome(outcome: Board.Outcome | undefined): string | undefined {
   return "done" in outcome ? outcome.done : outcome.failed;
 }
 
-function toSummary(task: Board.Task): BoardTaskSummary {
+function toSummary(task: Board.Task) {
   const report = parseReport(task.spec);
   const title = (report?.title || task.spec).trim().slice(0, 200);
   const kind = report?.kind ?? task.labels.kind;
@@ -175,43 +159,19 @@ function toSummary(task: Board.Task): BoardTaskSummary {
 }
 
 export class FeedbackStore {
-  private readonly storage: DurableObjectStorage;
   private readonly openBoardFn: () => Promise<Board.Board>;
   private boardPromise: Promise<Board.Board> | undefined;
 
-  constructor(storage: DurableObjectStorage, openBoard: () => Promise<Board.Board>) {
-    this.storage = storage;
+  constructor(openBoard: () => Promise<Board.Board>) {
     this.openBoardFn = openBoard;
   }
 
   private async board(): Promise<Board.Board> {
     if (!this.boardPromise) {
-      this.boardPromise = this.openBoardFn()
-        .then(async (b) => {
-          // Backfill any pre-existing KV reports onto the Board once (idempotent via key).
-          for (const report of this.list()) {
-            await b
-              .post(
-                {
-                  id: report.id,
-                  spec: JSON.stringify(report),
-                  labels: {
-                    kind: report.kind,
-                    host: report.host,
-                    project: report.project,
-                    status: "triage",
-                  },
-                },
-                { key: report.id },
-              )
-              .catch(() => {});
-          }
-          return b;
-        })
-        .catch((error) => {
-          this.boardPromise = undefined;
-          throw error;
-        });
+      this.boardPromise = this.openBoardFn().catch((error) => {
+        this.boardPromise = undefined;
+        throw error;
+      });
     }
     return this.boardPromise;
   }
@@ -221,12 +181,6 @@ export class FeedbackStore {
     const created_at = DateTime.formatIso(now);
     const id = `${DateTime.toEpochMillis(now)}-${SecureRandom.uuidV4Unsafe().slice(0, 8)}`;
     const full: FeedbackReport = { id, created_at, ...report };
-    const existing = Array.from(this.storage.kv.list<FeedbackReport>({ prefix: PREFIX }));
-    if (existing.length >= MAX_PENDING) {
-      const oldest = existing[0]?.[0];
-      if (oldest) this.storage.kv.delete(oldest);
-    }
-    this.storage.kv.put(PREFIX + id, full);
     const b = await this.board();
     await b.post(
       {
@@ -239,35 +193,9 @@ export class FeedbackStore {
     return full;
   }
 
-  list(): FeedbackReport[] {
-    return Array.from(this.storage.kv.list<FeedbackReport>({ prefix: PREFIX }), ([, v]) => v);
-  }
-
-  ack(ids: readonly string[]): number {
-    let removed = 0;
-    for (const id of ids) {
-      if (typeof id === "string" && id && this.storage.kv.delete(PREFIX + id)) removed++;
-    }
-    return removed;
-  }
-
   async readyCount(): Promise<number> {
     const b = await this.board();
     return (await b.ready()).length;
-  }
-
-  async summary(limit = 50): Promise<BoardTaskSummary[]> {
-    const b = await this.board();
-    const all = await b.tasks();
-    return all
-      .toSorted((x, y) => {
-        const xOpen = isOpenStage(x.stage) ? 0 : 1;
-        const yOpen = isOpenStage(y.stage) ? 0 : 1;
-        if (xOpen !== yOpen) return xOpen - yOpen;
-        return y.id.localeCompare(x.id);
-      })
-      .slice(0, limit)
-      .map(toSummary);
   }
 
   async boardAction(rawInput: unknown): Promise<unknown> {
@@ -344,7 +272,6 @@ export class FeedbackStore {
         input.outcome === "failed" ? { failed: summary } : { done: summary };
       const res = await b.finish(id, claim, outcome);
       if (!res.ok) return { error: `Finish failed: ${res.rejection.kind}` };
-      this.ack([id]);
       return { ok: true, id, outcome: input.outcome === "failed" ? "failed" : "done" };
     }
 
@@ -355,7 +282,6 @@ export class FeedbackStore {
           : "Cancelled.";
       const res = await b.cancel(id, reason);
       if (!res.ok) return { error: `Cancel failed: ${res.rejection.kind}` };
-      this.ack([id]);
       return { ok: true, id, cancelled: true };
     }
 
