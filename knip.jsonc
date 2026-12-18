@@ -174,7 +174,14 @@
         "src/sqlite.ts!",
         "schema.ts",
         "protocol.test.ts",
+        // CLIs run by path.
+        "launch-agent.mjs",
+        "frontend-sync.mjs",
+        // wrangler.jsonc aliases ./plotBundle.ts to this file.
+        "src/plotBundle.worker.ts!",
       ],
+      // schema.ts reads their dist bundles by path.
+      "ignoreDependencies": ["@observablehq/plot", "d3"],
     },
     "infra/state-key": {
       "entry": ["alchemy.run.ts!"],
