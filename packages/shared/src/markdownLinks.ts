@@ -2,6 +2,7 @@
 // Use the parser properly, otherwise we'll end up writing a sloppy regex Markdown
 // parser inside our own Markdown plugins.
 
+/// <reference types="remark-math" />
 import type { ElementContent } from "hast";
 import type { PhrasingContent } from "mdast";
 import { decodeString } from "micromark-util-decode-string";
