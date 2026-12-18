@@ -30,7 +30,7 @@
     "@effect/sql-sqlite-do": "catalog:",
     "@t3tools/contracts": "workspace:*",
     "effect": "catalog:",
-    "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-a4c8bfd/nanocode-ts-a4c8bfd.tgz"
+    "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-405c3b6/nanocode-ts-405c3b6.tgz"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "catalog:",
