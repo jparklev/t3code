@@ -3342,7 +3342,18 @@ it.live(
       }
       NodeAssert.ok(proposalReqId, "expected climb to emit a native file-change proposal");
 
-      // Verify live Observable Plot artifact was published and its 'state' query returns completed climb data.
+      // Verify live Observable Plot artifact was published, rendered inline via publish_artifact,
+      // and its 'state' query returns completed climb data.
+      const proj = yield* client["orchestration.getThreadProjection"]({ threadId });
+      const inlineChart = proj.turnItems.find(
+        (i) =>
+          i.type === "dynamic_tool" &&
+          i.toolName === "publish_artifact" &&
+          i.status === "completed" &&
+          typeof i.output === "string" &&
+          i.output.includes('"htmlRender"'),
+      );
+      NodeAssert.ok(inlineChart, "expected climb_start to emit an inline publish_artifact item");
       const resourcesRes = yield* client["cloudProject.resources"]({ projectId });
       const climbArt = (resourcesRes.artifacts ?? []).find((a) => a.title.startsWith("Climb"));
       NodeAssert.ok(climbArt, "expected Climb live artifact in project artifacts");

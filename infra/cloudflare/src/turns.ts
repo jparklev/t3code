@@ -45,6 +45,7 @@ import type { Env } from "./worker.ts";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { modelSelectionsEqual } from "../../../packages/shared/src/model.ts";
+import { PUBLISH_ARTIFACT_TOOL_NAME } from "../../../packages/shared/src/htmlRender.ts";
 
 import { readSettings } from "./browser.ts";
 import { makeSchedule, supported } from "./schedule.ts";
@@ -579,7 +580,7 @@ function rowEvents(
               title: row.title || null,
               input: row.name === "js" ? { code: row.input } : { input: row.input },
             };
-  return [
+  const events: OrchestrationV2DomainEvent[] = [
     {
       id: EventId.make(uuid()),
       type: "turn-item.updated",
@@ -588,6 +589,30 @@ function rowEvents(
       payload,
     },
   ];
+  if (
+    payload.type === "dynamic_tool" &&
+    payload.toolName === "climb_start" &&
+    status === "completed" &&
+    typeof payload.output === "string" &&
+    payload.output.includes('"htmlRender"')
+  ) {
+    events.push({
+      id: EventId.make(uuid()),
+      type: "turn-item.updated",
+      threadId: run.threadId,
+      occurredAt: now,
+      payload: {
+        ...base,
+        id: TurnItemId.make(id + ":artifact"),
+        type: "dynamic_tool",
+        toolName: PUBLISH_ARTIFACT_TOOL_NAME,
+        title: payload.title,
+        input: {},
+        output: payload.output,
+      },
+    });
+  }
+  return events;
 }
 
 const make = Effect.fn("Turns.make")(function* (
