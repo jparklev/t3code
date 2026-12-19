@@ -386,9 +386,9 @@ export const handlers = (
               return yield* Effect.fail("Unknown or resolved proposal.");
             if (decision !== "accept" && decision !== "decline" && decision !== "cancel")
               return yield* Effect.fail("Apply or discard this proposal.");
-            if (turns.active(thread.projectId))
+            if (decision === "accept" && turns.active(thread.projectId))
               return yield* Effect.fail(
-                "Wait for this project’s turn to finish before reviewing changes.",
+                "Wait for this project’s turn to finish before applying changes.",
               );
             const error = yield* Effect.tryPromise({
               try: async () =>

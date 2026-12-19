@@ -933,6 +933,7 @@ const make = Effect.fn("Turns.make")(function* (
         if (!task.completedAt) yield* stop(task).pipe(Effect.ignore);
       }
     }
+    yield* flushDeferredClimbProposals(thread.projectId, now);
     const promoted = events.some((e) => e.type === "run.updated" && e.payload.status === "running");
     yield* changed;
     if (promoted) kick?.();
@@ -1278,6 +1279,7 @@ const make = Effect.fn("Turns.make")(function* (
         const runId = RunId.make(requestId);
         const run = yield* projections.getRun(threadId, runId);
         if (run?.status !== "running") return;
+        const thread = yield* projections.findThread(threadId);
         const message = yield* projections.getRunMessage(threadId, runId);
         const now = yield* DateTime.now;
         const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
@@ -1345,6 +1347,9 @@ const make = Effect.fn("Turns.make")(function* (
             ),
             db.withTransaction,
             Effect.andThen(schedule.arm),
+            Effect.andThen(
+              thread ? flushDeferredClimbProposals(thread.projectId, now) : Effect.void,
+            ),
             Effect.andThen(changed),
             Effect.andThen(
               Effect.sync(() => {
@@ -1878,6 +1883,37 @@ const make = Effect.fn("Turns.make")(function* (
       Effect.catch((e) => Effect.succeed({ error: typeof e === "string" ? e : String(e) })),
     );
   });
+  type DeferredClimbProposal = {
+    projectId: string;
+    threadId: string;
+    runId: string;
+    climbId: string;
+    title: string;
+    edits: Edit[];
+  };
+  const flushDeferredClimbProposals = Effect.fn("Turns.flushDeferredClimbProposals")(function* (
+    projectId: string,
+    now: DateTime.Utc,
+  ) {
+    if (active(projectId)) return;
+    const prefix = `pendingClimb:${projectId}:`;
+    const entries = [...storage.kv.list<DeferredClimbProposal>({ prefix })];
+    if (!entries.length) return;
+    const events = entries.flatMap(([, p]) =>
+      proposalEvents(
+        {
+          id: NodeId.make(p.climbId),
+          threadId: ThreadId.make(p.threadId),
+          runId: RunId.make(p.runId),
+          updatedAt: now,
+          title: p.title,
+        },
+        p.edits,
+      ),
+    );
+    if (events.length) yield* sink.write({ events });
+    for (const [key] of entries) storage.kv.delete(key);
+  });
   const emitClimbProposal = Effect.fn("Turns.emitClimbProposal")(function* (
     projectId: string,
     threadId: string,
@@ -1891,20 +1927,35 @@ const make = Effect.fn("Turns.make")(function* (
     const rid = RunId.make(runId);
     const now = yield* DateTime.now;
     yield* Effect.promise(() => env.PROJECT.getByName(projectId).saveProposal(climbId, edits));
-    const events = proposalEvents(
-      {
-        id: NodeId.make(climbId),
-        threadId: tid,
-        runId: rid,
-        updatedAt: now,
-        title,
-      },
-      edits,
+    yield* serial(
+      Effect.gen(function* () {
+        if (active(projectId)) {
+          storage.kv.put<DeferredClimbProposal>(`pendingClimb:${projectId}:${climbId}`, {
+            projectId,
+            threadId,
+            runId,
+            climbId,
+            title,
+            edits,
+          });
+          return;
+        }
+        const events = proposalEvents(
+          {
+            id: NodeId.make(climbId),
+            threadId: tid,
+            runId: rid,
+            updatedAt: now,
+            title,
+          },
+          edits,
+        );
+        if (events.length) {
+          yield* sink.write({ events });
+          yield* changed;
+        }
+      }),
     );
-    if (events.length) {
-      yield* serial(sink.write({ events }));
-      yield* changed;
-    }
   });
   return {
     peers,

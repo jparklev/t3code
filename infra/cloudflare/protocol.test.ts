@@ -3151,6 +3151,15 @@ it.live(
     Effect.gen(function* () {
       let respSeq = 0;
       let legCalls = 0;
+      let releaseParent: (() => void) | undefined;
+      let markParentHeld!: () => void;
+      const parentHeld = new Promise<void>((r) => {
+        markParentHeld = r;
+      });
+      let markLeg2Sent!: () => void;
+      const leg2Sent = new Promise<void>((r) => {
+        markLeg2Sent = r;
+      });
       const relay = yield* Effect.acquireRelease(
         Effect.promise(
           () =>
@@ -3209,18 +3218,39 @@ it.live(
                     ]);
                     return;
                   }
-                  if (frame.includes("call_climb_start")) {
-                    send([
-                      {
-                        type: "message",
-                        id: "msg_parent_done",
-                        role: "assistant",
-                        status: "completed",
-                        content: [
-                          { type: "output_text", text: "Climb launched.", annotations: [] },
-                        ],
-                      },
-                    ]);
+                  if (frame.includes("call_climb_start") || frame.includes("call_climb_status_")) {
+                    // Wait until climb_status reports proposalEmitted:true while the parent turn
+                    // is still open, so we prove the climb proposal is deferred until turn end.
+                    if (
+                      frame.includes('\\"proposalEmitted\\":true') ||
+                      frame.includes('"proposalEmitted":true')
+                    ) {
+                      releaseParent = () =>
+                        send([
+                          {
+                            type: "message",
+                            id: "msg_parent_done",
+                            role: "assistant",
+                            status: "completed",
+                            content: [
+                              { type: "output_text", text: "Climb launched.", annotations: [] },
+                            ],
+                          },
+                        ]);
+                      markParentHeld();
+                      return;
+                    }
+                    void leg2Sent.then(() =>
+                      send([
+                        {
+                          type: "function_call",
+                          id: `fc_climb_status_${respSeq}`,
+                          call_id: `call_climb_status_${respSeq}`,
+                          name: "climb_status",
+                          arguments: "{}",
+                        },
+                      ]),
+                    );
                     return;
                   }
                   // Worker leg: write improved score, then call climb_eval, then finish leg.
@@ -3265,6 +3295,7 @@ it.live(
                       ],
                     },
                   ]);
+                  if (legCalls >= 2) markLeg2Sent();
                 }),
               );
             }),
@@ -3323,37 +3354,8 @@ it.live(
         },
       });
 
-      // Wait for parent turn + 2 clean-reset climb legs + emitted proposal via live thread stream.
-      const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
-      let proposalReqId: string | undefined;
-      for (;;) {
-        const updates = yield* pull;
-        for (const u of updates) {
-          if (u.kind !== "snapshot") continue;
-          const pending = u.projection.runtimeRequests.find(
-            (r) => r.kind === "file-change" && r.status === "pending",
-          );
-          if (pending) {
-            proposalReqId = pending.id;
-            break;
-          }
-        }
-        if (proposalReqId) break;
-      }
-      NodeAssert.ok(proposalReqId, "expected climb to emit a native file-change proposal");
-
-      // Verify live Observable Plot artifact was published, rendered inline via publish_artifact,
-      // and its 'state' query returns completed climb data.
-      const proj = yield* client["orchestration.getThreadProjection"]({ threadId });
-      const inlineChart = proj.turnItems.find(
-        (i) =>
-          i.type === "dynamic_tool" &&
-          i.toolName === "publish_artifact" &&
-          i.status === "completed" &&
-          typeof i.output === "string" &&
-          i.output.includes('"htmlRender"'),
-      );
-      NodeAssert.ok(inlineChart, "expected climb_start to emit an inline publish_artifact item");
+      // Wait until both climb legs finish and emitClimbProposal ran while the parent turn is still open.
+      yield* Effect.promise(() => parentHeld);
       const resourcesRes = yield* client["cloudProject.resources"]({ projectId });
       const climbArt = (resourcesRes.artifacts ?? []).find((a) => a.title.startsWith("Climb"));
       NodeAssert.ok(climbArt, "expected Climb live artifact in project artifacts");
@@ -3372,6 +3374,48 @@ it.live(
       NodeAssert.equal(climbState.baselineScore, 100);
       NodeAssert.equal(climbState.bestScore, 17);
       NodeAssert.equal(climbState.legsCompleted, 2);
+
+      // While the parent turn is still running, the climb proposal must remain deferred so the
+      // thread stays Working instead of flipping to an un-actionable Approval state.
+      const projWhileRunning = yield* client["orchestration.getThreadProjection"]({ threadId });
+      NodeAssert.equal(projWhileRunning.runs[0]?.status, "running");
+      NodeAssert.equal(
+        projWhileRunning.runtimeRequests.some((r) => r.kind === "file-change"),
+        false,
+        "expected climb proposal to stay deferred while project turn is running",
+      );
+
+      // Subscribe before releasing the parent turn, then verify the deferred proposal flushes on finish.
+      const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
+      releaseParent?.();
+      let proposalReqId: string | undefined;
+      for (;;) {
+        const updates = yield* pull;
+        for (const u of updates) {
+          if (u.kind !== "snapshot") continue;
+          const pending = u.projection.runtimeRequests.find(
+            (r) => r.kind === "file-change" && r.status === "pending",
+          );
+          if (pending) {
+            proposalReqId = pending.id;
+            break;
+          }
+        }
+        if (proposalReqId) break;
+      }
+      NodeAssert.ok(proposalReqId, "expected deferred climb proposal to flush when turn finishes");
+
+      // Verify inline publish_artifact item was emitted for climb_start.
+      const proj = yield* client["orchestration.getThreadProjection"]({ threadId });
+      const inlineChart = proj.turnItems.find(
+        (i) =>
+          i.type === "dynamic_tool" &&
+          i.toolName === "publish_artifact" &&
+          i.status === "completed" &&
+          typeof i.output === "string" &&
+          i.output.includes('"htmlRender"'),
+      );
+      NodeAssert.ok(inlineChart, "expected climb_start to emit an inline publish_artifact item");
 
       // Accept the winning climb proposal and verify score.txt is updated to 17.
       yield* client["orchestration.dispatchCommand"]({
