@@ -238,6 +238,9 @@ export async function runAgent(input: {
   projectInstructions?: string | undefined;
   hands?: AttachedHands | undefined;
   pollControl?: () => Promise<TurnControl>;
+  signal?: AbortSignal | undefined;
+  workspaceTools?: Contracts.WorkspaceTools | undefined;
+  subagents?: boolean | undefined;
 }) {
   const claude = "opus" in input.inference || "claudePlan" in input.inference;
   const neon = "neon" in input.inference || "neonPlan" in input.inference;
@@ -247,16 +250,15 @@ export async function runAgent(input: {
     (!claude && !neon && !("key" in input.inference));
   const loader = "loader" in input.inference ? input.inference.loader : undefined;
   const orchestration = loader && !neon ? "code_mode" : "direct";
-  const cells =
-    loader && !neon
-      ? HostCells.create({
-          evaluate: LoaderCells.create({ loader }),
-          workspace: { host: input.workspace, root: "/workspace" },
-          async fetch() {
-            throw new Error("Network access is disabled for code cells.");
-          },
-        })
-      : undefined;
+  const cells = loader
+    ? HostCells.create({
+        evaluate: LoaderCells.create({ loader }),
+        workspace: { host: input.workspace, root: "/workspace" },
+        async fetch() {
+          throw new Error("Network access is disabled for code cells.");
+        },
+      })
+    : undefined;
   const queue = cells && input.delegation && cellDelegation(input.delegation.host);
   const { publish, flush } = timeline(input.requestId, (rows) =>
     input.progress({
@@ -266,6 +268,11 @@ export async function runAgent(input: {
     }),
   );
   const stop = new AbortController();
+  const onExternalAbort = () => stop.abort();
+  if (input.signal) {
+    if (input.signal.aborted) stop.abort();
+    else input.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   const runtime = await AgentRuntime.instantiate(nanocode, input.sql, {
     live: publish,
     published: publish,
@@ -306,8 +313,8 @@ export async function runAgent(input: {
         : subscription
           ? "https://chatgpt.com/backend-api/codex"
           : api;
-    const attachedHands = !neon && input.hands?.attached.length ? input.hands : undefined;
-    const subagents = !neon && !("signal" in input.inference);
+    const attachedHands = input.hands?.attached.length ? input.hands : undefined;
+    const subagents = input.subagents ?? (!neon && !("signal" in input.inference) && !input.signal);
     await runtime.open(
       {
         provider,
@@ -320,7 +327,7 @@ export async function runAgent(input: {
         session_id: input.session,
         scope: input.session,
         workspace: "/workspace",
-        workspace_tools: "all",
+        workspace_tools: input.workspaceTools ?? "all",
         ...(input.projectInstructions && !neon
           ? {
               environment: {
@@ -432,6 +439,7 @@ export async function runAgent(input: {
     return ok.message;
   } finally {
     clearInterval(controlTimer);
+    input.signal?.removeEventListener("abort", onExternalAbort);
     await runtime.dispose().catch(() => {});
     // A cell can outlive the turn. The project must not finish while its children run.
     if (!stop.signal.aborted) {

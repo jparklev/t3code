@@ -845,7 +845,13 @@ export const handlers = (
           checkedAt,
           supportedRuntimeModes: ["full-access"],
           supportsTextGeneration: false,
-          slashCommands: [],
+          slashCommands: [
+            {
+              name: "climb",
+              description: "Start, check, or stop a clean-reset optimization relay/swarm",
+              input: { hint: "[goal] (keep files, eval cmd, min/max, workers, models)" },
+            },
+          ],
           skills: [],
         })),
         availableEditors: [],

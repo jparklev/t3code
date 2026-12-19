@@ -3144,3 +3144,242 @@ it.live("supports attachments, thread organization, regular forks, and /clear", 
     yield* waitRunCount(threadId, 2);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live(
+  "supports /climb clean-reset relay, live Plot artifact query, and native proposal diff",
+  () =>
+    Effect.gen(function* () {
+      let respSeq = 0;
+      let legCalls = 0;
+      const relay = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<WebSocketServer>((resolve) => {
+              const server: WebSocketServer = new WebSocketServer(
+                { host: "127.0.0.1", port: 0 },
+                () => resolve(server),
+              );
+              server.on("connection", (socket: WebSocket) =>
+                socket.on("message", (raw: WebSocket.RawData) => {
+                  const frame = raw.toString();
+                  const send = (items: unknown[]) => {
+                    const id = `resp_climb_${++respSeq}`;
+                    socket.send(JSON.stringify({ type: "response.created", response: { id } }));
+                    for (const [output_index, item] of items.entries()) {
+                      socket.send(
+                        JSON.stringify({ type: "response.output_item.done", output_index, item }),
+                      );
+                    }
+                    socket.send(
+                      JSON.stringify({ type: "response.completed", response: { id, output: [] } }),
+                    );
+                  };
+                  if (frame.includes("short title for this")) {
+                    send([
+                      {
+                        type: "message",
+                        id: "msg_title",
+                        role: "assistant",
+                        status: "completed",
+                        content: [{ type: "output_text", text: "Climb Test", annotations: [] }],
+                      },
+                    ]);
+                    return;
+                  }
+                  // Parent turn: call climb_start once, then reply with summary.
+                  if (frame.includes("Start a climb on score.txt")) {
+                    send([
+                      {
+                        type: "function_call",
+                        id: "fc_climb_start",
+                        call_id: "call_climb_start",
+                        name: "climb_start",
+                        arguments: JSON.stringify({
+                          goal: "Minimize score.txt",
+                          keep: ["score.txt"],
+                          eval: "sh eval.sh",
+                          direction: "minimize",
+                          unit: "cycles",
+                          target: "wasm",
+                          workers: 1,
+                          maxLegs: 2,
+                          refereeEvery: 0,
+                        }),
+                      },
+                    ]);
+                    return;
+                  }
+                  if (frame.includes("call_climb_start")) {
+                    send([
+                      {
+                        type: "message",
+                        id: "msg_parent_done",
+                        role: "assistant",
+                        status: "completed",
+                        content: [
+                          { type: "output_text", text: "Climb launched.", annotations: [] },
+                        ],
+                      },
+                    ]);
+                    return;
+                  }
+                  // Worker leg: write improved score, then call climb_eval, then finish leg.
+                  if (frame.includes("Minimize score.txt") && !frame.includes("call_edit_")) {
+                    const legIdx = ++legCalls;
+                    const nextVal = legIdx === 1 ? "42" : "17";
+                    send([
+                      {
+                        type: "function_call",
+                        id: `fc_edit_${legIdx}`,
+                        call_id: `call_edit_${legIdx}`,
+                        name: "exec_command",
+                        arguments: JSON.stringify({
+                          cmd: `printf '%s\\n' ${nextVal} > /workspace/score.txt`,
+                        }),
+                      },
+                    ]);
+                    return;
+                  }
+                  if (frame.includes("call_edit_") && !frame.includes("call_eval_")) {
+                    const m = /call_edit_(\d+)/.exec(frame);
+                    const legIdx = m?.[1] ?? "1";
+                    send([
+                      {
+                        type: "function_call",
+                        id: `fc_eval_${legIdx}`,
+                        call_id: `call_eval_${legIdx}`,
+                        name: "climb_eval",
+                        arguments: "{}",
+                      },
+                    ]);
+                    return;
+                  }
+                  send([
+                    {
+                      type: "message",
+                      id: `msg_leg_${respSeq}`,
+                      role: "assistant",
+                      status: "completed",
+                      content: [
+                        { type: "output_text", text: "Leg improved score.", annotations: [] },
+                      ],
+                    },
+                  ]);
+                }),
+              );
+            }),
+        ),
+        (server) =>
+          Effect.sync(() => {
+            for (const client of server.clients) client.terminate();
+            server.close();
+          }),
+      );
+      const address = relay.address();
+      NodeAssert.ok(address && typeof address === "object");
+      const { start, token } = yield* prepare({
+        CODEX_RELAY_PORT: String(address.port),
+        CODEX_RELAY_TOKEN: "test",
+      });
+      const worker = yield* start;
+      const client = yield* connect(worker.port, token);
+
+      const config = yield* client["server.getConfig"]({});
+      NodeAssert.ok(
+        config.providers.every((p) => p.slashCommands.some((c) => c.name === "climb")),
+        "expected /climb advertised in provider slashCommands",
+      );
+
+      const { projectId } = yield* client["projects.ensureScratch"]({});
+      yield* client["projects.writeFile"]({
+        cwd: "/projects/scratch",
+        relativePath: "score.txt",
+        contents: "100\n",
+      });
+      yield* client["projects.writeFile"]({
+        cwd: "/projects/scratch",
+        relativePath: "eval.sh",
+        contents: "printf 'NANOCLIMB_SCORE=%s\\n' \"$(cat score.txt)\"\n",
+      });
+
+      const threadId = ThreadId.make(SecureRandom.uuidV4Unsafe());
+      yield* client["orchestration.dispatchCommand"]({
+        type: "thread.create",
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        threadId,
+        projectId,
+        title: "Climb Demo",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+        initialMessage: {
+          messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+          text: "Start a climb on score.txt",
+          attachments: [],
+        },
+      });
+
+      // Wait for parent turn + 2 clean-reset climb legs + emitted proposal via live thread stream.
+      const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
+      let proposalReqId: string | undefined;
+      for (;;) {
+        const updates = yield* pull;
+        for (const u of updates) {
+          if (u.kind !== "snapshot") continue;
+          const pending = u.projection.runtimeRequests.find(
+            (r) => r.kind === "file-change" && r.status === "pending",
+          );
+          if (pending) {
+            proposalReqId = pending.id;
+            break;
+          }
+        }
+        if (proposalReqId) break;
+      }
+      NodeAssert.ok(proposalReqId, "expected climb to emit a native file-change proposal");
+
+      // Verify live Observable Plot artifact was published and its 'state' query returns completed climb data.
+      const resourcesRes = yield* client["cloudProject.resources"]({ projectId });
+      const climbArt = (resourcesRes.artifacts ?? []).find((a) => a.title.startsWith("Climb"));
+      NodeAssert.ok(climbArt, "expected Climb live artifact in project artifacts");
+      const queryRes = yield* client["cloudProject.queryArtifact"]({
+        projectId,
+        artifactId: climbArt.artifactId,
+        name: "state",
+      });
+      const climbState = queryRes.data as {
+        status: string;
+        baselineScore: number;
+        bestScore: number;
+        legsCompleted: number;
+      };
+      NodeAssert.equal(climbState.status, "completed");
+      NodeAssert.equal(climbState.baselineScore, 100);
+      NodeAssert.equal(climbState.bestScore, 17);
+      NodeAssert.equal(climbState.legsCompleted, 2);
+
+      // Accept the winning climb proposal and verify score.txt is updated to 17.
+      yield* client["orchestration.dispatchCommand"]({
+        type: "runtime-request.respond",
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        threadId,
+        requestId: proposalReqId as Parameters<
+          (typeof client)["orchestration.dispatchCommand"]
+        >[0] extends infer C
+          ? C extends { type: "runtime-request.respond"; requestId: infer R }
+            ? R
+            : never
+          : never,
+        decision: "accept",
+      });
+      const updated = yield* client["projects.readFile"]({
+        cwd: "/projects/scratch",
+        relativePath: "score.txt",
+      });
+      NodeAssert.equal(updated.contents.trim(), "17");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

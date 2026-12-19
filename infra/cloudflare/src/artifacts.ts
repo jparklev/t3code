@@ -23,6 +23,7 @@ import {
 import { validCommand } from "../cloud-test/commands.ts";
 import { getPlotScripts } from "./plotBundle.ts";
 import { checkoutStream } from "./checkout.ts";
+import { isClimbId, loadClimbState } from "./climb.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 
 export const ARTIFACT_CSP =
@@ -32,6 +33,7 @@ type ParamType = "string" | "number" | "boolean";
 type QuerySpec = {
   connector?: string;
   cmd?: string;
+  climb?: string;
   input?: Record<string, unknown>;
   params?: Record<string, ParamType>;
 };
@@ -178,10 +180,13 @@ function parseQueries(raw: unknown): Record<string, QuerySpec> | string {
     if (!NAME_RE.test(name) || !isObj(v)) return `Invalid query "${name}".`;
     const connector = typeof v.connector === "string" ? v.connector.trim() : undefined;
     const cmd = typeof v.cmd === "string" ? v.cmd.trim() : undefined;
-    if (Boolean(connector) === Boolean(cmd)) return `Query "${name}" needs connector or cmd.`;
+    const climb = typeof v.climb === "string" ? v.climb.trim() : undefined;
+    const targetCount = Number(Boolean(connector)) + Number(Boolean(cmd)) + Number(Boolean(climb));
+    if (targetCount !== 1) return `Query "${name}" needs connector, cmd, or climb.`;
     if (connector && (connector.length > 64 || !CONNECTOR_RE.test(connector)))
       return `Invalid connector in "${name}".`;
     if (cmd && (cmd.length > 4096 || !validCommand(cmd))) return `Invalid command in "${name}".`;
+    if (climb && !isClimbId(climb)) return `Invalid climb in "${name}".`;
     let params: Record<string, ParamType> | undefined;
     if (v.params !== undefined) {
       if (!isObj(v.params)) return `Invalid params in "${name}".`;
@@ -196,6 +201,7 @@ function parseQueries(raw: unknown): Record<string, QuerySpec> | string {
     out[name] = {
       ...(connector ? { connector } : {}),
       ...(cmd ? { cmd } : {}),
+      ...(climb ? { climb } : {}),
       ...(v.input ? { input: v.input } : {}),
       ...(params ? { params } : {}),
     };
@@ -734,7 +740,12 @@ export class ArtifactQueryRunner {
       }
 
       let data: unknown;
-      if (spec.connector) {
+      if (spec.climb) {
+        const state = await loadClimbState(deps.bucket, projectId, spec.climb);
+        if (!state) throw new Error("Climb state not found.");
+        const { baseFiles: _b, bestFiles: _f, ...summary } = state;
+        data = summary;
+      } else if (spec.connector) {
         const res = await deps.callConnector(projectId, spec.connector, {
           ...params,
           ...spec.input,

@@ -1,6 +1,6 @@
 import { directory, linked, threadInput, signatureOf, isPost, sameThread } from "./threads.ts";
 import { threadShares } from "./resources.ts";
-import { proposalEvents } from "./proposal.ts";
+import { proposalEvents, type Edit } from "./proposal.ts";
 import { childEvents, childTask, type Peers } from "./peers.ts";
 import { cloud, cloudCodex, cloudNeon, type Delegation } from "./peerRpc.ts";
 import { releaseTask, type Releases } from "./releases.ts";
@@ -1853,12 +1853,41 @@ const make = Effect.fn("Turns.make")(function* (
       Effect.catch((e) => Effect.succeed({ error: typeof e === "string" ? e : String(e) })),
     );
   });
+  const emitClimbProposal = Effect.fn("Turns.emitClimbProposal")(function* (
+    projectId: string,
+    threadId: string,
+    runId: string,
+    climbId: string,
+    title: string,
+    edits: Edit[],
+  ) {
+    if (!edits.length) return;
+    const tid = ThreadId.make(threadId);
+    const rid = RunId.make(runId);
+    const now = yield* DateTime.now;
+    yield* Effect.promise(() => env.PROJECT.getByName(projectId).saveProposal(climbId, edits));
+    const events = proposalEvents(
+      {
+        id: NodeId.make(climbId),
+        threadId: tid,
+        runId: rid,
+        updatedAt: now,
+        title,
+      },
+      edits,
+    );
+    if (events.length) {
+      yield* serial(sink.write({ events }));
+      yield* changed;
+    }
+  });
   return {
     peers,
     stop,
     delegate,
     conversation,
     watch,
+    emitClimbProposal,
     serial,
     revision,
     details,

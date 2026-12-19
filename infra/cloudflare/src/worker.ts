@@ -8,6 +8,7 @@ import { Peers } from "./peers.ts";
 import { readHome } from "./instructions.ts";
 import { cloud, cloudCodex, cloudNeon, type Delegation, type Target } from "./peerRpc.ts";
 import { FeedbackStore, parseFeedbackInput, type FeedbackReport } from "./feedback.ts";
+import type { Edit } from "./proposal.ts";
 import { Releases } from "./releases.ts";
 
 import { Machines, type Hand } from "./machine.ts";
@@ -355,6 +356,20 @@ export class Environment extends DurableObject<Env> {
   }
   async watch(threadId: string, runId: string, input: unknown) {
     return this.services.runPromise(Effect.flatMap(Turns, (t) => t.watch(threadId, runId, input)));
+  }
+  async emitClimbProposal(
+    projectId: string,
+    threadId: string,
+    runId: string,
+    climbId: string,
+    title: string,
+    edits: Edit[],
+  ) {
+    await this.services.runPromise(
+      Effect.flatMap(Turns, (t) =>
+        t.emitClimbProposal(projectId, threadId, runId, climbId, title, edits),
+      ),
+    );
   }
   async progress(threadId: string, runId: string, update: Progress) {
     await this.services.runPromise(

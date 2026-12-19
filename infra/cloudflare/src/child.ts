@@ -3,8 +3,8 @@ import type { ModelSelection } from "@t3tools/contracts";
 import { Contracts } from "nanocode-ts";
 import { SqlFileSystem } from "nanocode-ts/bash";
 import { Sql } from "nanocode-ts/cloudflare";
-import { runAgent, type Inference } from "./agent.ts";
-import { planModel, type Hosted } from "./hosted.ts";
+import { runAgent } from "./agent.ts";
+import { inference } from "./project.ts";
 import { openRevision } from "./revisions.ts";
 import { fork } from "./fork.ts";
 import { cloud } from "./peerRpc.ts";
@@ -45,18 +45,7 @@ export async function execute(
   store: SqlFileSystem.BlobStore,
 ): Promise<ChildResult> {
   const selection = task.selection ?? cloud.modelSelection;
-  const childInference: Inference | undefined =
-    selection.instanceId === "antigravity"
-      ? env.T3_NEON
-        ? { neon: env.T3_NEON, signal }
-        : env.T3_ADMIN && env.T3_ANTIGRAVITY_PLAN === "1"
-          ? { neonPlan: planModel(env as Hosted, "antigravity"), signal }
-          : undefined
-      : env.T3_OPUS
-        ? { opus: env.T3_OPUS, signal }
-        : env.T3_ADMIN && env.T3_CLAUDE_PLAN === "1"
-          ? { claudePlan: planModel(env as Hosted, "claude"), signal }
-          : undefined;
+  const childInference = inference(env)[selection.instanceId];
   if (!childInference) throw new Error(`Cloud model ${selection.model} is unavailable.`);
   const { kv } = storage;
   const sql = Sql.create(storage);
@@ -102,6 +91,8 @@ export async function execute(
         ? "Use the private /workspace snapshot. Make requested edits there, without committing. T3 will automatically return them as a proposal for review."
         : "This is a standalone investigation in an empty workspace. Only the answer returns."),
     inference: childInference,
+    signal,
+    subagents: false,
     delegation: { tools: childTools, host: childHost },
     workspace: shell.workspace(),
     progress: async (update) => host.progress(task.threadId, task.threadId, update),

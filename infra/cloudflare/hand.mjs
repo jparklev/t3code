@@ -306,7 +306,7 @@ class Socket extends WebSocket {
               id = String(req?.id ?? "");
               const res = await workspace.run({
                 command: String(req?.command ?? ""),
-                timeout_ms: Math.min(Math.max(1000, Number(req?.timeout_ms) || 15_000), 30_000),
+                timeout_ms: Math.min(Math.max(1000, Number(req?.timeout_ms) || 15_000), 300_000),
               });
               const output = [res.stdout, res.stderr].filter(Boolean).join("\n").slice(0, 4000);
               super.send("gate_res:" + JSON.stringify({ id, exitCode: res.exit_code, output }));
