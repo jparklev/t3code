@@ -1655,8 +1655,8 @@ importers:
         specifier: 4.2.0
         version: 4.2.0(patch_hash=15c9b2ba13f36064f7632ed935b162b6be2d9ac11b85ad81bcd5cef3b667e8ca)
       nanocode-ts:
-        specifier: https://github.com/nanocodexyz/nanocode-ts/releases/download/build-405c3b6/nanocode-ts-405c3b6.tgz
-        version: https://github.com/nanocodexyz/nanocode-ts/releases/download/build-405c3b6/nanocode-ts-405c3b6.tgz(bdad3a6101efedcd4a28c24e1c91e286)
+        specifier: git+https://github.com/jparklev/nanocode-ts.git#dist-3938de5
+        version: git+https://github.com/jparklev/nanocode-ts.git#fa2f3cc7083cd4db74968e8cc7dfb20b950b98bc(bdad3a6101efedcd4a28c24e1c91e286)
     devDependencies:
       '@cloudflare/workers-types':
         specifier: 'catalog:'
@@ -12972,8 +12972,8 @@ packages:
   mz@2.7.0:
     resolution: {integrity: sha512-z81GNO7nnYMEhrGh9LeymoE4+Yr0Wn5McHIZMK5cfQCl+NDX08sCZgUc9/6MHni9IWuFLm1Z3HTCXu2z9fN62Q==}
 
-  nanocode-ts@https://github.com/nanocodexyz/nanocode-ts/releases/download/build-405c3b6/nanocode-ts-405c3b6.tgz:
-    resolution: {integrity: sha512-AWAUIDpfATyMHeE+LJM6ejMDH2ERXaYOIKmKBpKzRR6yNONo6BXi64WX/TqYWvOjhMQt03/dGGAlAoR4utj1Yg==, tarball: https://github.com/nanocodexyz/nanocode-ts/releases/download/build-405c3b6/nanocode-ts-405c3b6.tgz}
+  nanocode-ts@git+https://github.com/jparklev/nanocode-ts.git#fa2f3cc7083cd4db74968e8cc7dfb20b950b98bc:
+    resolution: {commit: fa2f3cc7083cd4db74968e8cc7dfb20b950b98bc, repo: https://github.com/jparklev/nanocode-ts.git, type: git}
     version: 1.0.0
     hasBin: true
     peerDependencies:
@@ -27704,7 +27704,7 @@ snapshots:
       object-assign: 4.1.1
       thenify-all: 1.6.0
 
-  nanocode-ts@https://github.com/nanocodexyz/nanocode-ts/releases/download/build-405c3b6/nanocode-ts-405c3b6.tgz(bdad3a6101efedcd4a28c24e1c91e286):
+  nanocode-ts@git+https://github.com/jparklev/nanocode-ts.git#fa2f3cc7083cd4db74968e8cc7dfb20b950b98bc(bdad3a6101efedcd4a28c24e1c91e286):
     dependencies:
       '@yowasp/clang': 22.0.0-git20695-13
       accounts: 1.0.0-alpha.20261117214203-d38fbea(6db1f15c2e31b1f88a5a847f387b87c9)
