@@ -3436,5 +3436,44 @@ it.live(
         relativePath: "score.txt",
       });
       NodeAssert.equal(updated.contents.trim(), "17");
+
+      // Verify bounded WS snapshots and HTTP /bounded & /history honor compaction flags.
+      const boundedPull = yield* Stream.toPull(
+        client["orchestration.subscribeThread"]({
+          threadId,
+          acceptBoundedSnapshot: true,
+          acceptCompactTurnItems: true,
+          acceptDedupedBodies: true,
+          acceptCompactItemBodies: true,
+        }),
+      );
+      const boundedBatch = yield* boundedPull;
+      const boundedSnap = boundedBatch.find((u) => u.kind === "snapshot");
+      NodeAssert.ok(boundedSnap && boundedSnap.kind === "snapshot");
+      NodeAssert.equal(boundedSnap.turnItemsOmitLocalVisible, true);
+      NodeAssert.equal(boundedSnap.projection.turnItems.length, 0);
+      NodeAssert.ok(boundedSnap.projection.visibleTurnItems.length > 0);
+      const boundedHttp = yield* Effect.promise(async () => {
+        const res = await worker.fetch(
+          `/api/orchestration/threads/${encodeURIComponent(threadId)}/bounded?compactTurnItems=1&compactItemBodies=1&dedupeBodies=1`,
+          { headers: { Authorization: "Bearer " + token } },
+        );
+        return {
+          status: res.status,
+          body: (await res.json()) as {
+            turnItemsOmitLocalVisible?: boolean;
+            projection: { turnItems: unknown[]; visibleTurnItems: unknown[] };
+          },
+        };
+      });
+      NodeAssert.equal(boundedHttp.status, 200);
+      NodeAssert.equal(boundedHttp.body.turnItemsOmitLocalVisible, true);
+      NodeAssert.equal(boundedHttp.body.projection.turnItems.length, 0);
+      const historyMissing = yield* Effect.promise(() =>
+        worker.fetch(`/api/orchestration/threads/${encodeURIComponent(threadId)}/history`, {
+          headers: { Authorization: "Bearer " + token },
+        }),
+      );
+      NodeAssert.equal(historyMissing.status, 400);
     }).pipe(Effect.provide(NodeServices.layer)),
 );

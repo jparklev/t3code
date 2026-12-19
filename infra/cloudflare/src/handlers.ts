@@ -80,6 +80,8 @@ import { ProjectStoreV2 } from "../../../apps/server/src/orchestration-v2/Projec
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { CommandReceiptStoreV2 } from "../../../apps/server/src/orchestration-v2/CommandReceiptStore.ts";
 import { planProjectCommand } from "../../../apps/server/src/orchestration-v2/ProjectCommands.ts";
+import { buildBoundedThreadStreamSnapshot } from "../../../apps/server/src/orchestration-v2/ThreadStream.ts";
+import { projectThreadProjectionForWire } from "../../../apps/server/src/orchestration-v2/WireProjection.ts";
 
 // Each RPC maps filesystem and shell failures to its own contract error.
 class WorkspaceError extends Schema.TaggedError<WorkspaceError>()("WorkspaceError", {
@@ -1321,21 +1323,39 @@ export const handlers = (
             Stream.mapEffect(() => shell("active")),
             synchronized(requestCompletionMarker),
           ),
-        "orchestration.subscribeThread": ({ threadId, requestCompletionMarker }) =>
+        "orchestration.subscribeThread": (input) =>
           SubscriptionRef.changes(revision).pipe(
             Stream.merge(
               SubscriptionRef.changes(turns.details).pipe(
                 Stream.drop(1),
-                Stream.filter((event) => event?.threadId === threadId),
+                Stream.filter((event) => event?.threadId === input.threadId),
               ),
             ),
-            Stream.mapEffect(() => serial(snapshot(threadId))),
-            Stream.map(({ snapshotSequence, projection }) => ({
-              kind: "snapshot" as const,
-              snapshotSequence,
-              projection,
-            })),
-            synchronized(requestCompletionMarker),
+            Stream.mapEffect(() =>
+              serial(
+                snapshot(input.threadId).pipe(
+                  Effect.map((snap) =>
+                    input.acceptBoundedSnapshot === true
+                      ? buildBoundedThreadStreamSnapshot({
+                          ...snap,
+                          compactTurnItems: input.acceptCompactTurnItems === true,
+                          dedupeBodies: input.acceptDedupedBodies === true,
+                          compactIds: input.acceptCompactIds === true,
+                          compactItemBodies: input.acceptCompactItemBodies === true,
+                          pruneOffWindowMessages: input.acceptPrunedOffWindowMessages === true,
+                        })
+                      : {
+                          kind: "snapshot" as const,
+                          snapshotSequence: snap.snapshotSequence,
+                          projection: projectThreadProjectionForWire(snap.projection, {
+                            compactItemBodies: input.acceptCompactItemBodies === true,
+                          }),
+                        },
+                  ),
+                ),
+              ),
+            ),
+            synchronized(input.requestCompletionMarker),
           ),
         "projects.readFile": ({ cwd, relativePath, allowMissing }) =>
           workspace(cwd, relativePath).pipe(

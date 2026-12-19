@@ -47,12 +47,26 @@ import * as EventStore from "../../../apps/server/src/orchestration-v2/EventStor
 import * as ProjectStore from "../../../apps/server/src/orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import * as Receipts from "../../../apps/server/src/orchestration-v2/CommandReceiptStore.ts";
+import { boundedSnapshotResponseFields } from "../../../apps/server/src/orchestration-v2/ThreadStream.ts";
+import {
+  buildBoundedThreadProjection,
+  decodeThreadHistoryCursor,
+  isConversationHistoryItem,
+  selectHistoryPageFromCursor,
+} from "../../../apps/server/src/orchestration-v2/threadHistoryPaging.ts";
+import {
+  compactHistoryPageForWire,
+  projectThreadProjectionForWire,
+} from "../../../apps/server/src/orchestration-v2/WireProjection.ts";
+import { dedupeHistoryPageBodies } from "../../../packages/shared/src/orchestrationV2DedupedBodies.ts";
 import ddl from "../schema.json" with { type: "json" };
 import * as Schema from "effect/Schema";
 import {
   CloudflareWsRpcGroup as group,
   OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadBoundedSnapshot,
   OrchestrationV2ThreadDetailSnapshot,
+  OrchestrationV2ThreadHistoryPage,
   ThreadId,
 } from "@t3tools/contracts";
 import { Turns, turnsLayer } from "./turns.ts";
@@ -72,6 +86,20 @@ let cachedEncodeThread:
       >
     >
   | undefined;
+let cachedEncodeBoundedThread:
+  | ReturnType<
+      typeof Schema.encodeEffect<
+        ReturnType<typeof Schema.toCodecJson<typeof OrchestrationV2ThreadBoundedSnapshot>>
+      >
+    >
+  | undefined;
+let cachedEncodeHistoryPage:
+  | ReturnType<
+      typeof Schema.encodeEffect<
+        ReturnType<typeof Schema.toCodecJson<typeof OrchestrationV2ThreadHistoryPage>>
+      >
+    >
+  | undefined;
 let cachedEncodeShell:
   | ReturnType<
       typeof Schema.encodeEffect<
@@ -84,6 +112,14 @@ const parseThreadId = (input: string) =>
 const encodeThread = (input: OrchestrationV2ThreadDetailSnapshot) =>
   (cachedEncodeThread ??= Schema.encodeEffect(
     Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot),
+  ))(input);
+const encodeBoundedThread = (input: OrchestrationV2ThreadBoundedSnapshot) =>
+  (cachedEncodeBoundedThread ??= Schema.encodeEffect(
+    Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot),
+  ))(input);
+const encodeHistoryPage = (input: OrchestrationV2ThreadHistoryPage) =>
+  (cachedEncodeHistoryPage ??= Schema.encodeEffect(
+    Schema.toCodecJson(OrchestrationV2ThreadHistoryPage),
   ))(input);
 const encodeShell = (input: OrchestrationV2ShellSnapshot) =>
   (cachedEncodeShell ??= Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ShellSnapshot)))(
@@ -596,22 +632,99 @@ export class Environment extends DurableObject<Env> {
       if (response) return response;
     }
     if (path !== "/ws") {
-      const threadId = /^\/api\/orchestration\/threads\/([^/]+)(?:\/bounded)?$/.exec(path)?.[1];
+      const threadMatch = /^\/api\/orchestration\/threads\/([^/]+)(?:\/(bounded|history))?$/.exec(
+        path,
+      );
+      const threadId = threadMatch?.[1];
+      const subroute = threadMatch?.[2];
       if (request.method !== "GET" || (!threadId && path !== "/api/orchestration/shell"))
         return new Response(null, { status: 404 });
+      const query = new URL(request.url).searchParams;
+      if (subroute === "history") {
+        const cursor = query.get("cursor");
+        if (!cursor) return Response.json({ error: "Missing history cursor." }, { status: 400 });
+        try {
+          decodeThreadHistoryCursor(cursor);
+        } catch {
+          return Response.json({ error: "Invalid history cursor." }, { status: 400 });
+        }
+      }
       const result = await this.services.runPromise(
         Effect.gen(function* () {
           const { serial } = yield* Turns;
           if (threadId) {
             const projections = yield* ProjectionStore.ProjectionStoreV2;
             const id = yield* parseThreadId(decodeURIComponent(threadId));
-            const snapshot = yield* serial(projections.getThreadSnapshot(id));
-            // This host returns the whole thread in a single history window.
+            const snap = yield* serial(projections.getThreadSnapshot(id));
+            if (subroute === "bounded") {
+              const pruneOffWindowMessages = query.get("pruneOffWindowMessages") === "1";
+              const bounded = buildBoundedThreadProjection({
+                projection: projectThreadProjectionForWire(snap.projection),
+                snapshotSequence: snap.snapshotSequence,
+                pruneOffWindowMessages,
+              });
+              return yield* encodeBoundedThread({
+                snapshotSequence: snap.snapshotSequence,
+                ...boundedSnapshotResponseFields({
+                  bounded,
+                  compactTurnItems: query.get("compactTurnItems") === "1",
+                  dedupeBodies: query.get("dedupeBodies") === "1",
+                  compactIds: query.get("compactIds") === "1",
+                  compactItemBodies: query.get("compactItemBodies") === "1",
+                }),
+              });
+            }
+            if (subroute === "history") {
+              const cursor = query.get("cursor")!;
+              const conversationOnly = query.get("view") === "conversation";
+              const wireProjection = projectThreadProjectionForWire(snap.projection);
+              const allItems = conversationOnly
+                ? wireProjection.visibleTurnItems.filter((row) =>
+                    isConversationHistoryItem(row.item),
+                  )
+                : wireProjection.visibleTurnItems;
+              const selected = selectHistoryPageFromCursor({
+                items: allItems,
+                cursor,
+                snapshotSequence: snap.snapshotSequence,
+                throughEntryId: query.get("throughEntryId") ?? undefined,
+              });
+              const messageIds = new Set(
+                selected.items.flatMap((row) =>
+                  row.item.type === "user_message" || row.item.type === "assistant_message"
+                    ? [row.item.messageId]
+                    : [],
+                ),
+              );
+              const subagentIds = new Set(
+                selected.items.flatMap((row) =>
+                  row.item.type === "subagent" ? [row.item.subagentId] : [],
+                ),
+              );
+              const messages = wireProjection.messages.filter((m) => messageIds.has(m.id));
+              const subagents = wireProjection.subagents.filter((s) => subagentIds.has(s.id));
+              const page: OrchestrationV2ThreadHistoryPage = {
+                snapshotSequence: snap.snapshotSequence,
+                items: selected.items,
+                nextCursor: selected.nextCursor,
+                hasMoreHistory: selected.hasMoreHistory,
+                ...(messages.length ? { messages } : {}),
+                ...(subagents.length ? { subagents } : {}),
+              };
+              const compacted =
+                query.get("compactItemBodies") === "1" ? compactHistoryPageForWire(page) : page;
+              const deduped =
+                query.get("dedupeBodies") === "1" ? dedupeHistoryPageBodies(compacted) : compacted;
+              return yield* encodeHistoryPage(
+                query.get("compactIds") === "1" ? { ...deduped, idTable: true as const } : deduped,
+              );
+            }
             return yield* encodeThread({
-              ...snapshot,
+              ...snap,
+              projection: projectThreadProjectionForWire(snap.projection),
               historyCursor: null,
               hasMoreHistory: false,
-              latestLocalTurnOrdinal: snapshot.projection.runs.at(-1)?.ordinal ?? null,
+              latestLocalTurnOrdinal: snap.projection.runs.at(-1)?.ordinal ?? null,
             });
           }
           const readShell = yield* makeShellReader;
