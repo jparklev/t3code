@@ -81,7 +81,11 @@ import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/Pro
 import { CommandReceiptStoreV2 } from "../../../apps/server/src/orchestration-v2/CommandReceiptStore.ts";
 import { planProjectCommand } from "../../../apps/server/src/orchestration-v2/ProjectCommands.ts";
 import { buildBoundedThreadStreamSnapshot } from "../../../apps/server/src/orchestration-v2/ThreadStream.ts";
-import { projectThreadProjectionForWire } from "../../../apps/server/src/orchestration-v2/WireProjection.ts";
+import {
+  compactThreadStreamItemForWire,
+  projectThreadProjectionForWire,
+  threadStreamEventItem,
+} from "../../../apps/server/src/orchestration-v2/WireProjection.ts";
 
 // Each RPC maps filesystem and shell failures to its own contract error.
 class WorkspaceError extends Schema.TaggedError<WorkspaceError>()("WorkspaceError", {
@@ -1323,40 +1327,113 @@ export const handlers = (
             Stream.mapEffect(() => shell("active")),
             synchronized(requestCompletionMarker),
           ),
-        "orchestration.subscribeThread": (input) =>
-          SubscriptionRef.changes(revision).pipe(
+        "orchestration.subscribeThread": (input) => {
+          const triggers = SubscriptionRef.changes(revision).pipe(
             Stream.merge(
               SubscriptionRef.changes(turns.details).pipe(
                 Stream.drop(1),
                 Stream.filter((event) => event?.threadId === input.threadId),
               ),
             ),
-            Stream.mapEffect(() =>
-              serial(
-                snapshot(input.threadId).pipe(
-                  Effect.map((snap) =>
-                    input.acceptBoundedSnapshot === true
-                      ? buildBoundedThreadStreamSnapshot({
-                          ...snap,
-                          compactTurnItems: input.acceptCompactTurnItems === true,
-                          dedupeBodies: input.acceptDedupedBodies === true,
-                          compactIds: input.acceptCompactIds === true,
-                          compactItemBodies: input.acceptCompactItemBodies === true,
-                          pruneOffWindowMessages: input.acceptPrunedOffWindowMessages === true,
-                        })
-                      : {
-                          kind: "snapshot" as const,
-                          snapshotSequence: snap.snapshotSequence,
-                          projection: projectThreadProjectionForWire(snap.projection, {
-                            compactItemBodies: input.acceptCompactItemBodies === true,
-                          }),
-                        },
+          );
+          if (input.acceptBoundedSnapshot !== true) {
+            return triggers.pipe(
+              Stream.mapEffect(() =>
+                serial(
+                  snapshot(input.threadId).pipe(
+                    Effect.map(({ snapshotSequence, projection }) => ({
+                      kind: "snapshot" as const,
+                      snapshotSequence,
+                      projection: projectThreadProjectionForWire(projection, {
+                        compactItemBodies: input.acceptCompactItemBodies === true,
+                      }),
+                    })),
                   ),
                 ),
               ),
-            ),
-            synchronized(input.requestCompletionMarker),
-          ),
+              synchronized(input.requestCompletionMarker),
+            );
+          }
+          const toWireEvent = (stored: Parameters<typeof threadStreamEventItem>[0]) => {
+            const item = threadStreamEventItem(stored);
+            return input.acceptCompactItemBodies === true
+              ? compactThreadStreamItemForWire(item)
+              : item;
+          };
+          const readIncremental = (afterSequence: number) =>
+            events.read({ threadId: input.threadId, afterSequence }).pipe(
+              Stream.runCollect,
+              Effect.map((chunk) => [...chunk]),
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationV2GetThreadProjectionError({
+                    cause,
+                    threadId: input.threadId,
+                    message: "Could not read thread events.",
+                  }),
+              ),
+            );
+          return Stream.unwrap(
+            Effect.gen(function* () {
+              let lastSeq = 0;
+              let initial: ReadonlyArray<
+                | ReturnType<typeof buildBoundedThreadStreamSnapshot>
+                | ReturnType<typeof toWireEvent>
+                | { readonly kind: "synchronized" }
+              >;
+              if (input.afterSequence !== undefined) {
+                const replay = yield* serial(readIncremental(input.afterSequence));
+                if (replay.length <= 128) {
+                  lastSeq = replay.at(-1)?.sequence ?? input.afterSequence;
+                  initial = replay.map(toWireEvent);
+                } else {
+                  const snap = yield* serial(snapshot(input.threadId));
+                  lastSeq = snap.snapshotSequence;
+                  initial = [
+                    buildBoundedThreadStreamSnapshot({
+                      ...snap,
+                      compactTurnItems: input.acceptCompactTurnItems === true,
+                      dedupeBodies: input.acceptDedupedBodies === true,
+                      compactIds: input.acceptCompactIds === true,
+                      compactItemBodies: input.acceptCompactItemBodies === true,
+                      pruneOffWindowMessages: input.acceptPrunedOffWindowMessages === true,
+                    }),
+                  ];
+                }
+              } else {
+                const snap = yield* serial(snapshot(input.threadId));
+                lastSeq = snap.snapshotSequence;
+                initial = [
+                  buildBoundedThreadStreamSnapshot({
+                    ...snap,
+                    compactTurnItems: input.acceptCompactTurnItems === true,
+                    dedupeBodies: input.acceptDedupedBodies === true,
+                    compactIds: input.acceptCompactIds === true,
+                    compactItemBodies: input.acceptCompactItemBodies === true,
+                    pruneOffWindowMessages: input.acceptPrunedOffWindowMessages === true,
+                  }),
+                ];
+              }
+              if (input.requestCompletionMarker === true) {
+                initial = [...initial, { kind: "synchronized" as const }];
+              }
+              const live = triggers.pipe(
+                Stream.mapEffect(() =>
+                  serial(
+                    readIncremental(lastSeq).pipe(
+                      Effect.map((batch) => {
+                        if (batch.length) lastSeq = batch.at(-1)!.sequence;
+                        return batch.map(toWireEvent);
+                      }),
+                    ),
+                  ),
+                ),
+                Stream.flatMap((batch) => Stream.fromIterable(batch)),
+              );
+              return Stream.fromIterable(initial).pipe(Stream.concat(live));
+            }),
+          );
+        },
         "projects.readFile": ({ cwd, relativePath, allowMissing }) =>
           workspace(cwd, relativePath).pipe(
             Effect.flatMap((sh) =>

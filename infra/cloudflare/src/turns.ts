@@ -1,6 +1,6 @@
 import { directory, linked, threadInput, signatureOf, isPost, sameThread } from "./threads.ts";
 import { threadShares } from "./resources.ts";
-import { proposalEvents, type Edit } from "./proposal.ts";
+import { proposalEvents, proposalKey, type Edit } from "./proposal.ts";
 import { childEvents, childTask, type Peers } from "./peers.ts";
 import { cloud, cloudCodex, cloudNeon, type Delegation } from "./peerRpc.ts";
 import { releaseTask, type Releases } from "./releases.ts";
@@ -1891,6 +1891,29 @@ const make = Effect.fn("Turns.make")(function* (
     title: string;
     edits: Edit[];
   };
+  const settleClimbProposal = Effect.fn("Turns.settleClimbProposal")(function* (
+    p: DeferredClimbProposal,
+    now: DateTime.Utc,
+  ) {
+    const tid = ThreadId.make(p.threadId);
+    const thread = yield* projections.findThread(tid);
+    if (thread && thread.runtimeMode !== "approval-required") {
+      const err = yield* Effect.promise(() =>
+        env.PROJECT.getByName(p.projectId).decide(proposalKey(p.climbId), true),
+      );
+      if (!err) return [] as OrchestrationV2DomainEvent[];
+    }
+    return proposalEvents(
+      {
+        id: NodeId.make(p.climbId),
+        threadId: tid,
+        runId: RunId.make(p.runId),
+        updatedAt: now,
+        title: p.title,
+      },
+      p.edits,
+    );
+  });
   const flushDeferredClimbProposals = Effect.fn("Turns.flushDeferredClimbProposals")(function* (
     projectId: string,
     now: DateTime.Utc,
@@ -1899,18 +1922,10 @@ const make = Effect.fn("Turns.make")(function* (
     const prefix = `pendingClimb:${projectId}:`;
     const entries = [...storage.kv.list<DeferredClimbProposal>({ prefix })];
     if (!entries.length) return;
-    const events = entries.flatMap(([, p]) =>
-      proposalEvents(
-        {
-          id: NodeId.make(p.climbId),
-          threadId: ThreadId.make(p.threadId),
-          runId: RunId.make(p.runId),
-          updatedAt: now,
-          title: p.title,
-        },
-        p.edits,
-      ),
-    );
+    const events: OrchestrationV2DomainEvent[] = [];
+    for (const [, p] of entries) {
+      events.push(...(yield* settleClimbProposal(p, now)));
+    }
     if (events.length) yield* sink.write({ events });
     for (const [key] of entries) storage.kv.delete(key);
   });
@@ -1923,33 +1938,16 @@ const make = Effect.fn("Turns.make")(function* (
     edits: Edit[],
   ) {
     if (!edits.length) return;
-    const tid = ThreadId.make(threadId);
-    const rid = RunId.make(runId);
     const now = yield* DateTime.now;
     yield* Effect.promise(() => env.PROJECT.getByName(projectId).saveProposal(climbId, edits));
+    const entry: DeferredClimbProposal = { projectId, threadId, runId, climbId, title, edits };
     yield* serial(
       Effect.gen(function* () {
         if (active(projectId)) {
-          storage.kv.put<DeferredClimbProposal>(`pendingClimb:${projectId}:${climbId}`, {
-            projectId,
-            threadId,
-            runId,
-            climbId,
-            title,
-            edits,
-          });
+          storage.kv.put<DeferredClimbProposal>(`pendingClimb:${projectId}:${climbId}`, entry);
           return;
         }
-        const events = proposalEvents(
-          {
-            id: NodeId.make(climbId),
-            threadId: tid,
-            runId: rid,
-            updatedAt: now,
-            title,
-          },
-          edits,
-        );
+        const events = yield* settleClimbProposal(entry, now);
         if (events.length) {
           yield* sink.write({ events });
           yield* changed;

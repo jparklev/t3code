@@ -3385,28 +3385,26 @@ it.live(
         "expected climb proposal to stay deferred while project turn is running",
       );
 
-      // Subscribe before releasing the parent turn, then verify the deferred proposal flushes on finish.
+      // Subscribe before releasing the parent turn; in full-access mode the deferred climb edits
+      // auto-apply on turn finish without emitting a blocking file-change approval request.
       const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
       releaseParent?.();
-      let proposalReqId: string | undefined;
       for (;;) {
         const updates = yield* pull;
-        for (const u of updates) {
-          if (u.kind !== "snapshot") continue;
-          const pending = u.projection.runtimeRequests.find(
-            (r) => r.kind === "file-change" && r.status === "pending",
-          );
-          if (pending) {
-            proposalReqId = pending.id;
-            break;
-          }
-        }
-        if (proposalReqId) break;
+        if (
+          updates.some((u) => u.kind === "snapshot" && u.projection.runs[0]?.status === "completed")
+        )
+          break;
       }
-      NodeAssert.ok(proposalReqId, "expected deferred climb proposal to flush when turn finishes");
 
-      // Verify inline publish_artifact item was emitted for climb_start.
+      // Verify inline publish_artifact item was emitted for climb_start, no blocking approval
+      // card was created in full-access mode, and score.txt was auto-applied to 17.
       const proj = yield* client["orchestration.getThreadProjection"]({ threadId });
+      NodeAssert.equal(
+        proj.runtimeRequests.some((r) => r.kind === "file-change"),
+        false,
+        "expected full-access climb to auto-apply without a blocking file-change approval",
+      );
       const inlineChart = proj.turnItems.find(
         (i) =>
           i.type === "dynamic_tool" &&
@@ -3416,28 +3414,14 @@ it.live(
           i.output.includes('"htmlRender"'),
       );
       NodeAssert.ok(inlineChart, "expected climb_start to emit an inline publish_artifact item");
-
-      // Accept the winning climb proposal and verify score.txt is updated to 17.
-      yield* client["orchestration.dispatchCommand"]({
-        type: "runtime-request.respond",
-        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
-        threadId,
-        requestId: proposalReqId as Parameters<
-          (typeof client)["orchestration.dispatchCommand"]
-        >[0] extends infer C
-          ? C extends { type: "runtime-request.respond"; requestId: infer R }
-            ? R
-            : never
-          : never,
-        decision: "accept",
-      });
       const updated = yield* client["projects.readFile"]({
         cwd: "/projects/scratch",
         relativePath: "score.txt",
       });
       NodeAssert.equal(updated.contents.trim(), "17");
 
-      // Verify bounded WS snapshots and HTTP /bounded & /history honor compaction flags.
+      // Verify bounded WS subscription sends one initial snapshot followed by incremental events
+      // (never replacement snapshots that would wipe older history pages), and HTTP /bounded & /history work.
       const boundedPull = yield* Stream.toPull(
         client["orchestration.subscribeThread"]({
           threadId,
@@ -3453,6 +3437,21 @@ it.live(
       NodeAssert.equal(boundedSnap.turnItemsOmitLocalVisible, true);
       NodeAssert.equal(boundedSnap.projection.turnItems.length, 0);
       NodeAssert.ok(boundedSnap.projection.visibleTurnItems.length > 0);
+      yield* client["orchestration.dispatchCommand"]({
+        type: "thread.pin",
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        threadId,
+      });
+      const liveBatch = yield* boundedPull;
+      NodeAssert.ok(
+        liveBatch.some((u) => u.kind === "event"),
+        "expected incremental event item after initial bounded snapshot",
+      );
+      NodeAssert.equal(
+        liveBatch.some((u) => u.kind === "snapshot"),
+        false,
+        "expected no replacement snapshot after initial bounded snapshot",
+      );
       const boundedHttp = yield* Effect.promise(async () => {
         const res = await worker.fetch(
           `/api/orchestration/threads/${encodeURIComponent(threadId)}/bounded?compactTurnItems=1&compactItemBodies=1&dedupeBodies=1`,

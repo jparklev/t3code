@@ -848,6 +848,7 @@ export class Project extends DurableObject<Env> {
     if (pending) await this.delegate(run, pending.call, pending.input, pending.edits);
   }
   private drivingId: string | null = null;
+  private readonly turnWrites = new Map<string, number>();
   transaction(
     id: string,
     kind: Contracts.SqlKind,
@@ -856,7 +857,15 @@ export class Project extends DurableObject<Env> {
     access?: Contracts.SqlAccess,
   ) {
     if (this.ctx.storage.kv.get<Job>("job")?.requestId !== id) throw new Error("Superseded turn");
-    return this.sql.transaction(kind, operation, statements, access);
+    const result = this.sql.transaction(kind, operation, statements, access);
+    if (access === "write") {
+      const n = (this.turnWrites.get(id) ?? 0) + 1;
+      this.turnWrites.set(id, n);
+      // Reset consecutive-failure counter once a resumed turn makes real journal progress.
+      if (n === 3 && this.ctx.storage.kv.get<number>("attempts"))
+        this.ctx.storage.kv.put("attempts", 0);
+    }
+    return result;
   }
   async start(job: Job) {
     const { storage } = this.ctx;
@@ -875,8 +884,10 @@ export class Project extends DurableObject<Env> {
     if (storage.kv.get<Job>("job")?.requestId === requestId) {
       storage.kv.delete("job");
       storage.kv.delete("attempts");
+      storage.kv.delete("totalAttempts");
       await storage.deleteAlarm();
     }
+    this.turnWrites.delete(requestId);
     if (storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name='t3_overlay'").toArray().length)
       storage.sql.exec("DELETE FROM t3_overlay WHERE scope=?", requestId);
   }
@@ -930,16 +941,26 @@ export class Project extends DurableObject<Env> {
     const { storage } = this.ctx;
     const project = this.env.PROJECT.getByName(job.projectId);
     if (storage.kv.get("cancelled:" + job.requestId)) return;
+    this.turnWrites.delete(job.requestId);
     const attempts = storage.kv.get<number>("attempts") ?? 0;
+    const totalAttempts = storage.kv.get<number>("totalAttempts") ?? 0;
     storage.kv.put("attempts", attempts + 1);
+    storage.kv.put("totalAttempts", totalAttempts + 1);
+    const exhausted = attempts >= 4 || totalAttempts >= 24;
     const result =
       storage.kv.get<Answer>("answer:" + job.requestId) ??
-      (attempts >= 4
-        ? { ok: false, text: "Nanocode could not recover this turn after four attempts." }
+      (exhausted
+        ? {
+            ok: false,
+            text:
+              attempts >= 4
+                ? "Nanocode could not recover this turn after four consecutive failures."
+                : "Nanocode reached the 24-resume limit on this turn.",
+          }
         : await this.env.RUNNER.run(job));
     if (!result || storage.kv.get("cancelled:" + job.requestId)) return;
     storage.kv.put("answer:" + job.requestId, result);
-    if (attempts < 4) await project.recover(job.requestId);
+    if (!exhausted) await project.recover(job.requestId);
     await this.env.ENVIRONMENT.getByName("default").finish(job.threadId, job.requestId, result);
     await project.release(job.requestId);
     storage.kv.delete("answer:" + job.requestId);
@@ -947,6 +968,8 @@ export class Project extends DurableObject<Env> {
     if (storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name='t3_overlay'").toArray().length)
       storage.sql.exec("DELETE FROM t3_overlay WHERE scope=?", job.requestId);
     storage.kv.delete("attempts");
+    storage.kv.delete("totalAttempts");
+    this.turnWrites.delete(job.requestId);
     if (storage.kv.get<Job>("job")?.requestId === job.requestId) {
       storage.kv.delete("job");
       await storage.deleteAlarm();
