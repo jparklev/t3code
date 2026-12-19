@@ -13,7 +13,11 @@ export const generate = Effect.gen(function* () {
   const rows = yield* sql<{ sql: string }>`
     SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL
       AND (tbl_name GLOB 'orchestration*' OR tbl_name = 'projection_projects' OR tbl_name = 'pending_settle_scripts')
-      AND tbl_name NOT GLOB 'orchestration_v2_message_search_*'
+      AND NOT EXISTS (
+        SELECT 1 FROM sqlite_schema v
+        WHERE v.sql LIKE 'CREATE VIRTUAL TABLE %'
+          AND sqlite_schema.tbl_name GLOB v.tbl_name || '_*'
+      )
       ORDER BY rowid
   `;
   const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));

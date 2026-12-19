@@ -149,6 +149,16 @@ const runtime = (
     ) {
       for (const statement of ddl) storage.sql.exec(statement);
     }
+    if (
+      !storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(orchestration_v2_projection_messages)")
+        .toArray()
+        .some((column) => column.name === "cjk_bigrams")
+    ) {
+      storage.sql.exec(
+        "ALTER TABLE orchestration_v2_projection_messages ADD COLUMN cjk_bigrams TEXT",
+      );
+    }
     storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS pending_settle_scripts (thread_id TEXT PRIMARY KEY, settled_at TEXT NOT NULL)",
     );
