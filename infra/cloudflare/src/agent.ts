@@ -337,6 +337,13 @@ export async function runAgent(input: {
             }
           : {}),
         ...(!neon ? { codex_orchestration: orchestration } : {}),
+        ...(!claude && !neon
+          ? {
+              hand_tools: {
+                codex: { include: ["apply_patch", "exec_command", "view_image"] },
+              },
+            }
+          : {}),
         ...(claude
           ? {
               claude_orchestration: orchestration,
