@@ -47,7 +47,7 @@ export const watchSetTool: Contracts.HostTool = {
     "To arm: action 'set' (the default) with id, prompt, and everyMs (>= 60000) or runAt; 'remove' takes id. " +
     "On each tick, gateScript runs at 0 LLM tokens (in project WASM, '@board:fleet-feedback', or '@hand:<name>:<shell cmd>'). " +
     "Non-zero exit skips the wake; exit 0 wakes this thread with stdout appended to prompt. " +
-    "Watches wait while a turn runs in this project, so a past nextRunAt and lastRunStatus 'never' mean the first check runs after this turn ends. Remove the watch once handled.",
+    "Watches wait while a turn runs in this thread (not sibling threads in the same project), so a past nextRunAt and lastRunStatus 'never' mean the first check runs after this turn ends. Remove the watch once handled.",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -112,6 +112,7 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
   instances: readonly string[],
   turns: {
     active: (projectId: string) => boolean;
+    activeThread: (threadId: ThreadId) => boolean;
     pending: () => boolean;
     changed: Effect.Effect<void>;
     start: (task: ScheduledTask, promptOverride?: string) => Effect.Effect<ThreadId, E | string, R>;
@@ -150,16 +151,23 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     return find(id) ?? (yield* Effect.fail("Scheduled task not found."));
   });
 
+  const isBusy = (task: Pick<ScheduledTask, "projectId" | "threadId">) =>
+    task.threadId ? turns.activeThread(task.threadId) : turns.active(task.projectId);
+
   const arm = Effect.promise(async () => {
     const readyWebhook =
       !turns.pending() &&
-      (await (await openBoard()).ready({ label: ["kind", "webhook"] })).some(
-        (entry) => entry.labels.project_id && !turns.active(entry.labels.project_id),
-      );
+      (await (await openBoard()).ready({ label: ["kind", "webhook"] })).some((entry) => {
+        const task = entry.labels.task_id
+          ? find(ScheduledTaskId.make(entry.labels.task_id))
+          : undefined;
+        if (task) return !isBusy(task);
+        return Boolean(entry.labels.project_id && !turns.active(entry.labels.project_id));
+      });
     if (turns.pending() || readyWebhook)
       return storage.setAlarm(DateTime.toEpochMillis(DateTime.nowUnsafe()));
     const next = list()
-      .flatMap((task) => (turns.active(task.projectId) ? [] : (task.nextRunAt ?? [])))
+      .flatMap((task) => (isBusy(task) ? [] : (task.nextRunAt ?? [])))
       .toSorted()[0];
     await (next
       ? storage.setAlarm(DateTime.toEpochMillis(DateTime.makeUnsafe(next)))
@@ -394,8 +402,12 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
 
   const runNow = Effect.fn("Schedule.runNow")(function* (id: ScheduledTaskId) {
     const task = yield* load(id);
-    if (turns.active(task.projectId))
-      return yield* Effect.fail("This project already has an active turn.");
+    if (isBusy(task))
+      return yield* Effect.fail(
+        task.threadId
+          ? "This thread already has an active turn."
+          : "This project already has an active turn.",
+      );
     const result = yield* run(task, yield* DateTime.now);
     yield* arm;
     return result;
@@ -476,19 +488,20 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     );
     for (const entry of webhooks) {
       const { task_id: taskId, project_id: projectId } = entry.labels;
-      if (!taskId || !projectId || turns.active(projectId)) continue;
+      if (!taskId || !projectId) continue;
       const task = find(ScheduledTaskId.make(taskId));
       if (!task?.enabled) {
         yield* Effect.promise(async () => (await openBoard()).cancel(entry.id, "task-disabled"));
         continue;
       }
+      if (isBusy(task)) continue;
       yield* run(task, now, { prompt: entry.spec, boardTaskId: entry.id });
     }
     const due = list()
       .filter((task) => task.nextRunAt && task.nextRunAt <= at)
       .toSorted((a, b) => (a.nextRunAt ?? "").localeCompare(b.nextRunAt ?? ""));
     for (const task of due) {
-      if (turns.active(task.projectId)) continue;
+      if (isBusy(task)) continue;
       if (
         task.nextRunAt &&
         isMissedFixedTimeRun(task.schedule, DateTime.makeUnsafe(task.nextRunAt), now) &&

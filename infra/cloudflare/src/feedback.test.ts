@@ -128,4 +128,78 @@ describe("FeedbackStore backed by Nanocode Board", () => {
     await board?.close();
     sql.close();
   });
+
+  it("parks blocked items out of open list and readyCount, and unblocks back to open", async () => {
+    const sql = await Board.memorySql();
+    let board: Board.Board | undefined;
+    const store = new FeedbackStore(async () => {
+      board ??= await Board.open({
+        sql,
+        scope: "fleet-feedback",
+        actor: "agent:fleet",
+      });
+      return board;
+    });
+
+    const item = await store.submit({
+      title: "Upstream nanocode-ts quirk",
+      intent: "Run web__run",
+      details: "Returns string or content array.",
+      workaround: null,
+      kind: "kink",
+      host: "t3-nanocode",
+      provider: "claudeAgent",
+      model: "claude-opus-5-5",
+      project: "proj-1",
+      thread_id: "thread-1",
+    });
+
+    expect(await store.readyCount()).toBe(1);
+    const claimed = (await store.boardAction({ action: "claim", id: item.id })) as {
+      ok: boolean;
+      claim: string;
+    };
+    expect(claimed.ok).toBe(true);
+
+    const blocked = (await store.boardAction({
+      action: "block",
+      id: item.id,
+      kind: "upstream",
+      summary: "Waiting on upstream nanocode-ts release.",
+    })) as { ok: boolean; blocked: { kind: string; reason: string } };
+    expect(blocked).toEqual({
+      ok: true,
+      id: item.id,
+      blocked: { kind: "upstream", reason: "Waiting on upstream nanocode-ts release." },
+    });
+
+    // Blocked items stay out of open and readyCount so @board:fleet-feedback stays silent.
+    expect(await store.readyCount()).toBe(0);
+    const open = (await store.boardAction({ action: "list", status: "open" })) as {
+      count: number;
+      tasks: unknown[];
+    };
+    expect(open.count).toBe(0);
+
+    const parked = (await store.boardAction({ action: "list", status: "blocked" })) as {
+      count: number;
+      tasks: { id: string; stage: string; blocked?: { kind: string; reason: string } }[];
+    };
+    expect(parked.count).toBe(1);
+    expect(parked.tasks[0]).toMatchObject({
+      id: item.id,
+      stage: "blocked",
+      blocked: { kind: "upstream", reason: "Waiting on upstream nanocode-ts release." },
+    });
+
+    const unblocked = (await store.boardAction({ action: "unblock", id: item.id })) as {
+      ok: boolean;
+      unblocked: boolean;
+    };
+    expect(unblocked).toEqual({ ok: true, id: item.id, unblocked: true });
+    expect(await store.readyCount()).toBe(1);
+
+    await board?.close();
+    sql.close();
+  });
 });

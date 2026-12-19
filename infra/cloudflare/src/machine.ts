@@ -62,7 +62,7 @@ export class Machines {
       this.names().map(async (name) => {
         const relay = this.relays.getByName(name);
         if (typeof relay.peek === "function") {
-          const { alive, busy } = await relay.peek(15_000, 800).catch(() => ({
+          const { alive, busy } = await relay.peek(30_000, 4000).catch(() => ({
             alive: false,
             busy: false,
           }));
@@ -70,7 +70,7 @@ export class Machines {
         }
         const alive =
           typeof relay.probe === "function"
-            ? await relay.probe(800).catch(() => false)
+            ? await relay.probe(4000).catch(() => false)
             : (await relay.status()).hands.length > 0;
         return { name, status: alive ? ("online" as const) : ("offline" as const) };
       }),
@@ -538,7 +538,7 @@ export async function connectHands(
         first = await dialBrain(relay, 2500);
       } catch (error) {
         if (error instanceof Error && error.message === "hand handshake timed out") {
-          void relay.probe(800, 0).catch(() => {});
+          void relay.probe(4000, 0).catch(() => {});
         }
         return;
       }

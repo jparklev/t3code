@@ -23,7 +23,7 @@ export type FeedbackReport = {
 const BOARD_SCOPE = "fleet-feedback";
 const CLAIM_LEASE_MS = 60 * 60 * 1000;
 const CLOSED_STAGES = new Set(["done", "failed", "cancelled"]);
-const isOpenStage = (stage: string) => !CLOSED_STAGES.has(stage);
+const isOpenStage = (stage: string) => !CLOSED_STAGES.has(stage) && stage !== "blocked";
 
 export const feedbackTool: Contracts.HostTool = {
   name: "submit_feedback",
@@ -63,26 +63,34 @@ export const fleetBoardTool: Contracts.HostTool = {
   name: "fleet_board",
   effect: "external",
   description:
-    "Manage the Cloudflare Nanocode fleet-feedback Board: list open/all items, claim with a lease, add a reply note, release a claim back to open, finish ('done' or 'failed'), or cancel.",
+    "Manage the Cloudflare Nanocode fleet-feedback Board: list open/blocked/done/all items, claim with a lease, add a reply note, release a claim back to open, block/park an item out of the open queue (with kind like 'upstream' or 'needs-josh'), unblock back to open, finish ('done' or 'failed'), or cancel.",
   parameters: {
     type: "object",
     required: ["action"],
     additionalProperties: false,
     properties: {
-      action: { type: "string", enum: ["list", "claim", "release", "reply", "finish", "cancel"] },
+      action: {
+        type: "string",
+        enum: ["list", "claim", "release", "block", "unblock", "reply", "finish", "cancel"],
+      },
       status: {
         type: "string",
-        enum: ["open", "done", "all"],
-        description: "For list (default 'open').",
+        enum: ["open", "blocked", "done", "all"],
+        description: "For list (default 'open', which excludes blocked and closed items).",
       },
       id: {
         type: "string",
-        description: "Board task id (for claim, release, reply, finish, cancel).",
+        description: "Board task id (for claim, release, block, unblock, reply, finish, cancel).",
       },
       claim: {
         type: "string",
         description:
           "Token from the claim response's `claim` field. Omit it to use the item's current claim: all runs share one Board actor, so claims guard against double work, not ownership.",
+      },
+      kind: {
+        type: "string",
+        description:
+          "For block: short category such as 'upstream' or 'needs-josh' (default 'blocked').",
       },
       body: { type: "string", description: "Reply text (for reply)." },
       outcome: {
@@ -90,7 +98,10 @@ export const fleetBoardTool: Contracts.HostTool = {
         enum: ["done", "failed"],
         description: "For finish (default 'done').",
       },
-      summary: { type: "string", description: "Outcome summary, release note, or cancel reason." },
+      summary: {
+        type: "string",
+        description: "Outcome summary, release note, block reason, or cancel reason.",
+      },
     },
   },
 };
@@ -154,6 +165,7 @@ function toSummary(task: Board.Task) {
     ...(kind ? { kind } : {}),
     ...(host ? { host } : {}),
     ...(details ? { details } : {}),
+    ...(task.blocked ? { blocked: task.blocked } : {}),
     ...(outcome ? { outcome } : {}),
     replies: task.replies.map((r) => ({ by: r.by, body: r.body })),
     ...(createdAt ? { createdAt } : {}),
@@ -211,7 +223,10 @@ export class FeedbackStore {
 
     if (action === "list") {
       const status =
-        input.status === "done" || input.status === "all" || input.status === "open"
+        input.status === "blocked" ||
+        input.status === "done" ||
+        input.status === "all" ||
+        input.status === "open"
           ? input.status
           : "open";
       const tasks = (await b.tasks())
@@ -220,7 +235,9 @@ export class FeedbackStore {
             ? true
             : status === "open"
               ? isOpenStage(t.stage)
-              : !isOpenStage(t.stage),
+              : status === "blocked"
+                ? t.stage === "blocked"
+                : CLOSED_STAGES.has(t.stage),
         )
         .toSorted((x, y) => y.id.localeCompare(x.id));
       // count is the full total; tasks holds the newest 50, so triage can tell when more remain.
@@ -254,6 +271,37 @@ export class FeedbackStore {
       return res.ok
         ? { ok: true, id, released: true }
         : { error: `Release failed: ${res.rejection.kind}` };
+    }
+
+    if (action === "block") {
+      const reason =
+        typeof input.summary === "string" && input.summary.trim()
+          ? input.summary.trim().slice(0, 1000)
+          : "Blocked.";
+      const kind =
+        typeof input.kind === "string" && input.kind.trim()
+          ? input.kind.trim().slice(0, 64)
+          : "blocked";
+      let claim = typeof input.claim === "string" && input.claim.trim() ? input.claim.trim() : "";
+      if (!claim) claim = (await b.task(id))?.claim ?? "";
+      const res = await b.submit({
+        op: "tasks",
+        act: "block",
+        task: id,
+        claim: claim || null,
+        kind,
+        reason,
+      });
+      return res.ok
+        ? { ok: true, id, blocked: { kind, reason } }
+        : { error: `Block failed: ${res.rejection.kind}` };
+    }
+
+    if (action === "unblock") {
+      const res = await b.submit({ op: "tasks", act: "unblock", task: id });
+      return res.ok
+        ? { ok: true, id, unblocked: true }
+        : { error: `Unblock failed: ${res.rejection.kind}` };
     }
 
     if (action === "reply") {
@@ -296,6 +344,8 @@ export class FeedbackStore {
       return { ok: true, id, cancelled: true };
     }
 
-    return { error: "Unknown action. Use list, claim, release, reply, finish, or cancel." };
+    return {
+      error: "Unknown action. Use list, claim, release, block, unblock, reply, finish, or cancel.",
+    };
   }
 }

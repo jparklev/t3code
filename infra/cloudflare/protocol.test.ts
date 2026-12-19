@@ -3476,3 +3476,132 @@ it.live(
       NodeAssert.equal(historyMissing.status, 400);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("runs thread-bound watches while a sibling thread in the same project is busy", () =>
+  Effect.gen(function* () {
+    const requests = yield* Queue.unbounded<{ socket: WebSocket; frame: string }>();
+    const relay = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocketServer>((resolve) => {
+            const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+            server.once("listening", () => resolve(server));
+            server.on("connection", (socket) =>
+              socket.on("message", (data) =>
+                Queue.offerUnsafe(requests, { socket, frame: data.toString() }),
+              ),
+            );
+          }),
+      ),
+      (server) =>
+        Effect.sync(() => {
+          for (const client of server.clients) client.terminate();
+          server.close();
+        }),
+    );
+    const address = relay.address();
+    NodeAssert.ok(address && typeof address === "object");
+    const { start, token } = yield* prepare({
+      CODEX_RELAY_PORT: String(address.port),
+      CODEX_RELAY_TOKEN: "test",
+    });
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+    const input = yield* taskInput(client, {
+      title: "Base",
+      prompt: "wake check",
+      schedule: { type: "interval", everyMs: 600_000 },
+    });
+
+    const respond = (socket: WebSocket, text: string) => {
+      const item = {
+        type: "message",
+        id: "msg_1",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text, annotations: [] }],
+      };
+      for (const event of [
+        { type: "response.created", response: { id: "resp_1" } },
+        { type: "response.output_item.done", output_index: 0, item },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_1",
+            status: "completed",
+            output: [item],
+            usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+          },
+        },
+      ])
+        socket.send(JSON.stringify(event));
+    };
+
+    const idleThread = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    const busyThread = ThreadId.make(SecureRandom.uuidV4Unsafe());
+    const makeThread = (threadId: ThreadId, title: string, text: string) =>
+      client["orchestration.dispatchCommand"]({
+        type: "thread.create",
+        commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+        threadId,
+        projectId: input.projectId,
+        title,
+        modelSelection: input.modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+        initialMessage: {
+          messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
+          text,
+          attachments: [],
+        },
+      });
+
+    // Finish idleThread first, then leave busyThread running in the same project.
+    yield* makeThread(idleThread, "Idle sibling", "init idle");
+    const initIdle = yield* Queue.take(requests);
+    respond(initIdle.socket, "idle ready");
+    NodeAssert.equal(yield* answer(client, idleThread, 1), "idle ready");
+
+    yield* makeThread(busyThread, "Busy sibling", "stay busy");
+    const busyTurn = yield* Queue.take(requests);
+
+    const { task: idleWatch } = yield* client["scheduledTasks.upsert"]({
+      ...input,
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      title: "Idle watch",
+      enabled: false,
+      threadMode: "continue",
+      threadId: idleThread,
+    });
+    const { task: busyWatch } = yield* client["scheduledTasks.upsert"]({
+      ...input,
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      title: "Busy watch",
+      enabled: false,
+      threadMode: "continue",
+      threadId: busyThread,
+    });
+    const { task: projectTask } = yield* client["scheduledTasks.upsert"]({
+      ...input,
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      title: "Project task",
+      enabled: false,
+      threadMode: "new_thread",
+    });
+
+    // Busy thread's own watch and project-wide new_thread task stay blocked while busyThread runs.
+    NodeAssert.ok(yield* Effect.isFailure(client["scheduledTasks.runNow"]({ id: busyWatch.id })));
+    NodeAssert.ok(yield* Effect.isFailure(client["scheduledTasks.runNow"]({ id: projectTask.id })));
+
+    // Idle thread's watch runs immediately even though busyThread is active in the same project.
+    yield* client["scheduledTasks.runNow"]({ id: idleWatch.id });
+    const watchTurn = yield* Queue.take(requests);
+    respond(watchTurn.socket, "watch ran");
+    respond(busyTurn.socket, "busy done");
+    NodeAssert.equal(yield* answer(client, idleThread, 2), "watch ran");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

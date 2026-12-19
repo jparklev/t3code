@@ -113,6 +113,7 @@ function encodeWireFrame(frames: readonly string[]) {
 export class HandRelay extends DurableObject<unknown> {
   private readonly decoders = new WeakMap<PeerSocket, Remote.WireDecoder>();
   private readonly probes = new Map<PeerSocket, Set<() => void>>();
+  private readonly missedProbes = new WeakMap<PeerSocket, number>();
   private readonly fileReads = new Map<
     string,
     (res: { readonly base64?: string; readonly error?: string }) => void
@@ -203,7 +204,7 @@ export class HandRelay extends DurableObject<unknown> {
   }
 
   // Non-blocking liveness + busy check after initial verification; stale hands refresh in the background.
-  async peek(maxAgeMs = 15_000, timeoutMs = 800): Promise<{ alive: boolean; busy: boolean }> {
+  async peek(maxAgeMs = 30_000, timeoutMs = 4000): Promise<{ alive: boolean; busy: boolean }> {
     const hand = this.ctx.getWebSockets("hand").find((socket) => socket.readyState === 1);
     if (!hand) return { alive: false, busy: false };
     const busy = this.openBrains().length > 0;
@@ -219,7 +220,7 @@ export class HandRelay extends DurableObject<unknown> {
     return { alive: true, busy };
   }
 
-  async probe(timeoutMs = 1500, maxAgeMs = 15_000): Promise<boolean> {
+  async probe(timeoutMs = 4000, maxAgeMs = 30_000): Promise<boolean> {
     const hand = this.ctx.getWebSockets("hand").find((socket) => socket.readyState === 1);
     if (!hand) return false;
     if (maxAgeMs > 0 && this.nowMs() - this.lastAliveAt < maxAgeMs) return true;
@@ -250,9 +251,20 @@ export class HandRelay extends DurableObject<unknown> {
         finish(false);
       }
     });
-    if (alive) this.lastAliveAt = this.nowMs();
-    else await this.disconnectHand("hand did not answer liveness probe");
-    return alive;
+    if (alive) {
+      this.lastAliveAt = this.nowMs();
+      this.missedProbes.delete(hand);
+      return true;
+    }
+    // Evict immediately if the hand has never proven alive; once active, require 2 consecutive misses
+    // so a transient CPU spike on a build host does not tear down running brains.
+    const misses = (this.missedProbes.get(hand) ?? 0) + 1;
+    this.missedProbes.set(hand, misses);
+    if (this.lastAliveAt === 0 || misses >= 2) {
+      await this.disconnectHand("hand did not answer liveness probe");
+      return false;
+    }
+    return true;
   }
 
   async runGate(
@@ -330,6 +342,7 @@ export class HandRelay extends DurableObject<unknown> {
       } catch {}
     }
     await this.ctx.storage.delete("catalog");
+    this.lastAliveAt = 0;
     this.mux.clear();
     for (const finish of Array.from(this.fileReads.values())) {
       finish({ error: "Hand disconnected." });
@@ -404,6 +417,8 @@ export class HandRelay extends DurableObject<unknown> {
   override async webSocketMessage(ws: PeerSocket, message: string | ArrayBuffer): Promise<void> {
     const side = this.ctx.getTags(ws)[0];
     if (side === "hand" && message === "pong") {
+      this.lastAliveAt = this.nowMs();
+      this.missedProbes.delete(ws);
       const waiters = this.probes.get(ws);
       if (waiters) {
         this.probes.delete(ws);
@@ -412,6 +427,8 @@ export class HandRelay extends DurableObject<unknown> {
       return;
     }
     if (side === "hand" && typeof message === "string" && message.startsWith("gate_res:")) {
+      this.lastAliveAt = this.nowMs();
+      this.missedProbes.delete(ws);
       try {
         const res = JSON.parse(message.slice("gate_res:".length)) as {
           id?: unknown;
@@ -430,6 +447,8 @@ export class HandRelay extends DurableObject<unknown> {
       return;
     }
     if (side === "hand" && typeof message === "string" && message.startsWith("read_bytes_res:")) {
+      this.lastAliveAt = this.nowMs();
+      this.missedProbes.delete(ws);
       try {
         const res = JSON.parse(message.slice("read_bytes_res:".length)) as {
           id?: unknown;
@@ -522,6 +541,8 @@ export class HandRelay extends DurableObject<unknown> {
         start = 1;
       }
       if (start < decoded.length) {
+        this.lastAliveAt = this.nowMs();
+        this.missedProbes.delete(ws);
         const perBrain = new Map<PeerSocket, string[]>();
         const broadcast: string[] = [];
         for (let i = start; i < decoded.length; i++) {
@@ -592,6 +613,7 @@ export class HandRelay extends DurableObject<unknown> {
       .some((other) => other !== socket && other.readyState === 1 && this.isCataloged(other));
     if (hasOther) return;
     await this.ctx.storage.delete("catalog");
+    this.lastAliveAt = 0;
     this.mux.clear();
     for (const finish of Array.from(this.fileReads.values())) {
       finish({ error: "Hand disconnected." });

@@ -649,6 +649,7 @@ const make = Effect.fn("Turns.make")(function* (
           ? cloudNeon
           : undefined;
   const active = (id: string) => running().some((row) => row.project_id === id);
+  const activeThread = (id: ThreadId) => running().some((row) => row.thread_id === id);
   const pending = () => running().filter((row) => !storage.kv.get("dispatched:" + row.run_id));
   const promoteQueuedEvents = Effect.fn("Turns.promoteQueued")(function* (
     threadId: ThreadId,
@@ -1063,6 +1064,7 @@ const make = Effect.fn("Turns.make")(function* (
   });
   const schedule = yield* makeSchedule(storage, instances, {
     active,
+    activeThread,
     pending: () => pending().length > 0,
     changed,
     runGate: (projectId, script) =>
