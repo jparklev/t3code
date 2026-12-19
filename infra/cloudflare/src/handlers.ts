@@ -871,12 +871,30 @@ export const handlers = (
         settings: DEFAULT_SERVER_SETTINGS,
       };
       const encodeSettings = Schema.encodeEffect(ServerSettings);
+      const currentSettings = () => {
+        const stored = readSettings(storage);
+        if (
+          !instances.includes("antigravity") ||
+          Object.hasOwn(stored.providerInstances, "antigravity")
+        )
+          return stored;
+        return {
+          ...stored,
+          providerInstances: {
+            ...stored.providerInstances,
+            [ProviderInstanceId.make("antigravity")]: {
+              driver: ProviderDriverKind.make("antigravity"),
+              enabled: true,
+            },
+          },
+        };
+      };
       const currentConfig = () => {
         const homeSkills = discoverHomeSkills(readHome(storage));
         const task = remote && schedule.list().find((t) => t.id === releaseTask && t.enabled);
         const withSkills = {
           ...config,
-          settings: readSettings(storage),
+          settings: currentSettings(),
           providers: config.providers.map((entry) => ({ ...entry, skills: homeSkills })),
         };
         return task || linked
@@ -1239,7 +1257,7 @@ export const handlers = (
         "server.probe": () =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
         "server.getConfig": () => Effect.sync(currentConfig),
-        "server.getSettings": () => Effect.sync(() => readSettings(storage)),
+        "server.getSettings": () => Effect.sync(currentSettings),
         "server.updateSettings": Effect.fn("CloudProject.updateSettings")(
           function* ({ patch, sparseResult, settingsDefaultsDigest }) {
             const next = applyServerSettingsPatch(readSettings(storage), patch);

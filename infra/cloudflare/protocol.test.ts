@@ -27,6 +27,7 @@ import {
   EnvironmentId,
   MessageId,
   ProviderInstanceId,
+  resolveReportedProviderEnabled,
   ScheduledTaskId,
   ThreadId,
   RunId,
@@ -1402,6 +1403,7 @@ it.live("advertises Antigravity Neon alongside Claude when T3_NEON is configured
       antigravity.models.map((m) => ({ slug: m.slug, name: m.name })),
       [{ slug: "gemini-4-neon", name: "Gemini 4 Neon" }],
     );
+    NodeAssert.equal(resolveReportedProviderEnabled(config.settings, null, antigravity), true);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
