@@ -946,7 +946,7 @@ export class Project extends DurableObject<Env> {
     const totalAttempts = storage.kv.get<number>("totalAttempts") ?? 0;
     storage.kv.put("attempts", attempts + 1);
     storage.kv.put("totalAttempts", totalAttempts + 1);
-    const exhausted = attempts >= 4 || totalAttempts >= 24;
+    const exhausted = attempts >= 4 || totalAttempts >= 256;
     const result =
       storage.kv.get<Answer>("answer:" + job.requestId) ??
       (exhausted
@@ -955,7 +955,7 @@ export class Project extends DurableObject<Env> {
             text:
               attempts >= 4
                 ? "Nanocode could not recover this turn after four consecutive failures."
-                : "Nanocode reached the 24-resume limit on this turn.",
+                : "Nanocode reached the 256-resume limit on this turn.",
           }
         : await this.env.RUNNER.run(job));
     if (!result || storage.kv.get("cancelled:" + job.requestId)) return;
