@@ -315,13 +315,13 @@ export const copyFromHandTool: Contracts.HostTool = {
   name: "copy_from_hand",
   effect: "external",
   description:
-    "Copy a binary or text file (up to 4 MB, e.g. PNG screenshot, MP4 video, PDF) from a Hand (lab-1, com-0101, cloudflare) directly into /workspace/<dest> in one call without base64 chunking.",
+    "Copy a binary or text file (up to 4 MB, e.g. PNG screenshot, MP4 video, PDF) from a Hand (lab-1, mbp-m4, cloudflare) directly into /workspace/<dest> in one call without base64 chunking.",
   parameters: {
     type: "object",
     required: ["hand", "source", "dest"],
     additionalProperties: false,
     properties: {
-      hand: { type: "string", description: "Hand name, e.g. lab-1, com-0101, or cloudflare." },
+      hand: { type: "string", description: "Hand name, e.g. lab-1, mbp-m4, or cloudflare." },
       source: { type: "string", description: "Path on the Hand (within its allowed roots)." },
       dest: {
         type: "string",

@@ -57,6 +57,15 @@ export class Machines {
       .fetch(relayUrl("hand", params.get("probe") === "1"), { headers: wire });
   }
 
+  async forget(name: string) {
+    if (!/^[\w.-]{1,64}$/.test(name)) return false;
+    await this.relays
+      .getByName(name)
+      .disconnectHand("machine removed")
+      .catch(() => {});
+    return this.storage.kv.delete("machine:" + name);
+  }
+
   async hands(): Promise<Hand[]> {
     return Promise.all(
       this.names().map(async (name) => {

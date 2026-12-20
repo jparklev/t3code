@@ -606,6 +606,13 @@ export class Environment extends DurableObject<Env> {
           headers: { "Cache-Control": "no-store" },
         });
       }
+      const machineMatch = path.match(/^\/admin\/machines\/([\w.-]{1,64})$/);
+      if (machineMatch && request.method === "DELETE") {
+        if (request.headers.get("Authorization") !== "Bearer " + this.env.T3_ADMIN)
+          return new Response(null, { status: 401 });
+        const removed = await this.machine.forget(machineMatch[1]!);
+        return Response.json({ ok: true, removed }, { headers: { "Cache-Control": "no-store" } });
+      }
       if (path === "/admin/update") {
         if (
           request.headers.get("Authorization") !==

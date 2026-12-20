@@ -117,7 +117,7 @@ export const climbStartTool: Contracts.HostTool = {
       target: {
         type: "string",
         description:
-          "Evaluator backend: 'wasm' (default, fast virtual shell/Python), 'cloudflare' (isolated Linux container), or an attached Hand name (e.g. 'lab-1', 'com-0101').",
+          "Evaluator backend: 'wasm' (default, fast virtual shell/Python), 'cloudflare' (isolated Linux container), or an attached Hand name (e.g. 'lab-1', 'mbp-m4').",
       },
       handCwd: {
         type: "string",
