@@ -179,25 +179,43 @@ const runtime = (
 ) => {
   const instances = Object.keys(inference(env));
   storage.transactionSync(() => {
-    if (
-      storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'orchestration_events'").toArray()
-        .length === 0
-    ) {
-      for (const statement of ddl) storage.sql.exec(statement);
-    }
-    if (
-      !storage.sql
-        .exec<{ name: string }>("PRAGMA table_info(orchestration_v2_projection_messages)")
+    const existing = new Set(
+      storage.sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_schema")
         .toArray()
-        .some((column) => column.name === "cjk_bigrams")
-    ) {
+        .map((row) => row.name),
+    );
+    const ensureColumn = (table: string, column: string, definition: string) => {
+      if (
+        !existing.has(table) ||
+        storage.sql
+          .exec<{ name: string }>(`PRAGMA table_info(${table})`)
+          .toArray()
+          .some((row) => row.name === column)
+      ) {
+        return false;
+      }
+      storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      return true;
+    };
+    ensureColumn("orchestration_v2_projection_messages", "cjk_bigrams", "TEXT");
+    const addedModelAnchor = ensureColumn(
+      "orchestration_v2_projection_runs",
+      "model_anchor",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
+    for (const statement of ddl) {
+      const name =
+        /^CREATE\s+(?:UNIQUE\s+|VIRTUAL\s+)?(?:TABLE|INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?(\w+)/i.exec(
+          statement,
+        )?.[1];
+      if (!name || !existing.has(name)) storage.sql.exec(statement);
+    }
+    if (addedModelAnchor) {
       storage.sql.exec(
-        "ALTER TABLE orchestration_v2_projection_messages ADD COLUMN cjk_bigrams TEXT",
+        "UPDATE orchestration_v2_projection_runs SET status = status WHERE status = 'completed'",
       );
     }
-    storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS pending_settle_scripts (thread_id TEXT PRIMARY KEY, settled_at TEXT NOT NULL)",
-    );
     storage.sql.exec(
       "UPDATE projection_projects SET default_model_selection_json = NULL WHERE default_model_selection_json LIKE '%\"gpt-6-luna\"%'",
     );
