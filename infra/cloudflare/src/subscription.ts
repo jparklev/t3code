@@ -3,8 +3,10 @@ import { RelayContainer as Relay } from "nanocode-ts/plans/cloudflare/container"
 
 export { PlanVault } from "nanocode-ts/plans/cloudflare";
 
-// The relay runs as PID 1. Give it an explicit handler for the idle shutdown signal.
+// The relay runs as PID 1. Give it an explicit handler for the idle shutdown signal,
+// and keep it awake long enough for multi-minute Persistent reasoning steps.
 export class RelayContainer extends Relay {
+  override sleepAfter = "15m";
   override entrypoint = [
     "node",
     "-e",

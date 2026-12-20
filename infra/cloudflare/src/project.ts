@@ -862,10 +862,16 @@ export class Project extends DurableObject<Env> {
       const n = (this.turnWrites.get(id) ?? 0) + 1;
       this.turnWrites.set(id, n);
       // Reset consecutive-failure counter once a resumed turn makes real journal progress.
-      if (n === 3 && this.ctx.storage.kv.get<number>("attempts"))
+      if (n === 3 && this.ctx.storage.kv.get<number>("attempts")) {
         this.ctx.storage.kv.put("attempts", 0);
+        this.ctx.storage.kv.delete("lastFailure");
+      }
     }
     return result;
+  }
+  noteFailure(requestId: string, reason: string) {
+    if (this.ctx.storage.kv.get<Job>("job")?.requestId !== requestId) return;
+    this.ctx.storage.kv.put("lastFailure", reason.slice(0, 300));
   }
   async start(job: Job) {
     const { storage } = this.ctx;
@@ -885,6 +891,7 @@ export class Project extends DurableObject<Env> {
       storage.kv.delete("job");
       storage.kv.delete("attempts");
       storage.kv.delete("totalAttempts");
+      storage.kv.delete("lastFailure");
       await storage.deleteAlarm();
     }
     this.turnWrites.delete(requestId);
@@ -946,18 +953,30 @@ export class Project extends DurableObject<Env> {
     const totalAttempts = storage.kv.get<number>("totalAttempts") ?? 0;
     storage.kv.put("attempts", attempts + 1);
     storage.kv.put("totalAttempts", totalAttempts + 1);
-    const exhausted = attempts >= 4 || totalAttempts >= 256;
-    const result =
-      storage.kv.get<Answer>("answer:" + job.requestId) ??
-      (exhausted
-        ? {
-            ok: false,
-            text:
-              attempts >= 4
-                ? "Nanocode could not recover this turn after four consecutive failures."
-                : "Nanocode reached the 256-resume limit on this turn.",
-          }
-        : await this.env.RUNNER.run(job));
+    const exhausted = attempts >= 6 || totalAttempts >= 256;
+    let result: Answer | null = storage.kv.get<Answer>("answer:" + job.requestId) ?? null;
+    if (!result) {
+      if (exhausted) {
+        const lastFailure = storage.kv.get<string>("lastFailure");
+        const detail = lastFailure ? ` (${lastFailure})` : "";
+        result = {
+          ok: false,
+          text:
+            attempts >= 6
+              ? `Nanocode could not recover this turn after 6 consecutive failures${detail}.`
+              : `Nanocode reached the 256-resume limit on this turn${detail}.`,
+        };
+      } else {
+        try {
+          result = await this.env.RUNNER.run(job);
+        } catch (error) {
+          const msg =
+            error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? "unknown");
+          storage.kv.put("lastFailure", `runner: ${msg}`.slice(0, 300));
+          return;
+        }
+      }
+    }
     if (!result || storage.kv.get("cancelled:" + job.requestId)) return;
     storage.kv.put("answer:" + job.requestId, result);
     if (!exhausted) await project.recover(job.requestId);
@@ -969,6 +988,7 @@ export class Project extends DurableObject<Env> {
       storage.sql.exec("DELETE FROM t3_overlay WHERE scope=?", job.requestId);
     storage.kv.delete("attempts");
     storage.kv.delete("totalAttempts");
+    storage.kv.delete("lastFailure");
     this.turnWrites.delete(job.requestId);
     if (storage.kv.get<Job>("job")?.requestId === job.requestId) {
       storage.kv.delete("job");
@@ -1387,6 +1407,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         projectInstructions,
         hands,
         pollControl: () => thread.poll(job.requestId),
+        onRetry: (reason) => void thread.noteFailure(job.requestId, reason).catch(() => {}),
       });
       if (text === null) return null;
       try {

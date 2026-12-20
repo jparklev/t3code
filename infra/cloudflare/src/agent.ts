@@ -69,7 +69,11 @@ function combineSignal(a: AbortSignal | undefined, b: AbortSignal): AbortSignal 
   return a ? AbortSignal.any([a, b]) : b;
 }
 
-function transport(auth: Inference, stop?: AbortSignal): Contracts.RuntimeOptions {
+function transport(
+  auth: Inference,
+  stop?: AbortSignal,
+  onNote?: (note: string) => void,
+): Contracts.RuntimeOptions {
   if ("claudePlan" in auth || "neonPlan" in auth) {
     const [prefix, dispatch] =
       "claudePlan" in auth ? [anthropic, auth.claudePlan] : [antigravityApi, auth.neonPlan];
@@ -175,8 +179,34 @@ function transport(auth: Inference, stop?: AbortSignal): Contracts.RuntimeOption
               redirect: "manual",
             }))) as Response & { webSocket?: Contracts.MessageSocket & { accept(): void } };
         const socket = response.webSocket;
-        if (!socket) throw new Error("Codex relay rejected the connection");
+        if (!socket)
+          throw new Error(`Codex relay rejected the connection (HTTP ${response.status})`);
         socket.accept();
+        socket.addEventListener("close", (event: unknown) => {
+          const e = event as { code?: number; reason?: string };
+          onNote?.(
+            `codex socket closed (${e.code ?? "?"}${e.reason ? ": " + e.reason.slice(0, 120) : ""})`,
+          );
+        });
+        socket.addEventListener("error", () => onNote?.("codex socket error"));
+        socket.addEventListener("message", (event: unknown) => {
+          const data = (event as { data?: unknown }).data;
+          if (typeof data !== "string") return;
+          if (!data.includes('"error"') && !data.includes('"response.failed"')) return;
+          try {
+            const frame = JSON.parse(data) as {
+              type?: string;
+              error?: { message?: string; code?: string };
+              response?: { error?: { message?: string; code?: string } };
+            };
+            const err = frame.error ?? frame.response?.error;
+            if (err?.message || err?.code) {
+              onNote?.(
+                `codex ${frame.type ?? "error"}: ${[err.code, err.message].filter(Boolean).join(" ").slice(0, 200)}`,
+              );
+            }
+          } catch {}
+        });
         const onAbort = () => {
           try {
             socket.close(1000, "interrupted");
@@ -239,6 +269,7 @@ export async function runAgent(input: {
   hands?: AttachedHands | undefined;
   pollControl?: () => Promise<TurnControl>;
   signal?: AbortSignal | undefined;
+  onRetry?: ((reason: string) => void) | undefined;
   workspaceTools?: Contracts.WorkspaceTools | undefined;
   subagents?: boolean | undefined;
 }) {
@@ -277,6 +308,10 @@ export async function runAgent(input: {
     live: publish,
     published: publish,
   });
+  let lastNote = "";
+  const note = (text: string) => {
+    if (text) lastNote = text;
+  };
   let controlTimer: ReturnType<typeof setInterval> | undefined;
   let syncingControl = false;
   const pendingSteers: { id: string; text: string }[] = [];
@@ -379,7 +414,7 @@ export async function runAgent(input: {
         ...(attachedHands ? { remote: attachedHands.remote } : {}),
         ...(input.delegation ? { tools: queue?.host ?? input.delegation.host } : {}),
         ...(cells ? { cells } : {}),
-        ...transport(input.inference, stop.signal),
+        ...transport(input.inference, stop.signal, note),
       },
     );
     if (thinking) await runtime.setThinking(thinking);
@@ -415,9 +450,20 @@ export async function runAgent(input: {
         if (stop.signal.aborted) return null;
       }
       const result = await runtime.drive(input.requestId);
-      if (stop.signal.aborted || result.retry || result.idle) return null;
+      if (stop.signal.aborted) return null;
+      if (result.retry) {
+        input.onRetry?.(lastNote || "runtime retry");
+        return null;
+      }
+      if (result.idle) {
+        input.onRetry?.(lastNote || "runtime idle");
+        return null;
+      }
       if (result.busy) {
-        if (cleanedStale) return null;
+        if (cleanedStale) {
+          input.onRetry?.(lastNote || "runtime busy");
+          return null;
+        }
         cleanedStale = true;
         for (const stale of await runtime.pending(input.session)) {
           if (stale.report.request_id !== input.requestId) {
