@@ -2,15 +2,14 @@ import { Board, type Contracts } from "nanocode-ts";
 import { Sql } from "nanocode-ts/cloudflare";
 import boardModule from "nanocode-ts/nanocode_board.wasm";
 import { connectors, callConnector } from "./connectors.ts";
-import { disabledTools, projectRevisions, executionDefaults, inventory } from "./resources.ts";
+import { disabledTools, projectRevisions, executionDefaults } from "./resources.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 import { readHome } from "./instructions.ts";
 import { cloud, cloudCodex, cloudNeon, type Delegation, type Target } from "./targets.ts";
 import { FeedbackStore, parseFeedbackInput, type FeedbackReport } from "./feedback.ts";
 import { readRpcBytes } from "./rpcStream.ts";
-import type { Edit } from "./proposal.ts";
 
-import { Machines, type Hand } from "./machine.ts";
+import { Machines } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
 import { HandRelay } from "./relay.ts";
 import {
@@ -72,6 +71,7 @@ import { Turns, turnsLayer } from "./turns.ts";
 import { hosted, type Hosted } from "./hosted.ts";
 import { getAssetSigningSecret, handleAttachmentUpload, serveArtifactAsset } from "./artifacts.ts";
 import { browser, environment } from "./browser.ts";
+import { Fleet } from "./fleet.ts";
 import {
   handlers,
   makeShellReader,
@@ -171,7 +171,7 @@ export interface Env extends Partial<Hosted> {
 const runtime = (
   storage: DurableObjectStorage,
   env: Env,
-  hands: () => Promise<Hand[]>,
+  fleet: Fleet,
   feedback: FeedbackStore,
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
@@ -226,8 +226,8 @@ const runtime = (
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(instances, !!env.T3_ADMIN, storage, env, hands).pipe(
-      Layer.provideMerge(turnsLayer(storage, env, instances, kick, scheduleTitle, feedback)),
+    handlers(instances, !!env.T3_ADMIN, storage, env, fleet).pipe(
+      Layer.provideMerge(turnsLayer(storage, env, instances, kick, scheduleTitle, feedback, fleet)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(
         Layer.mergeAll(
@@ -242,6 +242,7 @@ const runtime = (
 
 export class Environment extends DurableObject<Env> {
   private readonly machine;
+  private readonly fleet;
   private readonly feedback;
   private readonly services;
   private readonly storage;
@@ -250,6 +251,7 @@ export class Environment extends DurableObject<Env> {
     super(ctx, env);
     this.storage = ctx.storage;
     this.machine = new Machines(ctx.storage, env.HANDS);
+    this.fleet = new Fleet(ctx.storage, env, this.machine);
     this.feedback = new FeedbackStore(() =>
       Board.open({
         module: boardModule,
@@ -264,7 +266,7 @@ export class Environment extends DurableObject<Env> {
     this.services = runtime(
       ctx.storage,
       env,
-      () => this.machine.hands(),
+      this.fleet,
       this.feedback,
       () => {
         ctx.waitUntil(this.alarm().catch(() => {}));
@@ -306,6 +308,9 @@ export class Environment extends DurableObject<Env> {
     name: string,
     input: unknown,
   ): Promise<unknown> {
+    const { where, needsUser } = (input ?? {}) as { where?: unknown; needsUser?: unknown };
+    if (name === "t3_thread_read" || needsUser || (where !== undefined && where !== "project"))
+      return this.fleet.threads(name, input, threadId);
     return this.services.runPromise(
       Effect.flatMap(Turns, (t) => t.conversation(threadId, runId, name, input)).pipe(
         Effect.timeout("45 seconds"),
@@ -335,7 +340,7 @@ export class Environment extends DurableObject<Env> {
   async inventory(projectId: string) {
     return {
       execution: await this.execution(projectId),
-      targets: await Effect.runPromise(inventory(projectId, this.env, () => this.machine.hands())),
+      targets: await this.fleet.targets(projectId),
     };
   }
   async onlineHands() {
@@ -364,22 +369,11 @@ export class Environment extends DurableObject<Env> {
   async fleetBoard(input: unknown, threadId?: string) {
     return this.feedback.boardAction(input, threadId);
   }
+  async claimMachine(input: unknown, threadId: string) {
+    return this.fleet.claim(input, { host: "cloudflare", threadId });
+  }
   async watch(threadId: string, runId: string, input: unknown) {
     return this.services.runPromise(Effect.flatMap(Turns, (t) => t.watch(threadId, runId, input)));
-  }
-  async emitClimbProposal(
-    projectId: string,
-    threadId: string,
-    runId: string,
-    climbId: string,
-    title: string,
-    edits: Edit[],
-  ) {
-    await this.services.runPromise(
-      Effect.flatMap(Turns, (t) =>
-        t.emitClimbProposal(projectId, threadId, runId, climbId, title, edits),
-      ),
-    );
   }
   async progress(threadId: string, runId: string, update: Progress) {
     await this.services.runPromise(
@@ -465,7 +459,7 @@ export class Environment extends DurableObject<Env> {
         return new Response(null, { status: 426 });
       return this.machine.attach(request);
     }
-    if (path === "/machine/feedback" && request.method === "POST") {
+    if (["/machine/feedback", "/machine/fleet"].includes(path) && request.method === "POST") {
       const authHeader = request.headers.get("Authorization");
       const isMachine = await bearerMatches(
         authHeader,
@@ -477,6 +471,12 @@ export class Environment extends DurableObject<Env> {
       if (!isMachine && !isAdmin) return new Response(null, { status: 401 });
       const raw = (await request.json().catch(() => null)) as Record<string, unknown> | null;
       if (!raw) return Response.json({ error: "Expected JSON body." }, { status: 400 });
+      if (path === "/machine/fleet") {
+        const [host, threadId] = [String(raw.host ?? ""), String(raw.thread_id ?? "")];
+        const holder = host && threadId ? { host, threadId } : undefined;
+        const result = await this.fleet.call(String(raw.tool), raw.input, holder);
+        return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+      }
       try {
         const parsed = parseFeedbackInput(raw);
         const report = await this.feedback.submit({
@@ -790,6 +790,7 @@ export default {
         "/ws",
         "/machine",
         "/machine/feedback",
+        "/machine/fleet",
         "/api/auth/session",
         "/api/auth/browser-session",
         "/api/orchestration/shell",

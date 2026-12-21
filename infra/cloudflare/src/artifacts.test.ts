@@ -160,11 +160,12 @@ describe("cloudflare live artifacts", () => {
 
   it("dispatches declared connector and container stdin queries and rejects undeclared inputs", async () => {
     const bucket = memoryBucket();
+    const page = { title: "Live Explorer", html: "<div>explorer</div>", height: 300 };
     const published = (await publishArtifact(bucket, PROJECT_ID, {
-      title: "Live Explorer",
-      html: "<div>explorer</div>",
-      height: 300,
+      ...page,
       queries: {
+        waiting: { tool: "t3_thread_list", input: { query: "", needsUser: true } },
+        uptime: { hand: "lab-1", cmd: "uptime" },
         docs: {
           connector: "docs__search",
           input: { scope: "workers" },
@@ -202,6 +203,11 @@ describe("cloudflare live artifacts", () => {
         return { result: JSON.stringify({ hits: 3 }) };
       },
       currentRevision: async () => null,
+      fleet: async (tool: string, input: unknown) => ({ tool, input }),
+      runOnHand: async (hand: string, cmd: string) => ({
+        ok: true,
+        output: `{"ran":"${hand} ${cmd}"}`,
+      }),
     };
 
     const mcpRes = await runner.run(PROJECT_ID, artifactId, "docs", { q: "r2" }, deps);
@@ -220,6 +226,24 @@ describe("cloudflare live artifacts", () => {
         stdin: JSON.stringify({ n: 42, flag: true }),
       },
     ]);
+
+    expect(await runner.run(PROJECT_ID, artifactId, "waiting", {}, deps)).toEqual({
+      data: { tool: "t3_thread_list", input: { query: "", needsUser: true } },
+      truncated: false,
+    });
+    expect(await runner.run(PROJECT_ID, artifactId, "uptime", {}, deps)).toEqual({
+      data: { ran: "lab-1 uptime" },
+      truncated: false,
+    });
+    for (const query of [
+      { hand: "lab-1" },
+      { hand: "lab-1", cmd: "cat", params: { q: "string" } },
+      { tool: "machine_claim" },
+      { tool: "execution_targets", cmd: "true" },
+    ])
+      expect(
+        await publishArtifact(bucket, PROJECT_ID, { ...page, queries: { bad: query } }),
+      ).toHaveProperty("error");
 
     await expect(runner.run(PROJECT_ID, artifactId, "unknown", {}, deps)).rejects.toThrow(
       /Unknown query/,
@@ -325,6 +349,11 @@ describe("cloudflare live artifacts", () => {
           } as unknown as CloudTestNamespace,
           callConnector: async () => ({}),
           currentRevision: async () => rev,
+          fleet: async (tool: string, input: unknown) => ({ tool, input }),
+          runOnHand: async (hand: string, cmd: string) => ({
+            ok: true,
+            output: `{"ran":"${hand} ${cmd}"}`,
+          }),
         },
       ),
     ).rejects.toThrow(/disk full/);
@@ -361,6 +390,11 @@ describe("cloudflare live artifacts", () => {
       } as unknown as CloudTestNamespace,
       callConnector: async () => ({}),
       currentRevision: async () => rev,
+      fleet: async (tool: string, input: unknown) => ({ tool, input }),
+      runOnHand: async (hand: string, cmd: string) => ({
+        ok: true,
+        output: `{"ran":"${hand} ${cmd}"}`,
+      }),
     };
 
     const inFlight = runner.run(

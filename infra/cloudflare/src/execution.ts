@@ -8,7 +8,7 @@ export function execution(env: Env, projectId: string) {
       name: "execution_targets",
       effect: "idempotent",
       description:
-        "List available execution targets with live status: attached Nanocode Hands on your machines (lab-1, mbp-m4), the lazy Cloudflare Linux container Hand ('cloudflare', wakes on first call with Node 24, uv/Python, Rust/Cargo, git, and persistent workspace/caches).",
+        "List execution targets with live status. Machines (Hands) show cores, 1-minute load, free memory and disk, and what other threads have claimed with machine_claim. Also the lazy Cloudflare Linux container Hand ('cloudflare', wakes on first call with Node 24, uv/Python, Rust/Cargo, git, and persistent workspace/caches). Before deleting files on a machine that you didn't create, check its claims.",
       parameters: { type: "object", properties: {}, additionalProperties: false },
     },
   ];

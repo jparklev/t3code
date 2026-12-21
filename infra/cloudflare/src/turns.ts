@@ -1,6 +1,6 @@
 import { directory, linked, threadInput, signatureOf, isPost, sameThread } from "./threads.ts";
 import { threadShares } from "./resources.ts";
-import { proposalEvents, proposalKey, type Edit } from "./proposal.ts";
+import { proposalEvents } from "./proposal.ts";
 import {
   childEvents,
   childTask,
@@ -51,11 +51,11 @@ import type { Env } from "./worker.ts";
 import { EventSinkV2 } from "../../../apps/server/src/orchestration-v2/EventSink.ts";
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { modelSelectionsEqual } from "../../../packages/shared/src/model.ts";
-import { PUBLISH_ARTIFACT_TOOL_NAME } from "../../../packages/shared/src/htmlRender.ts";
 
 import { readSettings } from "./browser.ts";
 import { makeSchedule, supported } from "./schedule.ts";
 import type { FeedbackStore } from "./feedback.ts";
+import type { Fleet } from "./fleet.ts";
 import { generateThreadTitle, shouldGenerateTitle } from "./title.ts";
 
 type Dispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }>;
@@ -595,29 +595,6 @@ function rowEvents(
       payload,
     },
   ];
-  if (
-    payload.type === "dynamic_tool" &&
-    payload.toolName === "climb_start" &&
-    status === "completed" &&
-    typeof payload.output === "string" &&
-    payload.output.includes('"htmlRender"')
-  ) {
-    events.push({
-      id: EventId.make(uuid()),
-      type: "turn-item.updated",
-      threadId: run.threadId,
-      occurredAt: now,
-      payload: {
-        ...base,
-        id: TurnItemId.make(id + ":artifact"),
-        type: "dynamic_tool",
-        toolName: PUBLISH_ARTIFACT_TOOL_NAME,
-        title: payload.title,
-        input: {},
-        output: payload.output,
-      },
-    });
-  }
   return events;
 }
 
@@ -628,6 +605,7 @@ const make = Effect.fn("Turns.make")(function* (
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
   feedback?: FeedbackStore,
+  fleet?: Fleet,
 ) {
   const sink = yield* EventSinkV2;
   const projections = yield* ProjectionStoreV2;
@@ -947,7 +925,6 @@ const make = Effect.fn("Turns.make")(function* (
         if (!task.completedAt) yield* stop(task).pipe(Effect.ignore);
       }
     }
-    yield* flushDeferredClimbProposals(thread.projectId, now);
     const promoted = events.some((e) => e.type === "run.updated" && e.payload.status === "running");
     yield* changed;
     if (promoted) kick?.();
@@ -1087,6 +1064,11 @@ const make = Effect.fn("Turns.make")(function* (
         if (trimmed === "@board:fleet-feedback" && feedback) {
           const count = await feedback.readyCount();
           return { ok: count > 0, exitCode: count > 0 ? 0 : 1 };
+        }
+        const watched = /^@offline:([\w.-]+)$/.exec(trimmed);
+        if (watched) {
+          const output = (await fleet?.wentSilent(watched[1]!)) ?? "";
+          return { ok: output !== "", exitCode: output ? 0 : 1, output };
         }
         const handGate = trimmed.match(/^@hand:([\w.-]+):([\s\S]+)$/);
         if (handGate && env.HANDS) {
@@ -1299,7 +1281,6 @@ const make = Effect.fn("Turns.make")(function* (
         const runId = RunId.make(requestId);
         const run = yield* projections.getRun(threadId, runId);
         if (run?.status !== "running") return;
-        const thread = yield* projections.findThread(threadId);
         const message = yield* projections.getRunMessage(threadId, runId);
         const now = yield* DateTime.now;
         const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
@@ -1368,9 +1349,6 @@ const make = Effect.fn("Turns.make")(function* (
             ),
             db.withTransaction,
             Effect.andThen(schedule.arm),
-            Effect.andThen(
-              thread ? flushDeferredClimbProposals(thread.projectId, now) : Effect.void,
-            ),
             Effect.andThen(changed),
             Effect.andThen(
               Effect.sync(() => {
@@ -1457,7 +1435,7 @@ const make = Effect.fn("Turns.make")(function* (
       if (!isPost(input)) {
         return name === "t3_thread_wait"
           ? yield* dir.wait(input.threadId)
-          : { ...dir.latest(input.threadId), messages: dir.read(input.threadId) };
+          : yield* Effect.fail("Invalid thread arguments.");
       }
       if (!own || !cloudTargetFor(target.modelSelection.model))
         return yield* Effect.fail("Send only to supported project threads.");
@@ -1820,84 +1798,11 @@ const make = Effect.fn("Turns.make")(function* (
       Effect.catch((e) => Effect.succeed({ error: typeof e === "string" ? e : String(e) })),
     );
   });
-  type DeferredClimbProposal = {
-    projectId: string;
-    threadId: string;
-    runId: string;
-    climbId: string;
-    title: string;
-    edits: Edit[];
-  };
-  const settleClimbProposal = Effect.fn("Turns.settleClimbProposal")(function* (
-    p: DeferredClimbProposal,
-    now: DateTime.Utc,
-  ) {
-    const tid = ThreadId.make(p.threadId);
-    const thread = yield* projections.findThread(tid);
-    if (thread && thread.runtimeMode !== "approval-required") {
-      const err = yield* Effect.promise(() =>
-        env.PROJECT.getByName(p.projectId).decide(proposalKey(p.climbId), true),
-      );
-      if (!err) return [] as OrchestrationV2DomainEvent[];
-    }
-    return proposalEvents(
-      {
-        id: NodeId.make(p.climbId),
-        threadId: tid,
-        runId: RunId.make(p.runId),
-        updatedAt: now,
-        title: p.title,
-      },
-      p.edits,
-    );
-  });
-  const flushDeferredClimbProposals = Effect.fn("Turns.flushDeferredClimbProposals")(function* (
-    projectId: string,
-    now: DateTime.Utc,
-  ) {
-    if (active(projectId)) return;
-    const prefix = `pendingClimb:${projectId}:`;
-    const entries = [...storage.kv.list<DeferredClimbProposal>({ prefix })];
-    if (!entries.length) return;
-    const events: OrchestrationV2DomainEvent[] = [];
-    for (const [, p] of entries) {
-      events.push(...(yield* settleClimbProposal(p, now)));
-    }
-    if (events.length) yield* sink.write({ events });
-    for (const [key] of entries) storage.kv.delete(key);
-  });
-  const emitClimbProposal = Effect.fn("Turns.emitClimbProposal")(function* (
-    projectId: string,
-    threadId: string,
-    runId: string,
-    climbId: string,
-    title: string,
-    edits: Edit[],
-  ) {
-    if (!edits.length) return;
-    const now = yield* DateTime.now;
-    yield* Effect.promise(() => env.PROJECT.getByName(projectId).saveProposal(climbId, edits));
-    const entry: DeferredClimbProposal = { projectId, threadId, runId, climbId, title, edits };
-    yield* serial(
-      Effect.gen(function* () {
-        if (active(projectId)) {
-          storage.kv.put<DeferredClimbProposal>(`pendingClimb:${projectId}:${climbId}`, entry);
-          return;
-        }
-        const events = yield* settleClimbProposal(entry, now);
-        if (events.length) {
-          yield* sink.write({ events });
-          yield* changed;
-        }
-      }),
-    );
-  });
   return {
     stop,
     delegate,
     conversation,
     watch,
-    emitClimbProposal,
     serial,
     revision,
     details,
@@ -1926,4 +1831,5 @@ export const turnsLayer = (
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
   feedback?: FeedbackStore,
-) => Layer.effect(Turns, make(storage, env, instances, kick, scheduleTitle, feedback));
+  fleet?: Fleet,
+) => Layer.effect(Turns, make(storage, env, instances, kick, scheduleTitle, feedback, fleet));

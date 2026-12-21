@@ -23,7 +23,6 @@ import {
 import { validCommand } from "../cloud-test/commands.ts";
 import { getPlotScripts } from "./plotBundle.ts";
 import { checkoutStream } from "./checkout.ts";
-import { isClimbId, loadClimbState } from "./climb.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
 
 export const ARTIFACT_CSP =
@@ -33,7 +32,8 @@ type ParamType = "string" | "number" | "boolean";
 type QuerySpec = {
   connector?: string;
   cmd?: string;
-  climb?: string;
+  hand?: string;
+  tool?: string;
   input?: Record<string, unknown>;
   params?: Record<string, ParamType>;
 };
@@ -127,13 +127,16 @@ export function parseArtifactAttachmentId(id: string) {
   return m ? { projectId: m[1]!, artifactId: m[2]! } : null;
 }
 
+// Read-only tools an artifact may call.
+const FLEET_TOOLS = ["execution_targets", "t3_thread_list"];
+
 export const publishArtifactTool: Contracts.HostTool = {
   name: PUBLISH_ARTIFACT_TOOL_NAME,
   effect: "external",
   description: [
     "Publish interactive HTML or Observable Plot charts inline above your reply.",
     "Pass libraries: ['plot'] to inline pinned window.d3 and window.Plot offline (connect-src is none; use y: { zero: true }, not domain: [0, null]).",
-    "Declare optional queries callable via await window.t3.query(name, params): either connector ('<server>__<tool>', optional fixed input) or cmd (isolated Cloudflare container with no Worker secrets, receiving validated params JSON on stdin).",
+    "Declare optional queries callable via await window.t3.query(name, params): either connector ('<server>__<tool>', optional fixed input) or cmd (isolated Cloudflare container with no Worker secrets, receiving validated params JSON on stdin), cmd with hand (a fixed command on that machine, without params; it runs again on every refresh, so it must only read), or tool ('execution_targets' for every machine's load and claims, 't3_thread_list' with input {query, needsUser} for threads everywhere). Returns {data}.",
     HTML_RENDER_LAYOUT_GUIDE,
     HTML_RENDER_THEME_GUIDE,
   ].join(" "),
@@ -157,6 +160,8 @@ export const publishArtifactTool: Contracts.HostTool = {
           properties: {
             connector: { type: "string" },
             cmd: { type: "string" },
+            hand: { type: "string" },
+            tool: { type: "string", enum: FLEET_TOOLS },
             input: { type: "object" },
             params: {
               type: "object",
@@ -180,13 +185,16 @@ function parseQueries(raw: unknown): Record<string, QuerySpec> | string {
     if (!NAME_RE.test(name) || !isObj(v)) return `Invalid query "${name}".`;
     const connector = typeof v.connector === "string" ? v.connector.trim() : undefined;
     const cmd = typeof v.cmd === "string" ? v.cmd.trim() : undefined;
-    const climb = typeof v.climb === "string" ? v.climb.trim() : undefined;
-    const targetCount = Number(Boolean(connector)) + Number(Boolean(cmd)) + Number(Boolean(climb));
-    if (targetCount !== 1) return `Query "${name}" needs connector, cmd, or climb.`;
+    const hand = typeof v.hand === "string" ? v.hand.trim() : undefined;
+    const tool = typeof v.tool === "string" ? v.tool.trim() : undefined;
+    const targetCount = Number(Boolean(connector)) + Number(Boolean(cmd)) + Number(Boolean(tool));
+    if (targetCount !== 1) return `Query "${name}" needs one of connector, cmd or tool.`;
     if (connector && (connector.length > 64 || !CONNECTOR_RE.test(connector)))
       return `Invalid connector in "${name}".`;
     if (cmd && (cmd.length > 4096 || !validCommand(cmd))) return `Invalid command in "${name}".`;
-    if (climb && !isClimbId(climb)) return `Invalid climb in "${name}".`;
+    if (tool && !FLEET_TOOLS.includes(tool)) return `Invalid tool in "${name}".`;
+    if (hand && (!cmd || v.params !== undefined || !/^[\w.-]{1,64}$/.test(hand)))
+      return `Query "${name}" needs a fixed cmd without params to run on a Hand.`;
     let params: Record<string, ParamType> | undefined;
     if (v.params !== undefined) {
       if (!isObj(v.params)) return `Invalid params in "${name}".`;
@@ -201,7 +209,8 @@ function parseQueries(raw: unknown): Record<string, QuerySpec> | string {
     out[name] = {
       ...(connector ? { connector } : {}),
       ...(cmd ? { cmd } : {}),
-      ...(climb ? { climb } : {}),
+      ...(hand ? { hand } : {}),
+      ...(tool ? { tool } : {}),
       ...(v.input ? { input: v.input } : {}),
       ...(params ? { params } : {}),
     };
@@ -707,20 +716,19 @@ export class ArtifactQueryRunner {
       cloudTest: CloudTestNamespace | undefined;
       callConnector: (projectId: string, name: string, input: unknown) => Promise<unknown>;
       currentRevision: (projectId: string) => Promise<string | null>;
+      fleet: (tool: string, input: unknown) => Promise<unknown>;
+      runOnHand: (hand: string, cmd: string) => Promise<{ ok: boolean; output: string }>;
     },
   ) {
     if (!/^[a-zA-Z0-9_-]{8,64}$/.test(artifactId) || !NAME_RE.test(name))
       throw new Error("Invalid artifact query.");
-    // Lock per project so two artifacts cannot interleave syncWorkspace and exec on the shared container.
-    if (this.active.has(projectId)) throw new Error("A query is already running for this project.");
     const hitKey = `${projectId}:${artifactId}`;
     const now = nowMs();
     const recent = (this.hits.get(hitKey) ?? []).filter((t) => now - t < 60_000);
     if (recent.length >= 30) throw new Error("Artifact query rate limit reached.");
     recent.push(now);
     this.hits.set(hitKey, recent);
-    this.active.add(projectId);
-
+    let locked = false;
     try {
       const metaObj = await deps.bucket.get(artifactMetaKey(projectId, artifactId));
       if (!metaObj) throw new Error("Artifact not found.");
@@ -740,11 +748,13 @@ export class ArtifactQueryRunner {
       }
 
       let data: unknown;
-      if (spec.climb) {
-        const state = await loadClimbState(deps.bucket, projectId, spec.climb);
-        if (!state) throw new Error("Climb state not found.");
-        const { baseFiles: _b, bestFiles: _f, ...summary } = state;
-        data = summary;
+      if (spec.tool) {
+        data = await deps.fleet(spec.tool, spec.input ?? {});
+        if (isObj(data) && typeof data.error === "string") throw new Error(data.error);
+      } else if (spec.hand && spec.cmd) {
+        const out = await deps.runOnHand(spec.hand, spec.cmd);
+        if (!out.ok) throw new Error(out.output.trim().slice(0, 400) || "The command failed.");
+        data = parseJsonOrText(out.output);
       } else if (spec.connector) {
         const res = await deps.callConnector(projectId, spec.connector, {
           ...params,
@@ -755,6 +765,11 @@ export class ArtifactQueryRunner {
         data = typeof val === "string" ? parseJsonOrText(val) : val;
       } else if (spec.cmd) {
         if (!deps.cloudTest) throw new Error("Cloudflare container is unavailable.");
+        // Lock per project so two artifacts cannot interleave syncWorkspace and exec on the shared container.
+        if (this.active.has(projectId))
+          throw new Error("A query is already running for this project.");
+        this.active.add(projectId);
+        locked = true;
         const box = deps.cloudTest.getByName(`artifact-${projectId}`);
         const rev = await deps.currentRevision(projectId).catch(() => null);
         if (rev && !(await box.hasSyncedRevision(rev))) {
@@ -791,7 +806,7 @@ export class ArtifactQueryRunner {
         throw new Error("Artifact query result exceeded 256 KB.");
       return { data, truncated: false };
     } finally {
-      this.active.delete(projectId);
+      if (locked) this.active.delete(projectId);
     }
   }
 }

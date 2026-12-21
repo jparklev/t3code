@@ -2,27 +2,7 @@ import * as NodeBuffer from "node:buffer";
 import { unpack } from "../cloud-test/commands.ts";
 import { checkoutStream, withOverlay } from "./checkout.ts";
 import { feedbackTool, fleetBoardTool, parseFeedbackInput } from "./feedback.ts";
-import {
-  appendEvent,
-  buildClimbArtifactHtml,
-  climbDoName,
-  climbLegDoName,
-  climbStartTool,
-  climbStatusTool,
-  climbStopTool,
-  evaluateCandidate,
-  isBetter,
-  isClimbId,
-  keepEdits,
-  latestClimbId,
-  loadClimbState,
-  newClimbId,
-  parseClimbStartInput,
-  runClimbLeg,
-  saveClimbState,
-  type ClimbSpec,
-  type ClimbState,
-} from "./climb.ts";
+import { machineClaimTool } from "./fleet.ts";
 import { watchSetTool } from "./schedule.ts";
 import {
   chatAttachmentKey,
@@ -335,288 +315,6 @@ export class Project extends DurableObject<Env> {
     this.ctx.storage.kv.put("result", interrupted);
     this.controller.abort();
   }
-  // Durable /climb coordinator & disposable leg methods on disjoint climb: / climb-leg: DOs.
-  private readonly climbActive = new Set<number>();
-  async climbStart(
-    spec: ClimbSpec,
-    baseFiles: Record<string, string>,
-    baselineScore: number | null,
-  ) {
-    const startedAt = now();
-    const state: ClimbState = {
-      spec,
-      status: "running",
-      startedAt,
-      updatedAt: startedAt,
-      baselineScore,
-      bestScore: baselineScore,
-      baseFiles,
-      bestFiles: { ...baseFiles },
-      legsLaunched: 0,
-      legsCompleted: 0,
-      activeSlots: {},
-      events: [],
-    };
-    if (baselineScore !== null) {
-      appendEvent(state, {
-        ts: startedAt,
-        kind: "baseline",
-        score: baselineScore,
-        best: baselineScore,
-        note: "Initial baseline evaluation",
-      });
-    }
-    this.ctx.storage.kv.put("climb", state);
-    await saveClimbState(this.env.REVISIONS, state);
-    await this.ctx.storage.setAlarm(now() + 15_000);
-    await this.climbTick();
-    return {
-      status: state.status,
-      baselineScore: state.baselineScore,
-      bestScore: state.bestScore,
-    };
-  }
-  async climbRead(): Promise<ClimbState | null> {
-    return this.ctx.storage.kv.get<ClimbState>("climb") ?? null;
-  }
-  async climbReportEval(
-    slot: number,
-    leg: number,
-    model: string,
-    candidateFiles: Record<string, string>,
-    score: number | null,
-    ok: boolean,
-  ): Promise<{ bestScore: number | null; promoted: boolean }> {
-    const state = this.ctx.storage.kv.get<ClimbState>("climb");
-    if (!state) return { bestScore: null, promoted: false };
-    let promoted = false;
-    const ts = now();
-    if (ok && score !== null && isBetter(score, state.bestScore, state.spec.direction)) {
-      state.bestScore = score;
-      state.bestFiles = { ...candidateFiles };
-      promoted = true;
-      appendEvent(state, {
-        ts,
-        kind: "promote",
-        slot,
-        leg,
-        model,
-        score,
-        best: state.bestScore,
-        note: "New global best",
-      });
-    } else {
-      appendEvent(state, {
-        ts,
-        kind: "eval",
-        slot,
-        leg,
-        model,
-        ...(score !== null ? { score } : {}),
-        ...(state.bestScore !== null ? { best: state.bestScore } : {}),
-        ...(ok ? {} : { note: "Eval failed" }),
-      });
-    }
-    this.ctx.storage.kv.put("climb", state);
-    await saveClimbState(this.env.REVISIONS, state);
-    return { bestScore: state.bestScore, promoted };
-  }
-  private async maybeEmitClimbProposal(state: ClimbState) {
-    if (state.proposalEmitted) return;
-    const edits = keepEdits(state.baseFiles, state.bestFiles);
-    if (!edits.length) return;
-    if (
-      state.baselineScore !== null &&
-      state.bestScore !== null &&
-      !isBetter(state.bestScore, state.baselineScore, state.spec.direction)
-    )
-      return;
-    state.proposalEmitted = true;
-    const unit = state.spec.unit ? ` ${state.spec.unit}` : "";
-    const title = `Climb best: ${state.baselineScore ?? "—"} → ${state.bestScore ?? "—"}${unit}`;
-    await this.env.ENVIRONMENT.getByName("default")
-      .emitClimbProposal(
-        state.spec.projectId,
-        state.spec.threadId,
-        state.spec.runId,
-        state.spec.climbId,
-        title,
-        edits,
-      )
-      .catch(() => {});
-  }
-  async climbStop() {
-    const state = this.ctx.storage.kv.get<ClimbState>("climb");
-    if (!state) return { error: "Unknown climb." };
-    if (state.status === "running") {
-      state.status = "stopped";
-      appendEvent(state, { ts: now(), kind: "stop", note: "Stopped by request" });
-    }
-    const active = Object.values(state.activeSlots);
-    state.activeSlots = {};
-    this.climbActive.clear();
-    await this.maybeEmitClimbProposal(state);
-    this.ctx.storage.kv.put("climb", state);
-    await saveClimbState(this.env.REVISIONS, state);
-    await this.ctx.storage.deleteAlarm();
-    await Promise.allSettled(active.map((s) => this.env.PROJECT.getByName(s.legId).stopClimbLeg()));
-    return {
-      ok: true,
-      status: state.status,
-      baselineScore: state.baselineScore,
-      bestScore: state.bestScore,
-      legsCompleted: state.legsCompleted,
-      proposalEmitted: Boolean(state.proposalEmitted),
-    };
-  }
-  private async climbLegDone(
-    slot: number,
-    leg: number,
-    model: string,
-    outcome: {
-      status: "completed" | "reset" | "timeout" | "stopped" | "failed";
-      evals: number;
-      bestScore: number | null;
-      note: string;
-    },
-  ) {
-    this.climbActive.delete(slot);
-    const state = this.ctx.storage.kv.get<ClimbState>("climb");
-    if (!state) return;
-    delete state.activeSlots[String(slot)];
-    state.legsCompleted++;
-    appendEvent(state, {
-      ts: now(),
-      kind: outcome.status === "reset" ? "reset" : "leg_end",
-      slot,
-      leg,
-      model,
-      ...(state.bestScore !== null ? { best: state.bestScore } : {}),
-      note: `${outcome.status} (${outcome.evals} evals): ${outcome.note}`.slice(0, 200),
-    });
-    const done =
-      state.status !== "running" ||
-      (state.legsLaunched >= state.spec.maxLegs && Object.keys(state.activeSlots).length === 0);
-    if (done && state.status === "running") {
-      state.status = "completed";
-      appendEvent(state, {
-        ts: now(),
-        kind: "complete",
-        ...(state.bestScore !== null ? { best: state.bestScore } : {}),
-        note: `Completed ${state.legsCompleted} legs`,
-      });
-      await this.maybeEmitClimbProposal(state);
-      await this.ctx.storage.deleteAlarm();
-    }
-    this.ctx.storage.kv.put("climb", state);
-    await saveClimbState(this.env.REVISIONS, state);
-    if (state.status === "running") await this.climbTick();
-  }
-  private async climbTick() {
-    const state = this.ctx.storage.kv.get<ClimbState>("climb");
-    if (!state || state.status !== "running") return;
-    // Clear stale slots after DO eviction.
-    for (const key of Object.keys(state.activeSlots)) {
-      const slotNum = Number(key);
-      if (!this.climbActive.has(slotNum)) delete state.activeSlots[key];
-    }
-    const { spec } = state;
-    let launched = false;
-    for (let slot = 0; slot < spec.workers; slot++) {
-      if (state.legsLaunched >= spec.maxLegs) break;
-      if (this.climbActive.has(slot) || state.activeSlots[String(slot)]) continue;
-      const leg = ++state.legsLaunched;
-      const selection = spec.models[(slot + leg - 1) % spec.models.length]!;
-      const legId = climbLegDoName(spec.climbId, slot, leg);
-      const startedAt = now();
-      state.activeSlots[String(slot)] = { leg, legId, model: selection.model, startedAt };
-      this.climbActive.add(slot);
-      appendEvent(state, {
-        ts: startedAt,
-        kind: "leg_start",
-        slot,
-        leg,
-        model: selection.model,
-        ...(state.bestScore !== null ? { best: state.bestScore } : {}),
-      });
-      launched = true;
-      const seedFiles = { ...state.bestFiles };
-      const seedScore = state.bestScore;
-      const baseFiles = state.baseFiles;
-      this.ctx.waitUntil(
-        this.env.PROJECT.getByName(legId)
-          .runClimbLeg({
-            spec,
-            slot,
-            leg,
-            legId,
-            selection,
-            baseFiles,
-            seedFiles,
-            seedScore,
-          })
-          .then((outcome) => this.climbLegDone(slot, leg, selection.model, outcome))
-          .catch((error) =>
-            this.climbLegDone(slot, leg, selection.model, {
-              status: "failed",
-              evals: 0,
-              bestScore: seedScore,
-              note: error instanceof Error ? error.message : "Leg crashed.",
-            }),
-          ),
-      );
-    }
-    if (launched) {
-      this.ctx.storage.kv.put("climb", state);
-      await saveClimbState(this.env.REVISIONS, state);
-    }
-    if (state.status === "running") await this.ctx.storage.setAlarm(now() + 20_000);
-  }
-  async runClimbLeg(input: {
-    spec: ClimbSpec;
-    slot: number;
-    leg: number;
-    legId: string;
-    selection: ModelSelection;
-    baseFiles: Record<string, string>;
-    seedFiles: Record<string, string>;
-    seedScore: number | null;
-  }) {
-    const inf = inference(this.env);
-    const legAuth = inf[input.selection.instanceId];
-    if (!legAuth) throw new Error(`Model ${input.selection.model} is unavailable.`);
-    const refSelection = input.selection;
-    const refAuth = legAuth;
-    const coord = this.env.PROJECT.getByName(climbDoName(input.spec.climbId));
-    return runClimbLeg(
-      this.env,
-      this.ctx.storage,
-      Sql.create(this.ctx.storage),
-      runAgent,
-      createShell,
-      this.store(input.spec.projectId),
-      {
-        ...input,
-        inference: legAuth,
-        refereeInference: refAuth,
-        refereeSelection: refSelection,
-        onEval: (candidateFiles, score, ok) =>
-          coord.climbReportEval(
-            input.slot,
-            input.leg,
-            input.selection.model,
-            candidateFiles,
-            score,
-            ok,
-          ),
-        isStopped: async () => (await coord.climbRead())?.status !== "running",
-        signal: this.controller.signal,
-      },
-    );
-  }
-  async stopClimbLeg() {
-    this.controller.abort();
-  }
   private assertActive(run: string, gen?: number) {
     const running = this.ctx.storage.kv.get<Running>("active:" + run);
     if (!running) throw new Error("Inactive parent.");
@@ -807,9 +505,6 @@ export class Project extends DurableObject<Env> {
   }
   async saveChildEdits(run: string, id: string, edits: Edit[]) {
     this.assertActive(run);
-    if (edits.length) this.ctx.storage.kv.put(proposalKey(id), edits);
-  }
-  async saveProposal(id: string, edits: Edit[]) {
     if (edits.length) this.ctx.storage.kv.put(proposalKey(id), edits);
   }
   async decide(key: string, accept: boolean) {
@@ -1249,11 +944,7 @@ export class Project extends DurableObject<Env> {
       const remaining = storage.kv.get<PendingFinish[]>("pendingFinishes");
       if (remaining?.length) {
         if (!(await storage.getAlarm())) await storage.setAlarm(now() + retryMs);
-      } else if (
-        !storage.kv.get("job") &&
-        storage.kv.get<ClimbState>("climb")?.status !== "running" &&
-        !storage.kv.get("initialized")
-      ) {
+      } else if (!storage.kv.get("job") && !storage.kv.get("initialized")) {
         await storage.deleteAlarm();
       }
     })().finally(() => {
@@ -1264,8 +955,6 @@ export class Project extends DurableObject<Env> {
   override async alarm() {
     this.migrateLegacyAnswers();
     await this.drainFinishes();
-    const climb = this.ctx.storage.kv.get<ClimbState>("climb");
-    if (climb?.status === "running") return this.climbTick();
     const job = this.ctx.storage.kv.get<Job>("job");
     if (job) return this.resume(job);
     if (this.ctx.storage.kv.get("initialized")) {
@@ -1359,6 +1048,10 @@ export type Progress = { type: "ready" } | { type: "rows"; rows: Row[] };
 export class TurnRunner extends WorkerEntrypoint<Env> {
   async run(job: Job, gen?: number): Promise<RunOutcome> {
     const { projectId } = job;
+    // Milliseconds from here to each stage, logged so a slow start can be placed.
+    const started = now();
+    const stages: Record<string, number> = {};
+    const reached = (stage: string) => (stages[stage] ??= now() - started);
     const thread = threadObject(this.env, job.threadId);
     const project = this.env.PROJECT.getByName(projectId);
     let lastSqlError = "";
@@ -1490,6 +1183,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         ? connectHands(this.env.HANDS, onlineHands, extraHands)
         : Promise.resolve(undefined);
     baseRevision = base.revision;
+    reached("project");
 
     // Stage 2: open snapshot and git revisions in parallel.
     const [snapshot, git] = await Promise.all([
@@ -1515,18 +1209,19 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       resolveInstructions(branch.fs, home),
       handsPromise,
     ]);
+    reached("files");
     const computeHint = [
       hands && hands.attached.length > 1
-        ? "Compute routing: local WASM has no network or native binaries (use it for reading, editing, git, and quick scripts); prefer personal Hands (lab-1 first, then mbp-m4) for native tools (forge, cast, cargo, uv, ~/.local/bin/agent-browser on lab-1) and network/RPC work; use hand 'cloudflare' as fallback when personal Hands are offline or for isolated container runs. Use copy_from_hand to copy screenshots, videos, or binary files from a Hand into /workspace in one call."
+        ? "Compute routing: local WASM has no network or native binaries (use it for reading, editing, git, and quick scripts); prefer personal Hands for native tools (forge, cast, cargo, uv, ~/.local/bin/agent-browser on lab-1) and network/RPC work; use hand 'cloudflare' as fallback when personal Hands are offline or for isolated container runs. Check execution_targets for load before picking a machine, and call machine_claim before heavy work. Use copy_from_hand to copy screenshots, videos, or binary files from a Hand into /workspace in one call."
         : "",
       "Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional queries) to render interactive visuals inline. In Code Mode cells, pass a base64 data URI (not a file path) to image(), or call Read on a /workspace image after copy_from_hand.",
-      "For /climb or iterative numeric optimization tasks, use climb_start (clean-reset relay/swarm with host-isolated eval, Two-Gate plateau referee, live Plot chart, and final diff proposal), climb_status, and climb_stop.",
     ]
       .filter(Boolean)
       .join(" ");
     const projectInstructions =
       [resolvedDoc, computeHint].filter(Boolean).join("\n\n") || undefined;
     const progress = async (update: Progress) => {
+      reached(update.type === "ready" ? "model asked" : "first output");
       await host.progress(job.threadId, job.requestId, update);
     };
     const native =
@@ -1551,9 +1246,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       feedbackTool,
       fleetBoardTool,
       watchSetTool,
-      climbStartTool,
-      climbStatusTool,
-      climbStopTool,
+      machineClaimTool,
       publishArtifactTool,
       ...(hands ? [copyFromHandTool] : []),
       ...projectTools,
@@ -1596,108 +1289,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         if (name === watchSetTool.name) {
           return host.watch(job.threadId, job.requestId, input);
         }
-        if (name === climbStartTool.name) {
-          const available = Object.keys(inference(thisEnv));
-          const parsed = parseClimbStartInput(input, available, job.selection);
-          if ("error" in parsed) return parsed;
-          const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-          const baseFiles: Record<string, string> = {};
-          for (const p of parsed.keep) {
-            const stat = await branch.fs.stat("/workspace/" + p);
-            if (stat?.kind === "file")
-              baseFiles[p] = decoder.decode(await branch.fs.read("/workspace/" + p));
-          }
-          const baseEdits = await branch.changes().catch((): Edit[] => []);
-          const climbId = newClimbId();
-          const spec: ClimbSpec = {
-            climbId,
-            projectId,
-            threadId: job.threadId,
-            runId: job.requestId,
-            ...parsed,
-            baseRevision: baseRevision!,
-            ...(baseEdits.length ? { baseEdits } : {}),
-          };
-          const baseline = await evaluateCandidate(
-            thisEnv,
-            revisionStore(thisEnv, projectId),
-            createShell,
-            spec,
-            baseFiles,
-            baseFiles,
-            0,
-          );
-          if (!baseline.ok || baseline.score === null) {
-            return {
-              error: `Baseline eval failed (exit ${baseline.exitCode}): ${(baseline.stderr || baseline.stdout).slice(0, 600)}`,
-            };
-          }
-          const art = await publishArtifact(
-            revisionsBucket,
-            projectId,
-            {
-              title: `Climb · ${parsed.goal.slice(0, 60)}`,
-              html: buildClimbArtifactHtml(spec),
-              height: 340,
-              libraries: ["plot"],
-              queries: { state: { climb: climbId } },
-            },
-            job.threadId,
-          );
-          if ("htmlRender" in art && art.htmlRender?.artifact?.artifactId) {
-            spec.artifactId = art.htmlRender.artifact.artifactId;
-          }
-          await thisEnv.PROJECT.getByName(climbDoName(climbId)).climbStart(
-            spec,
-            baseFiles,
-            baseline.score,
-          );
-          return {
-            ...art,
-            ok: true,
-            climbId,
-            baselineScore: baseline.score,
-            unit: parsed.unit || undefined,
-            target: parsed.target,
-            workers: parsed.workers,
-            maxLegs: parsed.maxLegs,
-            models: parsed.models.map((m) => m.model),
-          };
-        }
-        if (name === climbStatusTool.name) {
-          const rawId =
-            typeof (input as { climbId?: unknown } | null)?.climbId === "string"
-              ? (input as { climbId: string }).climbId.trim()
-              : "";
-          const climbId = rawId || (await latestClimbId(revisionsBucket, projectId));
-          if (!climbId || !isClimbId(climbId)) return { error: "No climb found for this project." };
-          const state =
-            (await thisEnv.PROJECT.getByName(climbDoName(climbId)).climbRead()) ??
-            (await loadClimbState(revisionsBucket, projectId, climbId));
-          if (!state) return { error: `Climb "${climbId}" not found.` };
-          return {
-            ok: true,
-            climbId,
-            status: state.status,
-            baselineScore: state.baselineScore,
-            bestScore: state.bestScore,
-            unit: state.spec.unit || undefined,
-            legsLaunched: state.legsLaunched,
-            legsCompleted: state.legsCompleted,
-            maxLegs: state.spec.maxLegs,
-            activeSlots: state.activeSlots,
-            proposalEmitted: Boolean(state.proposalEmitted),
-            recentEvents: state.events.slice(-10),
-          };
-        }
-        if (name === climbStopTool.name) {
-          const rawId =
-            typeof (input as { climbId?: unknown } | null)?.climbId === "string"
-              ? (input as { climbId: string }).climbId.trim()
-              : "";
-          if (!isClimbId(rawId)) return { error: "Valid climbId is required." };
-          return thisEnv.PROJECT.getByName(climbDoName(rawId)).climbStop();
-        }
+        if (name === machineClaimTool.name) return host.claimMachine(input, job.threadId);
         if (native?.tools.some((t) => t.name === name)) return native.call(name);
         if (name === delegate?.tool.name) return delegate.host.call(name, input, signal, context);
         if (conversations.some((t) => t.name === name))
@@ -1869,6 +1461,9 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           },
         });
         await progressChain;
+        reached("done");
+        // oxlint-disable-next-line effecttsgo/global-console -- Read with wrangler tail.
+        console.log(JSON.stringify({ turn: job.requestId, model: job.selection.model, stages }));
         if (yielded) return { continue: true };
         if (text === null) return null;
         await thread.saveCompletedReply(job.requestId, gen, text);

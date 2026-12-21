@@ -15,7 +15,7 @@ import {
   signWorkspaceAssetUrl,
 } from "./artifacts.ts";
 import { disabledTools, makeResources, projectRevisions } from "./resources.ts";
-import type { Hand } from "./machine.ts";
+import type { Fleet } from "./fleet.ts";
 import type { Env } from "./worker.ts";
 import { proposalKey } from "./proposal.ts";
 import { hasRpcBytes, readRpcBytes } from "./rpcStream.ts";
@@ -315,7 +315,7 @@ export const handlers = (
   remote: boolean,
   storage: DurableObjectStorage,
   env: Env,
-  hands: () => Promise<Hand[]>,
+  fleet: Fleet,
 ) =>
   group.toLayer(
     Effect.gen(function* () {
@@ -326,7 +326,7 @@ export const handlers = (
       const receipts = yield* CommandReceiptStoreV2;
       const turns = yield* Turns;
       const { revision, changed, serial, schedule } = turns;
-      const resources = yield* makeResources(storage, env, hands);
+      const resources = yield* makeResources(storage, env, () => fleet.machines.hands());
       const artifactQueries = new ArtifactQueryRunner();
       const revisions = Effect.fn("CloudProject.revisions")(function* (
         projectId: ProjectId,
@@ -1039,13 +1039,7 @@ export const handlers = (
           checkedAt,
           supportedRuntimeModes: ["full-access"],
           supportsTextGeneration: false,
-          slashCommands: [
-            {
-              name: "climb",
-              description: "Start, check, or stop a clean-reset optimization relay/swarm",
-              input: { hint: "[goal] (keep files, eval cmd, min/max, workers, models)" },
-            },
-          ],
+          slashCommands: [],
           skills: [],
         })),
         availableEditors: [],
@@ -1279,6 +1273,8 @@ export const handlers = (
                 cloudTest: env.CLOUD_TEST,
                 callConnector: (pid, tool, input) =>
                   callConnector(pid, env.T3_CONNECTORS, disabledTools(storage, pid), tool, input),
+                fleet: (tool, input) => fleet.call(tool, input),
+                runOnHand: (hand, cmd) => fleet.machines.run(hand, cmd, 30_000),
                 currentRevision: async (pid) => env.PROJECT.getByName(pid).headRevision(),
               }),
             catch: (cause) =>

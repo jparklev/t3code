@@ -97,6 +97,25 @@ export class Machines {
     );
   }
 
+  has(name: string) {
+    return this.storage.kv.get("machine:" + name) === true;
+  }
+
+  load(name: string) {
+    return this.relays
+      .getByName(name)
+      .load()
+      .catch(() => null);
+  }
+
+  silentSince(name: string) {
+    return this.relays.getByName(name).silentSince();
+  }
+
+  run(name: string, command: string, timeoutMs = 20_000) {
+    return this.relays.getByName(name).runGate(command, timeoutMs, 256 * 1024);
+  }
+
   async onlineNames(): Promise<string[]> {
     const checks = await Promise.all(
       this.names().map(async (name) => {

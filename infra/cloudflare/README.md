@@ -32,7 +32,7 @@ device flow signs in the owner directly, without uploading a desktop auth file.
 
 From this directory, with dependencies installed and Wrangler signed in, create
 `~/.config/t3-cloudflare/admin.json` (mode 600) with a random `T3_ADMIN` string.
-Only the deployment machine needs this file. For native tests add a separate
+Only the deployment machine needs this file. For Hands add a separate
 random `T3_MACHINE` string. Keep these secrets stable across deploys.
 
 ```sh
@@ -44,14 +44,14 @@ pnpm run pair https://YOUR-WORKER.workers.dev
 
 For routine updates, `deploy:hosted` replaces only the main Worker. Use
 `deploy:subscription` for changes to the vault or relay and `deploy:build` for
-the native test image. Both container builds require Docker.
+the container image. Both container builds require Docker.
 
 Pairing opens T3 Code (Nightly) on macOS. Pass a different app name as the
 second argument if needed. Confirm within two minutes. Pairing again replaces only
 that app’s grant for future connections. Nightly and the fork can stay paired
 at the same time. Pair again after 30 days.
 Use **Cloudflare** when creating a project. The
-desktop and native test process reconnect after the Worker restarts.
+desktop and Hands reconnect after the Worker restarts.
 
 Use **Current checkout**, **Full access**, and default interaction mode.
 [models.ts](src/models.ts) lists the models. Hosted roots use JavaScript
@@ -82,7 +82,7 @@ threads listed in `T3_THREAD_SHARES`.
 Use `git log` and `git show` for committed work. The root can search past
 user and assistant messages with `t3_thread_search`. It returns up to 20 literal
 matches with dates and T3 links from this project's active top-level threads,
-including the current conversation. It omits tool traces and shared threads.
+including the current conversation. It omits tool traces. [Machines and threads](#machines-and-threads) covers searching further.
 
 Ask a root to use `project_memory` to save, read, list or forget a shared note.
 Each project can hold 100 notes of up to 4,096 characters. Edits check the note
@@ -122,10 +122,11 @@ unsupported.
 A webhook task runs when its URL receives a POST, with optional HMAC signature,
 filters and a replay key. Any task can have a gate script that decides, without a
 model call, whether to wake the thread: shell in the project's virtual workspace,
-`@board:fleet-feedback`, or `@hand:NAME:COMMAND` on a connected machine. Exit 0
-wakes the thread and adds the output to its prompt. An offline Hand counts as a
-skip, so a gate cannot report that its own machine is down. Agents set the same
-kind of watch on their own thread with `watch_set`.
+`@board:fleet-feedback`, `@hand:NAME:COMMAND` on a connected machine, or
+`@offline:NAME`. Exit 0 wakes the thread and adds the output to its prompt. An offline
+Hand counts as a skip. `@offline:NAME` wakes the thread once per outage, when that
+machine has been silent for ten minutes. Agents set the same kind of watch on their own
+thread with `watch_set`.
 
 ### Fleet feedback
 
@@ -134,32 +135,33 @@ Agents here file reports with `submit_feedback`. Agents elsewhere use the
 token. Every report lands on one Board. The "Triage Fleet Feedback" task checks it
 every six hours and works through it with `fleet_board`.
 
-### Independent conversations
+### Machines and threads
 
-Ask a root agent to find a design discussion and start a separate investigation.
-`t3_thread_list` searches titles and cloud messages in this project (up to 50 recent
-matches), plus the titles of shared threads. `t3_thread_read` returns
-the latest 12 messages, up to 3,500 characters each. `t3_thread_wait` waits up to
-15 seconds for the latest run. A thread can continue after its caller finishes.
+A Hand connects one machine: it reports cores, load, free memory and free disk each time
+the Worker checks that it is alive. `execution_targets` shows these with every active
+claim. Before heavy work an agent calls `machine_claim` with the cores, memory and paths
+it needs. The Worker refuses a claim the machine has no room for, or a path another
+thread holds. Claims expire, and nothing on the machine enforces them.
+
+`t3_thread_list` and `t3_thread_search` cover the current project by default. With
+`where: "all"` they also query T3's own database on every online machine, through its
+Hand (`sqlite3` must be installed). `needsUser: true` lists threads that wait for the
+user or hold a finished run they haven't opened. `t3_thread_read` reads any of these.
+
+Agents on the machines get the same tools from the `fleet-feedback` MCP server, which
+posts to `/machine/fleet` with the machine token. That token can therefore read every
+thread. Artifact queries can call `execution_targets` and `t3_thread_list`, or run a
+fixed command on a named Hand.
+
+### Independent conversations
 
 `t3_thread_launch` starts a top-level thread from the project's latest published
 files. It merges its own successful changes. `t3_thread_send` follows up in an
-idle project thread. For either operation, reuse the same clientRequestId for
-retries within a turn. A user or schedule can initiate up to ten such operations
-per turn. A cloud turn started by another agent cannot start further threads or
-delegate. Use delegation below for isolated proposals that require review.
-
-For read-only access to a conversation from another project, share it in the project's settings. To fix a share at deploy time instead, set
-the `T3_THREAD_SHARES` Worker secret. Give the receiving
-project only the specific references it needs.
-
-```json
-{
-  "PROJECT_UUID": [
-    { "environmentId": "cloudflare", "threadId": "THREAD_ID", "title": "Design decisions" }
-  ]
-}
-```
+idle project thread. `t3_thread_wait` waits up to 15 seconds for the latest run.
+For a launch or send, reuse the same clientRequestId for retries within a turn. A user
+or schedule can initiate up to ten such operations per turn. A cloud turn started by
+another agent cannot start further threads or delegate. Use delegation below for
+isolated proposals that require review.
 
 ### Delegating from Cloudflare
 
@@ -233,66 +235,21 @@ the latest 20 distinct revisions and everything recorded in the last 30 days.
 It protects shared packs and untracked revisions, including those created before
 history tracking. Interrupted uploads and old untracked objects can persist.
 
-### Optional native tests
+### Hands
 
-A trusted machine needs Docker, Node, tar and a mode-600 file containing just
-the `T3_MACHINE` value at `~/.config/t3-cloudflare/machine`. Keep the following
-process running on each machine you want in the pool. Each accepts one test at a time.
+A Hand runs an agent's commands on a machine as the user who started it, with that
+user's files and credentials. It needs Node and a mode-600 file containing just the
+`T3_MACHINE` value at `~/.config/t3-cloudflare/machine`:
 
 ```sh
-docker pull rust:1-slim
-docker pull node:24-slim
-node cloud-test/prepare-env.mjs /path/to/trusted/python/project
-docker build --target python -t t3-python:3.13-v4 cloud-test
-pnpm run machine https://YOUR-WORKER.workers.dev my-mac
+node hand.mjs https://YOUR-WORKER.workers.dev my-mac
 ```
 
-The adapter connects a tools-only Nanocode Hand to its own HandRelay. Standalone `cargo test`,
-`node --test`, `python -m pytest` and `t3 run NAME` at `/workspace` trigger a fresh offline container.
-Define Python tasks in the project's `pyproject.toml`. Each task supplies an argument
-list to Python inside the container. For example, run `t3 run standing` with this table.
-
-```toml
-[tool.t3.python]
-standing = ["-m", "pytest", "-q", "tests/test_v2_views.py", "tests/test_v2_rebuild.py"]
-```
-
-Run `t3 prepare` as a standalone command once for each `uv.lock`. An offline
-job selects wheels for Linux arm64 and amd64. The Worker downloads them from
-`files.pythonhosted.org`, checks each hash from the lock and stores them in R2. Later Python
-jobs with the same lock use them in any project or thread and on any
-supported target. Each job installs into its own temporary environment. This
-needs no image rebuild. All groups and extras are included. The project itself
-isn't installed. Every package needs a public PyPI wheel for Python 3.13.11.
-Source builds, Git packages and private indexes fail by name. Each architecture
-allows 400 wheels and 256 MiB.
-
-Staging is optional. `prepare-env.mjs` builds an environment into the image
-for a trusted project with larger or source-only dependencies, or to skip the
-install in each job. Each SHA-256 of `uv.lock` selects
-an environment under `/opt/python/envs`. The image build uses Python 3.13.11 and
-`uv sync --frozen --all-groups --all-extras --no-install-local`. The build can
-execute dependency installers. Keep secrets out of manifests. The ignored staging
-directory is local. Repeat staging on other builders. Use `pnpm run deploy:build`
-for the Cloudflare image. A built environment takes priority over stored wheels. Without
-either, jobs use the smaller default profile in
-[requirements.txt](cloud-test/requirements.txt) if versions agree. Other imports
-may fail. Jobs cannot install over the network.
-
-Use `execution_targets` to discover the pool. Use `run_project` to choose one
-machine, `cloudflare`, or `auto`, plus 30–900 seconds (project default 300).
-A named target never falls back. Automatic routing tries a Hand first. A lost
-response can repeat an offline job on Cloudflare. Test failures are final.
-Four Cloudflare slots run disposable standard-1 containers.
-
-Each job references an immutable R2 revision plus up to 32 MiB of private edits.
-The Worker streams hashed packs through a one-use ticket to a Hand, or directly
-to the container. The Hand reuses unchanged packs from the last checkout. Temporary edits are deleted
-after the job. For crash cleanup, add an R2 lifecycle rule with
-`pnpm exec wrangler r2 bucket lifecycle add t3-nanocode-revisions expire-native-overlays native/ --expire-days 1`.
-Only output and exit status return. Checkouts allow 128 MiB and 50,000 files,
-excluding Git, symlinks, `.env*`, `target` and `node_modules`. Cargo needs
-vendored dependencies. No host mounts are shared. Trust each Hand with the files.
+`T3CODE_HAND_ROOTS` limits which paths the file tools accept. Shell commands are not
+limited unless `T3CODE_HAND_SANDBOX` is `bwrap` (Linux) or `seatbelt` (macOS). The
+`cloudflare` Hand is an isolated container that starts on first use. Checkouts there
+allow 128 MiB and 50,000 files, excluding Git, symlinks, `.env*`, `target` and
+`node_modules`.
 
 To populate a new empty cloud project from a trusted local checkout, review
 the paths first. The owner import accepts up to 16 MiB including metadata.

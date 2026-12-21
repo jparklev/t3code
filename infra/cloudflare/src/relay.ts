@@ -20,6 +20,15 @@ const zstdSkippableMax = 0x184d2a5f;
 const defaultStreamHeader = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x00, (17 - 10) << 3]);
 const textEncoder = new TextEncoder();
 
+// What a Hand measures about its machine and sends with each liveness reply.
+export type Load = {
+  cores: number;
+  load1m: number;
+  memoryGiB: number;
+  freeGiB: number;
+  diskFreeGiB: number;
+};
+
 type SocketMeta = {
   cataloged?: boolean;
   windowDescriptor?: number;
@@ -124,6 +133,7 @@ export class HandRelay extends DurableObject<unknown> {
   >();
   private readonly mux: FrameMux<PeerSocket>;
   private lastAliveAt = 0;
+  private lastLoad: Load | null = null;
   private nextFileReadId = 0;
 
   constructor(ctx: DurableObjectState, env: unknown) {
@@ -272,9 +282,27 @@ export class HandRelay extends DurableObject<unknown> {
     return true;
   }
 
+  // Null when the Hand is offline or too old to measure its load.
+  async load(): Promise<Load | null> {
+    return (await this.probe(4000, 5000)) ? this.lastLoad : null;
+  }
+
+  // When the Hand last left, or null while it's attached.
+  async silentSince(): Promise<number | null> {
+    return (await this.probe(4000, 60_000)) ? null : this.markSilent();
+  }
+
+  private markSilent() {
+    const { kv } = this.ctx.storage;
+    const since = kv.get<number>("silentSince") ?? this.nowMs();
+    kv.put("silentSince", since);
+    return since;
+  }
+
   async runGate(
     command: string,
     timeoutMs = 15_000,
+    maxChars = 4000,
   ): Promise<{ readonly ok: boolean; readonly exitCode: number; readonly output: string }> {
     const hand = this.hand();
     if (!hand) return { ok: false, exitCode: 1, output: "Hand is offline." };
@@ -299,7 +327,9 @@ export class HandRelay extends DurableObject<unknown> {
       );
       this.gateRuns.set(id, finish);
       try {
-        hand.send(`gate_run:${JSON.stringify({ id, command, timeout_ms: timeoutMs })}`);
+        hand.send(
+          `gate_run:${JSON.stringify({ id, command, timeout_ms: timeoutMs, max_chars: maxChars })}`,
+        );
       } catch {
         finish({ ok: false, exitCode: 1, output: "Failed to send gate command to hand." });
       }
@@ -356,7 +386,9 @@ export class HandRelay extends DurableObject<unknown> {
 
   private async forgetHand(reason: string) {
     await this.ctx.storage.delete("catalog");
+    this.markSilent();
     this.lastAliveAt = 0;
+    this.lastLoad = null;
     this.mux.clear();
     for (const finish of Array.from(this.fileReads.values()))
       finish({ error: "Hand disconnected." });
@@ -411,8 +443,13 @@ export class HandRelay extends DurableObject<unknown> {
 
   override async webSocketMessage(ws: PeerSocket, message: string | ArrayBuffer): Promise<void> {
     const side = this.ctx.getTags(ws)[0];
-    if (side === "hand" && message === "pong") {
+    if (side === "hand" && typeof message === "string" && message.startsWith("pong")) {
       this.lastAliveAt = this.nowMs();
+      try {
+        this.lastLoad = JSON.parse(message.slice("pong".length)) as Load;
+      } catch {
+        // An older Hand, or one too slow to measure in time.
+      }
       this.missedProbes.delete(ws);
       const waiters = this.probes.get(ws);
       if (waiters) {
@@ -524,6 +561,7 @@ export class HandRelay extends DurableObject<unknown> {
         }
         this.saveAttachment(ws, { ...this.attachment(ws), cataloged: true });
         await this.ctx.storage.put("catalog", catalog);
+        this.ctx.storage.kv.delete("silentSince");
         this.mux.clear();
         for (const brain of this.openBrains()) {
           if (!this.isCataloged(brain)) this.offer(brain, catalog);

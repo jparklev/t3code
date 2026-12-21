@@ -10,6 +10,8 @@ import { mountHome, PROJECT_DOC_SEPARATOR, resolveInstructions } from "./src/ins
 import { applyEdits } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
 import { coordinate } from "./src/delegate.ts";
+import ddl from "./schema.json" with { type: "json" };
+import * as NodeSqlite from "node:sqlite";
 import * as NodeAssert from "node:assert/strict";
 import * as NodeBuffer from "node:buffer";
 import { it } from "@effect/vitest";
@@ -857,7 +859,7 @@ it.live(
           options: [{ id: "reasoningEffort", value: "high" }],
         },
       });
-      // Exercise the real Nanocode tool host. Another project's thread ID is not a grant.
+      // Exercise the real Nanocode tool host. Any thread can be read, but only this project's sent to.
       yield* client["orchestration.dispatchCommand"](send(thread.id, "Find our sibling."));
       const peer = { environmentId: "cloudflare", threadId: sibling };
       const foreign = all.find((t) => t.projectId !== once.projectId)!;
@@ -872,7 +874,8 @@ it.live(
         [9, "t3_thread_search", { query: "Find our sibling." }, "Find our sibling."],
         [2, "t3_thread_read", peer, "hello"],
         [3, "t3_thread_wait", peer, "completed"],
-        [4, "t3_thread_read", { ...peer, threadId: foreign.id }, "unavailable in this project"],
+        [4, "t3_thread_read", { ...peer, threadId: foreign.id }, "hello"],
+        [6, "t3_thread_wait", { ...peer, threadId: foreign.id }, "unavailable in this project"],
         [
           5,
           "t3_thread_send",
@@ -905,9 +908,8 @@ it.live(
       const { projectId } = once;
       const shared = { environmentId: EnvironmentId.make("cloudflare"), threadId: foreign.id };
       for (const [n, type, name, expected] of [
-        [6, "share-thread", "t3_thread_read", "hello"],
         [7, "share-thread", "t3_thread_send", "Send only to supported project threads."],
-        [8, "unshare-thread", "t3_thread_read", "unavailable in this project"],
+        [8, "unshare-thread", "t3_thread_wait", "unavailable in this project"],
       ] as const) {
         yield* client["cloudProject.updateResources"]({
           projectId,
@@ -1271,7 +1273,7 @@ it("accepts arbitrary shell commands for ephemeral cloud container runs", () => 
   NodeAssert.equal(validCommand("echo hi\0bad"), false);
 });
 
-it.live("attaches a real Nanocode Hand over WSS and reports it online in project resources", () =>
+it.live("attaches a real Nanocode Hand, with its load, claims and T3 threads", () =>
   Effect.gen(function* () {
     const { start, token } = yield* prepare({});
     const worker = yield* start;
@@ -1281,6 +1283,59 @@ it.live("attaches a real Nanocode Hand over WSS and reports it online in project
     const path = yield* Path.Path;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const root = yield* fs.makeTempDirectoryScoped();
+    // The machine's own T3 store, with one finished run its owner hasn't opened.
+    const store = path.join(root, "userdata");
+    yield* fs.makeDirectory(store);
+    yield* fs.writeFileString(path.join(store, "environment-id"), "env-lab\n");
+    const db = new NodeSqlite.DatabaseSync(path.join(store, "statev2.sqlite"));
+    for (const statement of ddl) db.exec(statement);
+    const at = "2026-12-01T10:00:00.000Z";
+    const insert = (table: string, row: Record<string, string | number>) =>
+      db
+        .prepare(
+          `INSERT INTO ${table}(${Object.keys(row).join()}) VALUES(${Object.keys(row).map(() => "?")})`,
+        )
+        .run(...Object.values(row));
+    insert("projection_projects", {
+      project_id: "p1",
+      title: "Silver",
+      workspace_root: root,
+      scripts_json: "[]",
+      created_at: at,
+      updated_at: at,
+    });
+    insert("orchestration_v2_projection_threads", {
+      thread_id: "t1",
+      project_id: "p1",
+      title: "Josh's cache",
+      default_provider: "codex",
+      runtime_mode: "full-access",
+      interaction_mode: "default",
+      created_at: at,
+      updated_at: at,
+      payload_json: JSON.stringify({ lastVisitedAt: at }),
+    });
+    insert("orchestration_v2_projection_runs", {
+      run_id: "r1",
+      thread_id: "t1",
+      ordinal: 1,
+      provider: "codex",
+      status: "completed",
+      requested_at: at,
+      completed_at: "2026-12-01T11:00:00.000Z",
+      payload_json: "{}",
+    });
+    insert("orchestration_v2_projection_messages", {
+      message_id: "m1",
+      thread_id: "t1",
+      run_id: "r1",
+      role: "assistant",
+      streaming: 0,
+      created_at: at,
+      updated_at: at,
+      payload_json: JSON.stringify({ text: "It's the Bazel cache. " + "x".repeat(9000) }),
+    });
+    db.close();
     const handle = yield* spawner.spawn(
       ChildProcess.make(
         process.execPath,
@@ -1288,6 +1343,7 @@ it.live("attaches a real Nanocode Hand over WSS and reports it online in project
         {
           env: {
             ...process.env,
+            T3CODE_HOME: root,
             T3CODE_HAND_TOKEN: token,
             T3CODE_HAND_ROOTS: root,
             T3CODE_HAND_CWD: root,
@@ -1334,6 +1390,44 @@ it.live("attaches a real Nanocode Hand over WSS and reports it online in project
       capabilities: ["files", "commands"],
       models: [],
     });
+
+    const fleet = (tool: string, input: unknown, thread_id = "a", auth = token) =>
+      Effect.promise(async () => {
+        const response = await worker.fetch("/machine/fleet", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + auth },
+          body: JSON.stringify({ tool, input, host: "lab-test", thread_id }),
+        });
+        return response.status === 200 ? ((await response.json()) as any) : response.status;
+      });
+    NodeAssert.equal(yield* fleet("execution_targets", {}, "a", "wrong"), 401);
+    const claim = { action: "claim", machine: "lab-test", cores: 1, memoryGiB: 0.1 };
+    const cache = root + "/cache";
+    const held = yield* fleet("machine_claim", { ...claim, work: "build", paths: [cache] });
+    NodeAssert.equal(held.ok, true, JSON.stringify(held));
+    const clash = yield* fleet(
+      "machine_claim",
+      { ...claim, work: "clean up", paths: [cache + "/bazel"] },
+      "b",
+    );
+    NodeAssert.equal(clash.heldBy.work, "build");
+    const { targets } = yield* fleet("execution_targets", {});
+    NodeAssert.equal(targets[0].claims[0].threadId, "a");
+    for (const field of ["cores", "memoryGiB", "freeGiB", "diskFreeGiB"])
+      NodeAssert.ok(targets[0].load[field] > 0, field);
+
+    const link = { environmentId: "env-lab", threadId: "t1" };
+    NodeAssert.match((yield* fleet("t3_thread_read", link)).error, /Unknown environment/);
+    const waiting = yield* fleet("t3_thread_list", { query: "", needsUser: true });
+    NodeAssert.equal(waiting.unreachable, undefined, JSON.stringify(waiting));
+    NodeAssert.partialDeepStrictEqual(waiting.threads, [
+      { ...link, machine: "lab-test", project: "Silver", status: "completed", unseen: 1 },
+    ]);
+    const found = yield* fleet("t3_thread_search", { query: "it's the bazel" });
+    NodeAssert.match(found.threads[0].excerpt, /^It's the Bazel cache/);
+    const { messages } = yield* fleet("t3_thread_read", link);
+    NodeAssert.equal(messages[0].text.length, 3500);
+    NodeAssert.ok((yield* fleet("t3_thread_read", { ...link, before: at })).error);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -3177,20 +3271,32 @@ it.live("supports attachments, thread organization, regular forks, and /clear", 
 );
 
 it.live(
-  "supports /climb clean-reset relay, live Plot artifact query, and native proposal diff",
+  "answers artifact queries about the fleet, and serves bounded and older thread history",
   () =>
     Effect.gen(function* () {
-      let respSeq = 0;
-      let legCalls = 0;
-      let releaseParent: (() => void) | undefined;
-      let markParentHeld!: () => void;
-      const parentHeld = new Promise<void>((r) => {
-        markParentHeld = r;
-      });
-      let markLeg2Sent!: () => void;
-      const leg2Sent = new Promise<void>((r) => {
-        markLeg2Sent = r;
-      });
+      const publish = {
+        type: "function_call",
+        id: "fc_publish",
+        call_id: "call_publish",
+        name: "publish_artifact",
+        arguments: JSON.stringify({
+          title: "Fleet",
+          html: "<p>Fleet</p>",
+          height: 200,
+          queries: {
+            machines: { tool: "execution_targets" },
+            waiting: { tool: "t3_thread_list", input: { query: "", needsUser: true } },
+            missing: { hand: "nowhere", cmd: "true" },
+          },
+        }),
+      };
+      const done = {
+        type: "message",
+        id: "msg_done",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: "Published.", annotations: [] }],
+      };
       const relay = yield* Effect.acquireRelease(
         Effect.promise(
           () =>
@@ -3201,132 +3307,13 @@ it.live(
               );
               server.on("connection", (socket: WebSocket) =>
                 socket.on("message", (raw: WebSocket.RawData) => {
-                  const frame = raw.toString();
-                  const send = (items: unknown[]) => {
-                    const id = `resp_climb_${++respSeq}`;
-                    socket.send(JSON.stringify({ type: "response.created", response: { id } }));
-                    for (const [output_index, item] of items.entries()) {
-                      socket.send(
-                        JSON.stringify({ type: "response.output_item.done", output_index, item }),
-                      );
-                    }
-                    socket.send(
-                      JSON.stringify({ type: "response.completed", response: { id, output: [] } }),
-                    );
-                  };
-                  if (frame.includes("short title for this")) {
-                    send([
-                      {
-                        type: "message",
-                        id: "msg_title",
-                        role: "assistant",
-                        status: "completed",
-                        content: [{ type: "output_text", text: "Climb Test", annotations: [] }],
-                      },
-                    ]);
-                    return;
-                  }
-                  // Parent turn: call climb_start once, then reply with summary.
-                  if (frame.includes("Start a climb on score.txt")) {
-                    send([
-                      {
-                        type: "function_call",
-                        id: "fc_climb_start",
-                        call_id: "call_climb_start",
-                        name: "climb_start",
-                        arguments: JSON.stringify({
-                          goal: "Minimize score.txt",
-                          keep: ["score.txt"],
-                          eval: "sh eval.sh",
-                          direction: "minimize",
-                          unit: "cycles",
-                          target: "wasm",
-                          workers: 1,
-                          maxLegs: 2,
-                          refereeEvery: 0,
-                        }),
-                      },
-                    ]);
-                    return;
-                  }
-                  if (frame.includes("call_climb_start") || frame.includes("call_climb_status_")) {
-                    // Wait until climb_status reports proposalEmitted:true while the parent turn
-                    // is still open, so we prove the climb proposal is deferred until turn end.
-                    if (
-                      frame.includes('\\"proposalEmitted\\":true') ||
-                      frame.includes('"proposalEmitted":true')
-                    ) {
-                      releaseParent = () =>
-                        send([
-                          {
-                            type: "message",
-                            id: "msg_parent_done",
-                            role: "assistant",
-                            status: "completed",
-                            content: [
-                              { type: "output_text", text: "Climb launched.", annotations: [] },
-                            ],
-                          },
-                        ]);
-                      markParentHeld();
-                      return;
-                    }
-                    void leg2Sent.then(() =>
-                      send([
-                        {
-                          type: "function_call",
-                          id: `fc_climb_status_${respSeq}`,
-                          call_id: `call_climb_status_${respSeq}`,
-                          name: "climb_status",
-                          arguments: "{}",
-                        },
-                      ]),
-                    );
-                    return;
-                  }
-                  // Worker leg: write improved score, then call climb_eval, then finish leg.
-                  if (frame.includes("Minimize score.txt") && !frame.includes("call_edit_")) {
-                    const legIdx = ++legCalls;
-                    const nextVal = legIdx === 1 ? "42" : "17";
-                    send([
-                      {
-                        type: "function_call",
-                        id: `fc_edit_${legIdx}`,
-                        call_id: `call_edit_${legIdx}`,
-                        name: "exec_command",
-                        arguments: JSON.stringify({
-                          cmd: `printf '%s\\n' ${nextVal} > /workspace/score.txt`,
-                        }),
-                      },
-                    ]);
-                    return;
-                  }
-                  if (frame.includes("call_edit_") && !frame.includes("call_eval_")) {
-                    const m = /call_edit_(\d+)/.exec(frame);
-                    const legIdx = m?.[1] ?? "1";
-                    send([
-                      {
-                        type: "function_call",
-                        id: `fc_eval_${legIdx}`,
-                        call_id: `call_eval_${legIdx}`,
-                        name: "climb_eval",
-                        arguments: "{}",
-                      },
-                    ]);
-                    return;
-                  }
-                  send([
-                    {
-                      type: "message",
-                      id: `msg_leg_${respSeq}`,
-                      role: "assistant",
-                      status: "completed",
-                      content: [
-                        { type: "output_text", text: "Leg improved score.", annotations: [] },
-                      ],
-                    },
-                  ]);
-                  if (legCalls >= 2) markLeg2Sent();
+                  const item = raw.toString().includes("call_publish") ? done : publish;
+                  for (const event of [
+                    { type: "response.created", response: { id: item.id } },
+                    { type: "response.output_item.done", output_index: 0, item },
+                    { type: "response.completed", response: { id: item.id, output: [] } },
+                  ])
+                    socket.send(JSON.stringify(event));
                 }),
               );
             }),
@@ -3345,32 +3332,14 @@ it.live(
       });
       const worker = yield* start;
       const client = yield* connect(worker.port, token);
-
-      const config = yield* client["server.getConfig"]({});
-      NodeAssert.ok(
-        config.providers.every((p) => p.slashCommands.some((c) => c.name === "climb")),
-        "expected /climb advertised in provider slashCommands",
-      );
-
       const { projectId } = yield* client["projects.ensureScratch"]({});
-      yield* client["projects.writeFile"]({
-        cwd: "/projects/scratch",
-        relativePath: "score.txt",
-        contents: "100\n",
-      });
-      yield* client["projects.writeFile"]({
-        cwd: "/projects/scratch",
-        relativePath: "eval.sh",
-        contents: "printf 'NANOCLIMB_SCORE=%s\\n' \"$(cat score.txt)\"\n",
-      });
-
       const threadId = ThreadId.make(SecureRandom.uuidV4Unsafe());
       yield* client["orchestration.dispatchCommand"]({
         type: "thread.create",
         commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
         threadId,
         projectId,
-        title: "Climb Demo",
+        title: "Fleet page",
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
         runtimeMode: "full-access",
         interactionMode: "default",
@@ -3380,76 +3349,22 @@ it.live(
         creationSource: "web",
         initialMessage: {
           messageId: MessageId.make(SecureRandom.uuidV4Unsafe()),
-          text: "Start a climb on score.txt",
+          text: "Publish the fleet page",
           attachments: [],
         },
       });
-
-      // Wait until both climb legs finish and emitClimbProposal ran while the parent turn is still open.
-      yield* Effect.promise(() => parentHeld);
-      const resourcesRes = yield* client["cloudProject.resources"]({ projectId });
-      const climbArt = (resourcesRes.artifacts ?? []).find((a) => a.title.startsWith("Climb"));
-      NodeAssert.ok(climbArt, "expected Climb live artifact in project artifacts");
-      const queryRes = yield* client["cloudProject.queryArtifact"]({
-        projectId,
-        artifactId: climbArt.artifactId,
-        name: "state",
+      NodeAssert.equal(yield* answer(client, threadId, 1), "Published.");
+      const { artifacts = [] } = yield* client["cloudProject.resources"]({ projectId });
+      const { artifactId } = artifacts.find((a) => a.title === "Fleet")!;
+      const query = (name: string) =>
+        client["cloudProject.queryArtifact"]({ projectId, artifactId, name });
+      // Both run together, as a page would send them.
+      const [machines, waiting] = yield* Effect.all([query("machines"), query("waiting")], {
+        concurrency: "unbounded",
       });
-      const climbState = queryRes.data as {
-        status: string;
-        baselineScore: number;
-        bestScore: number;
-        legsCompleted: number;
-      };
-      NodeAssert.equal(climbState.status, "completed");
-      NodeAssert.equal(climbState.baselineScore, 100);
-      NodeAssert.equal(climbState.bestScore, 17);
-      NodeAssert.equal(climbState.legsCompleted, 2);
-
-      // While the parent turn is still running, the climb proposal must remain deferred so the
-      // thread stays Working instead of flipping to an un-actionable Approval state.
-      const projWhileRunning = yield* client["orchestration.getThreadProjection"]({ threadId });
-      NodeAssert.equal(projWhileRunning.runs[0]?.status, "running");
-      NodeAssert.equal(
-        projWhileRunning.runtimeRequests.some((r) => r.kind === "file-change"),
-        false,
-        "expected climb proposal to stay deferred while project turn is running",
-      );
-
-      // Subscribe before releasing the parent turn; in full-access mode the deferred climb edits
-      // auto-apply on turn finish without emitting a blocking file-change approval request.
-      const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
-      releaseParent?.();
-      for (;;) {
-        const updates = yield* pull;
-        if (
-          updates.some((u) => u.kind === "snapshot" && u.projection.runs[0]?.status === "completed")
-        )
-          break;
-      }
-
-      // Verify inline publish_artifact item was emitted for climb_start, no blocking approval
-      // card was created in full-access mode, and score.txt was auto-applied to 17.
-      const proj = yield* client["orchestration.getThreadProjection"]({ threadId });
-      NodeAssert.equal(
-        proj.runtimeRequests.some((r) => r.kind === "file-change"),
-        false,
-        "expected full-access climb to auto-apply without a blocking file-change approval",
-      );
-      const inlineChart = proj.turnItems.find(
-        (i) =>
-          i.type === "dynamic_tool" &&
-          i.toolName === "publish_artifact" &&
-          i.status === "completed" &&
-          typeof i.output === "string" &&
-          i.output.includes('"htmlRender"'),
-      );
-      NodeAssert.ok(inlineChart, "expected climb_start to emit an inline publish_artifact item");
-      const updated = yield* client["projects.readFile"]({
-        cwd: "/projects/scratch",
-        relativePath: "score.txt",
-      });
-      NodeAssert.equal(updated.contents.trim(), "17");
+      NodeAssert.deepEqual(machines.data, { targets: [] });
+      NodeAssert.ok(Array.isArray((waiting.data as { threads: unknown[] }).threads));
+      NodeAssert.match((yield* Effect.flip(query("missing"))).message, /offline/i);
 
       // Verify bounded WS subscription sends one initial snapshot followed by incremental events
       // (never replacement snapshots that would wipe older history pages), and HTTP /bounded & /history work.

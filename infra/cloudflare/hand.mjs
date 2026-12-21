@@ -5,6 +5,8 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeUtil from "node:util";
 import { Hand, Remote } from "nanocode-ts";
 import WebSocket from "ws";
 
@@ -149,6 +151,26 @@ const writable = (rawPath) => {
   if (readOnly) throw new Error("Hand is in read-only mode.");
   return assertAllowed(rawPath);
 };
+
+const run = NodeUtil.promisify(NodeChildProcess.execFile);
+const gib = (bytes) => Math.round((bytes / 2 ** 30) * 10) / 10;
+async function load() {
+  const total = NodeOS.totalmem();
+  // macOS reports only untouched pages as free, so ask it how much it could reclaim.
+  const free =
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- A standalone script, without Effect.
+    NodeOS.platform() === "darwin"
+      ? (total * Number(/(\d+)%/.exec((await run("memory_pressure", ["-Q"])).stdout)[1])) / 100
+      : NodeOS.freemem();
+  const disk = await NodeFSP.statfs(cwd);
+  return {
+    cores: NodeOS.cpus().length,
+    load1m: Math.round(NodeOS.loadavg()[0] * 10) / 10,
+    memoryGiB: gib(total),
+    freeGiB: gib(free),
+    diskFreeGiB: gib(disk.bavail * disk.bsize),
+  };
+}
 
 const workspace = {
   read: (p) => NodeFSP.readFile(assertAllowed(p), "utf8").catch(ignoreMissing),
@@ -297,7 +319,12 @@ class Socket extends WebSocket {
     super.addEventListener(
       type,
       (event) => {
-        if (event.data === "ping") return void super.send("pong");
+        if (event.data === "ping") {
+          // The Worker drops a Hand that answers late, so a slow measurement is left out.
+          return void Promise.race([load(), NodeTimersPromises.setTimeout(1000)])
+            .catch(() => undefined)
+            .then((now) => super.send("pong" + (now ? JSON.stringify(now) : "")));
+        }
         if (typeof event.data === "string" && event.data.startsWith("gate_run:")) {
           void (async () => {
             let id = "";
@@ -308,7 +335,10 @@ class Socket extends WebSocket {
                 command: String(req?.command ?? ""),
                 timeout_ms: Math.min(Math.max(1000, Number(req?.timeout_ms) || 15_000), 300_000),
               });
-              const output = [res.stdout, res.stderr].filter(Boolean).join("\n").slice(0, 4000);
+              const output = [res.stdout, res.stderr]
+                .filter(Boolean)
+                .join("\n")
+                .slice(0, Number(req?.max_chars) || 4000);
               super.send("gate_res:" + JSON.stringify({ id, exitCode: res.exit_code, output }));
             } catch (error) {
               super.send(
