@@ -1576,6 +1576,7 @@ export class ProdProjectDO extends Project {
             };
           }
           return {
+            create: async () => {},
             initialize: async () => {},
             open: async () => {},
             recover: async () => {},

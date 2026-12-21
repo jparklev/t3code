@@ -58,6 +58,7 @@ export type Job = {
   projectId: string;
   threadId: string;
   requestId: string;
+  object?: string;
   launchSeq?: number;
   session: string;
   prompt: string;
@@ -173,7 +174,8 @@ function revisionStore(env: Env, project: string) {
     { prefix: "v1/" + encodeURIComponent(project) + "/" },
   );
 }
-export const threadObject = (env: Env, id: string) => env.PROJECT.getByName("thread:" + id);
+export const threadObject = (env: Env, id: string, name = "thread:" + id) =>
+  env.PROJECT.getByName(name);
 const batchKey = (id: string) => "base:" + id.slice(0, id.lastIndexOf(":"));
 // One namespace, disjoint IDs. Project UUIDs own checkouts, thread: IDs own
 // their journals and alarms, and child: IDs own one delegated assignment.
@@ -665,6 +667,8 @@ export class Project extends DurableObject<Env> {
     this.lastActivity = now();
     kv.put("lastFailure", reason.slice(0, 300));
   }
+  // Cloudflare takes over a second to create an object, so one is made ahead of the next thread.
+  create() {}
   async start(job: Job) {
     const { storage } = this.ctx;
     if (this.migrateLegacyAnswers(job)) {
@@ -1052,7 +1056,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const started = now();
     const stages: Record<string, number> = {};
     const reached = (stage: string) => (stages[stage] ??= now() - started);
-    const thread = threadObject(this.env, job.threadId);
+    const thread = threadObject(this.env, job.threadId, job.object);
     const project = this.env.PROJECT.getByName(projectId);
     let lastSqlError = "";
     const sql: Contracts.SqlHost = {

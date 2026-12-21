@@ -120,6 +120,7 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     active: (projectId: string) => boolean;
     activeThread: (threadId: ThreadId) => boolean;
     pending: () => boolean;
+    launching: () => boolean;
     changed: Effect.Effect<void>;
     start: (task: ScheduledTask, promptOverride?: string) => Effect.Effect<ThreadId, E | string, R>;
     runGate: (projectId: string, script: string) => Effect.Effect<Gate>;
@@ -189,8 +190,11 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
       return storage.setAlarm(DateTime.toEpochMillis(DateTime.nowUnsafe()));
     const next = list()
       .flatMap((task) => (isBusy(task) || gating.has(task.id) ? [] : (task.nextRunAt ?? [])))
-      // If a restart interrupts a gate, this alarm runs it again.
+      // If a restart interrupts a gate or a launch, this alarm runs it again.
       .concat(
+        turns.launching()
+          ? DateTime.formatIso(DateTime.add(DateTime.nowUnsafe(), { seconds: 5 }))
+          : [],
         gating.size ? DateTime.formatIso(DateTime.add(DateTime.nowUnsafe(), { minutes: 1 })) : [],
       )
       .toSorted()[0];

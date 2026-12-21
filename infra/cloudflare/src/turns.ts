@@ -615,6 +615,19 @@ const make = Effect.fn("Turns.make")(function* (
   const changed = SubscriptionRef.update(revision, (n) => n + 1);
   const serial = (yield* Semaphore.make(1)).withPermit;
   const open = (id: string) => openProject(storage, env, id);
+  const objectName = (id: string) => storage.kv.get<string>("thread-object:" + id);
+  const objectOf = (id: string) => threadObject(env, id, objectName(id));
+  // Hands a new thread the object made ahead for it, and makes the next one.
+  const takeSpare = (id: string) => {
+    const spare = storage.kv.get<string>("spare-object");
+    if (spare) storage.kv.put("thread-object:" + id, spare);
+    storage.kv.delete("spare-object");
+    const next = "spare:" + uuid();
+    void threadObject(env, id, next)
+      .create()
+      .then(() => storage.kv.put("spare-object", next))
+      .catch(() => {});
+  };
   // The T3 log owns ordering. Only one active turn per thread. Project merges check touched files.
   const running = () =>
     storage.sql
@@ -753,7 +766,7 @@ const make = Effect.fn("Turns.make")(function* (
       });
       const steerText = yield* Effect.promise(() => expandMessagePrompt(cmd.text, cmd.context));
       yield* Effect.promise(() =>
-        threadObject(env, threadId).steer(activeRun.id, cmd.messageId, steerText),
+        objectOf(threadId).steer(activeRun.id, cmd.messageId, steerText),
       ).pipe(Effect.ignore);
       yield* changed;
       return { sequence: receipt.resultSequence };
@@ -910,7 +923,7 @@ const make = Effect.fn("Turns.make")(function* (
         storage.kv.delete(key);
       yield* Effect.promise(() =>
         Promise.allSettled([
-          threadObject(env, threadId).cancel(target.id),
+          objectOf(threadId).cancel(target.id),
           env.PROJECT.getByName(thread.projectId).release(target.id),
         ]),
       );
@@ -1041,11 +1054,7 @@ const make = Effect.fn("Turns.make")(function* (
     });
     if (steerTarget)
       yield* Effect.promise(() =>
-        threadObject(env, threadId).steer(
-          steerTarget.runId,
-          steerTarget.messageId,
-          steerTarget.text,
-        ),
+        objectOf(threadId).steer(steerTarget.runId, steerTarget.messageId, steerTarget.text),
       ).pipe(Effect.ignore);
     const promoted = events.some((e) => e.type === "run.updated" && e.payload.status === "running");
     yield* changed;
@@ -1055,7 +1064,8 @@ const make = Effect.fn("Turns.make")(function* (
   const schedule = yield* makeSchedule(storage, instances, {
     active,
     activeThread,
-    pending: () => pending().length > 0,
+    pending: () => pending().some((row) => !launching.has(row.run_id)),
+    launching: () => launching.size > 0,
     changed,
     serial,
     runGate: (projectId, script) =>
@@ -1208,11 +1218,14 @@ const make = Effect.fn("Turns.make")(function* (
       storage.kv.put("threadLaunchSeq:" + threadId, launchSeq);
       storage.kv.put(seqKey, launchSeq);
     }
+    if (launchSeq === 1 && run.ordinal === 1 && !objectName(threadId)) takeSpare(threadId);
+    const object = objectName(threadId);
     launching.add(runId);
     return {
       projectId: thread.projectId,
       threadId,
       requestId: runId,
+      ...(object ? { object } : {}),
       launchSeq,
       session: session.id,
       prompt,
@@ -1241,7 +1254,7 @@ const make = Effect.fn("Turns.make")(function* (
         Effect.promise(async () => {
           try {
             await open(job.projectId);
-            await threadObject(env, job.threadId).start(job);
+            await objectOf(job.threadId).start(job);
             storage.kv.put("dispatched:" + job.requestId, true);
           } finally {
             launching.delete(job.requestId);
