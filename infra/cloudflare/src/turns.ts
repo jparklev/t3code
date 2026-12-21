@@ -1080,6 +1080,7 @@ const make = Effect.fn("Turns.make")(function* (
     activeThread,
     pending: () => pending().length > 0,
     changed,
+    serial,
     runGate: (projectId, script) =>
       Effect.promise(async () => {
         const trimmed = script.trim();
@@ -1239,19 +1240,18 @@ const make = Effect.fn("Turns.make")(function* (
     } satisfies Job;
   });
   const alarm = Effect.gen(function* () {
-    const jobs = yield* serial(
+    const { gated, jobs } = yield* serial(
       Effect.gen(function* () {
-        yield* schedule.tick;
+        const gated = yield* schedule.tick;
         const ready: Job[] = [];
         for (const work of pending()) {
           const job = yield* prepareLaunch(work);
           if (job) ready.push(job);
         }
         yield* schedule.arm;
-        return ready;
+        return { gated, jobs: ready };
       }),
     );
-    if (!jobs.length) return;
     // Try every job before failing the alarm, so one bad launch can't leave the rest reserved.
     const launches = yield* Effect.forEach(
       jobs,
@@ -1267,6 +1267,8 @@ const make = Effect.fn("Turns.make")(function* (
         }).pipe(Effect.exit),
       { concurrency: 4 },
     );
+    // A slow gate must not hold up the launches above or other tasks.
+    yield* Effect.all(gated, { concurrency: "unbounded", discard: true });
     yield* launches.find(Exit.isFailure) ?? Effect.void;
   });
   const progress = (id: string, requestId: string, update: Progress) =>

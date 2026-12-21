@@ -380,6 +380,7 @@ import * as ProjectStore from ${JSON.stringify(path.resolve(cfDir, "../../apps/s
 import * as ProjectionStore from ${JSON.stringify(path.resolve(cfDir, "../../apps/server/src/orchestration-v2/ProjectionStore.ts"))};
 import * as Receipts from ${JSON.stringify(path.resolve(cfDir, "../../apps/server/src/orchestration-v2/CommandReceiptStore.ts"))};
 import ddl from ${JSON.stringify(path.join(cfDir, "schema.json"))} with { type: "json" };
+import { decodeThreadHistoryCursor } from ${JSON.stringify(path.resolve(cfDir, "../../apps/server/src/orchestration-v2/threadHistoryPaging.ts"))};
 import { runAgent } from ${JSON.stringify(path.join(srcDir, "agent.ts"))};
 import {
   readWindowedHistorySlice,
@@ -1904,6 +1905,8 @@ export class ProdProjectDO extends Project {
         ),
       );
       return {
+        snapHasMore: snap.hasMoreHistory,
+        snapCursorItem: decodeThreadHistoryCursor(snap.historyCursor).si,
         snapItemCount: snap.projection.turnItems.length,
         snapFirstOrdinal: snap.projection.turnItems[0]?.ordinal ?? null,
         snapLastOrdinal: snap.projection.turnItems.at(-1)?.ordinal ?? null,
@@ -2255,6 +2258,8 @@ export default {
                 activeAtEnd: string[];
               };
               windowed: {
+                snapHasMore: boolean;
+                snapCursorItem: string;
                 snapItemCount: number;
                 snapFirstOrdinal: number | null;
                 snapLastOrdinal: number | null;
@@ -2404,6 +2409,8 @@ export default {
 
             // Regression 9: Large-thread SQLite windowing bounds snapshot & history to <=400 items without compound UNIONs
             expect(recRes.windowed).toEqual({
+              snapHasMore: true,
+              snapCursorItem: "item-0301",
               snapItemCount: 400,
               snapFirstOrdinal: 301,
               snapLastOrdinal: 700,

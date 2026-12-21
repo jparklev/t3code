@@ -1493,6 +1493,42 @@ it.live(
       NodeAssert.ok(Option.isSome(shell) && shell.value.kind === "snapshot");
       NodeAssert.equal(shell.value.snapshot.threads.length, 0);
 
+      // A slow gate holds up its own task only.
+      const { webhook: _, lastRunStatus: __, ...gatedInput } = gated.task;
+      const slow = yield* client["scheduledTasks.upsert"]({
+        ...gatedInput,
+        gateScript: "sleep 4; false",
+      });
+      const checking = yield* Effect.forkScoped(
+        client["scheduledTasks.runNow"]({ id: slow.task.id }),
+        { startImmediately: true },
+      );
+      yield* Effect.flip(client["scheduledTasks.runNow"]({ id: slow.task.id })).pipe(
+        Effect.tap(({ message }) =>
+          Effect.sync(() => NodeAssert.match(message, /already checking its gate/)),
+        ),
+      );
+      yield* client["scheduledTasks.setEnabled"]({ id: slow.task.id, enabled: false });
+      NodeAssert.equal(checking.pollUnsafe(), undefined);
+      NodeAssert.equal((yield* Fiber.join(checking)).task.runCount, 2);
+
+      // The alarm checks gates too: one stops a due task, and one lets it start a turn.
+      const due = yield* Effect.forEach(["false", "echo ready"], (gateScript) =>
+        Effect.gen(function* () {
+          return yield* client["scheduledTasks.upsert"]({
+            ...gatedInput,
+            id: ScheduledTaskId.make("scheduled-task:" + SecureRandom.uuidV4Unsafe()),
+            schedule: yield* soon(2),
+            gateScript,
+          });
+        }),
+      );
+      const ran = yield* tasksWhen(client, (tasks) =>
+        due.every(({ task }) => tasks.find(({ id }) => id === task.id)?.runCount !== 0),
+      );
+      NodeAssert.equal(ran.find(({ id }) => id === due[0]?.task.id)?.lastRunStatus, "succeeded");
+      NodeAssert.equal((yield* threads(client)).length, 1);
+
       // 2. Edge webhook with HMAC-SHA256, filter, and Board replayKey dedupe.
       const secret = "hook-secret";
       const hooked = yield* client["scheduledTasks.upsert"]({

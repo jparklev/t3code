@@ -85,6 +85,7 @@ import { ProjectStoreV2 } from "../../../apps/server/src/orchestration-v2/Projec
 import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import { CommandReceiptStoreV2 } from "../../../apps/server/src/orchestration-v2/CommandReceiptStore.ts";
 import { planProjectCommand } from "../../../apps/server/src/orchestration-v2/ProjectCommands.ts";
+import { encodeThreadHistoryCursor } from "../../../apps/server/src/orchestration-v2/threadHistoryPaging.ts";
 import { buildBoundedThreadStreamSnapshot } from "../../../apps/server/src/orchestration-v2/ThreadStream.ts";
 import {
   compactThreadStreamItemForWire,
@@ -136,7 +137,11 @@ export const readWindowedSnapshot = Effect.fn("Cloudflare.readWindowedSnapshot")
       )
       .toArray()[0]?.c ?? 0;
   if (count <= CF_SNAPSHOT_ITEM_LIMIT) {
-    return yield* projections.getThreadSnapshot(threadId);
+    return {
+      ...(yield* projections.getThreadSnapshot(threadId)),
+      historyCursor: null,
+      hasMoreHistory: false,
+    };
   }
   const records = yield* projections.getThreadRecords(threadId, [
     "runs",
@@ -166,6 +171,7 @@ export const readWindowedSnapshot = Effect.fn("Cloudflare.readWindowedSnapshot")
     .toArray()
     .toReversed();
   const turnItems = yield* Effect.forEach(rawRows, (row) => decodeTurnItemJson(row.payload_json));
+  const oldest = turnItems[0]!;
   const pendingReqIds = records.runtimeRequests
     .filter((r) => r.status === "pending")
     .map((r) => r.id);
@@ -200,13 +206,26 @@ export const readWindowedSnapshot = Effect.fn("Cloudflare.readWindowedSnapshot")
         threadId,
       )
       .toArray()[0]?.s ?? 0;
+  const historyCursor = encodeThreadHistoryCursor({
+    snapshotSequence,
+    sourceThreadId: threadId,
+    sourceItemId: oldest.id,
+    position: 0,
+    ordinal: oldest.ordinal,
+  });
   const projection: OrchestrationV2ThreadProjection = {
     ...records,
     turnItems,
     visibleTurnItems,
     updatedAt: records.thread.updatedAt,
   };
-  return { schemaVersion: 2, snapshotSequence, projection };
+  return {
+    schemaVersion: 2,
+    snapshotSequence,
+    projection,
+    historyCursor,
+    hasMoreHistory: true,
+  };
 });
 
 export const readWindowedHistorySlice = Effect.fn("Cloudflare.readWindowedHistorySlice")(function* (
@@ -323,9 +342,10 @@ export const handlers = (
         const { current, revisions } = result;
         return { current, revisions } satisfies CloudProjectRevisions;
       });
-      const scheduled = <A, E extends { message: string }>(effect: Effect.Effect<A, E | string>) =>
+      const scheduleError = <A, E extends { message: string }>(
+        effect: Effect.Effect<A, E | string>,
+      ) =>
         effect.pipe(
-          serial,
           Effect.mapError(
             (cause) =>
               new ScheduledTaskError({
@@ -334,6 +354,8 @@ export const handlers = (
               }),
           ),
         );
+      const scheduled = <A, E extends { message: string }>(effect: Effect.Effect<A, E | string>) =>
+        scheduleError(serial(effect));
       const create = Effect.fn("CloudProject.create")(function* (name: string, scratch = false) {
         const now = yield* DateTime.now;
         const projectId = ProjectId.make(SecureRandom.uuidV4Unsafe());
@@ -1279,7 +1301,7 @@ export const handlers = (
         "scheduledTasks.setEnabled": ({ id, enabled }) =>
           scheduled(schedule.setEnabled(id, enabled)),
         "scheduledTasks.delete": ({ id }) => scheduled(schedule.remove(id)),
-        "scheduledTasks.runNow": ({ id }) => scheduled(schedule.runNow(id)),
+        "scheduledTasks.runNow": ({ id }) => scheduleError(schedule.runNow(id)),
         subscribeDiscoveredLocalServers: () =>
           Stream.concat(
             Stream.succeed({ servers: [], scannedAt: DateTime.formatIso(DateTime.nowUnsafe()) }),
@@ -1510,9 +1532,9 @@ export const handlers = (
               Stream.mapEffect(() =>
                 serial(
                   snapshot(input.threadId).pipe(
-                    Effect.map(({ snapshotSequence, projection }) => ({
+                    Effect.map(({ projection, schemaVersion: _, ...rest }) => ({
                       kind: "snapshot" as const,
-                      snapshotSequence,
+                      ...rest,
                       projection: projectThreadProjectionForWire(projection, {
                         compactItemBodies: input.acceptCompactItemBodies === true,
                       }),

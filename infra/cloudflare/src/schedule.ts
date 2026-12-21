@@ -82,6 +82,7 @@ export const watchSetTool: Contracts.HostTool = {
 
 const prefix = "scheduled-task:";
 const maxInterval = 366 * 24 * 60 * 60 * 1000;
+const settledPrefix = "schedule-settled:";
 const leaseMs = 60 * 60 * 1000;
 const uuid = () => SecureRandom.uuidV4Unsafe().replace(/-/g, "");
 
@@ -106,7 +107,12 @@ function nextRunAt(
   return next && DateTime.formatIso(next);
 }
 
+type Override = { readonly prompt: string; readonly boardTaskId: string };
+type Gate = { readonly ok: boolean; readonly exitCode: number; readonly output?: string };
+type Settled = { readonly claim: string; readonly outcome: Board.Outcome };
+
 // Callers hold the environment permit, so no turn starts or ends during these operations.
+// runNow and the effects tick returns take the permit themselves, because gates run without it.
 export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { message: string }, R>(
   storage: DurableObjectStorage,
   instances: readonly string[],
@@ -116,10 +122,8 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     pending: () => boolean;
     changed: Effect.Effect<void>;
     start: (task: ScheduledTask, promptOverride?: string) => Effect.Effect<ThreadId, E | string, R>;
-    runGate: (
-      projectId: string,
-      script: string,
-    ) => Effect.Effect<{ ok: boolean; exitCode: number; output?: string }>;
+    runGate: (projectId: string, script: string) => Effect.Effect<Gate>;
+    serial: <A, F, S>(effect: Effect.Effect<A, F, S>) => Effect.Effect<A, F, S>;
   },
 ) {
   const sql = yield* SqlClient.SqlClient;
@@ -154,20 +158,41 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
   const isBusy = (task: Pick<ScheduledTask, "projectId" | "threadId">) =>
     task.threadId ? turns.activeThread(task.threadId) : turns.active(task.projectId);
 
+  const gating = new Set<ScheduledTaskId>();
+
+  // Finished runs are stored with the turn, then settled here. A restart in between can't lose the
+  // outcome, which would run the same webhook delivery again when its lease lapsed.
+  const settle = async () => {
+    try {
+      const board = await openBoard();
+      for (const [key, { claim, outcome }] of [...kv.list<Settled>({ prefix: settledPrefix })]) {
+        await board.finish(key.slice(settledPrefix.length), claim, outcome);
+        kv.delete(key);
+      }
+    } catch {
+      // The rest stay stored for the next alarm.
+    }
+  };
+
   const arm = Effect.promise(async () => {
+    await settle();
     const readyWebhook =
       !turns.pending() &&
       (await (await openBoard()).ready({ label: ["kind", "webhook"] })).some((entry) => {
         const task = entry.labels.task_id
           ? find(ScheduledTaskId.make(entry.labels.task_id))
           : undefined;
-        if (task) return !isBusy(task);
+        if (task) return !isBusy(task) && !gating.has(task.id);
         return Boolean(entry.labels.project_id && !turns.active(entry.labels.project_id));
       });
     if (turns.pending() || readyWebhook)
       return storage.setAlarm(DateTime.toEpochMillis(DateTime.nowUnsafe()));
     const next = list()
-      .flatMap((task) => (isBusy(task) ? [] : (task.nextRunAt ?? [])))
+      .flatMap((task) => (isBusy(task) || gating.has(task.id) ? [] : (task.nextRunAt ?? [])))
+      // If a restart interrupts a gate, this alarm runs it again.
+      .concat(
+        gating.size ? DateTime.formatIso(DateTime.add(DateTime.nowUnsafe(), { minutes: 1 })) : [],
+      )
       .toSorted()[0];
     await (next
       ? storage.setAlarm(DateTime.toEpochMillis(DateTime.makeUnsafe(next)))
@@ -319,19 +344,18 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     return { id };
   });
 
-  const finishBoard = (boardTaskId: string, claim: string | undefined, outcome: Board.Outcome) =>
-    claim
-      ? Effect.promise(() =>
-          openBoard()
-            .then((board) => board.finish(boardTaskId, claim, outcome))
-            .catch(() => {}),
-        )
-      : Effect.void;
+  const finishBoard = (boardTaskId: string, claim: string, outcome: Board.Outcome) =>
+    Effect.promise(() =>
+      openBoard()
+        .then((board) => board.finish(boardTaskId, claim, outcome))
+        .catch(() => {}),
+    );
 
   const run = Effect.fn("Schedule.run")(function* (
     task: ScheduledTask,
     now: DateTime.Utc,
-    override?: { readonly prompt?: string; readonly boardTaskId?: string },
+    override?: Override,
+    gate?: Gate,
   ) {
     const at = DateTime.formatIso(now);
     const attempt = {
@@ -362,21 +386,24 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
       return claimed.ok ? claimed.claim : undefined;
     });
 
-    let gateOutput: string | undefined;
-    if (task.gateScript) {
-      const gate = yield* turns.runGate(task.projectId, task.gateScript);
-      if (!gate.ok) {
-        yield* finishBoard(boardTaskId, claim, { done: `gate-skipped (exit ${gate.exitCode})` });
-        const saved = put({ ...attempt, lastRunStatus: "succeeded", lastRunError: null });
-        yield* turns.changed;
-        return { task: saved };
-      }
-      gateOutput = gate.output?.trim() || undefined;
+    if (!claim) {
+      if (override) return { task };
+      const lastRunError = "Could not claim this run.";
+      const saved = put({ ...attempt, lastRunStatus: "failed", lastRunError });
+      yield* turns.changed;
+      return { task: saved };
+    }
+    if (gate && !gate.ok) {
+      yield* finishBoard(boardTaskId, claim, { done: `gate-skipped (exit ${gate.exitCode})` });
+      const saved = put({ ...attempt, lastRunStatus: "succeeded", lastRunError: null });
+      yield* turns.changed;
+      return { task: saved };
     }
 
+    const gateOutput = gate?.output?.trim();
     const basePrompt = override?.prompt ?? task.prompt;
     const prompt = gateOutput ? `${basePrompt}\n\nGate output:\n${gateOutput}` : basePrompt;
-    if (claim) kv.put("schedule-board:" + task.id, { boardTaskId, claim });
+    kv.put("schedule-board:" + task.id, { boardTaskId, claim });
     const saved = yield* turns.start(task, prompt).pipe(
       Effect.map((threadId) =>
         put({
@@ -400,18 +427,62 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     return { task: saved };
   });
 
-  const runNow = Effect.fn("Schedule.runNow")(function* (id: ScheduledTaskId) {
-    const task = yield* load(id);
-    if (isBusy(task))
-      return yield* Effect.fail(
-        task.threadId
-          ? "This thread already has an active turn."
-          : "This project already has an active turn.",
+  const requireIdle = (id: ScheduledTaskId) =>
+    Effect.flatMap(load(id), (task) =>
+      gating.has(id)
+        ? Effect.fail("This task is already checking its gate.")
+        : isBusy(task)
+          ? Effect.fail(
+              task.threadId
+                ? "This thread already has an active turn."
+                : "This project already has an active turn.",
+            )
+          : Effect.succeed(task),
+    );
+
+  // Runs the gate without the permit, then `next` with it. The task stays marked until `next` holds
+  // the permit, so nothing else can start it in between.
+  const withGate = <A, F, S>(
+    task: ScheduledTask,
+    next: (gate?: Gate) => Effect.Effect<A, F, S>,
+  ) => {
+    const unmark = Effect.sync(() => gating.delete(task.id));
+    return Effect.gen(function* () {
+      const gate = task.gateScript
+        ? yield* turns.runGate(task.projectId, task.gateScript)
+        : undefined;
+      return yield* turns.serial(
+        unmark.pipe(
+          Effect.andThen(next(gate)),
+          Effect.tap(() => arm),
+        ),
       );
-    const result = yield* run(task, yield* DateTime.now);
-    yield* arm;
-    return result;
+    }).pipe(Effect.ensuring(unmark));
+  };
+
+  const runNow = Effect.fn("Schedule.runNow")(function* (id: ScheduledTaskId) {
+    const task = yield* turns.serial(
+      requireIdle(id).pipe(Effect.tap(() => Effect.sync(() => gating.add(id)))),
+    );
+    return yield* withGate(task, (gate) =>
+      Effect.gen(function* () {
+        return yield* run(yield* requireIdle(id), yield* DateTime.now, undefined, gate);
+      }),
+    );
   });
+
+  // The task can change while its gate runs, so check again that it's due.
+  const runGated = (task: ScheduledTask, override?: Override) =>
+    withGate(task, (gate) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const current = find(task.id);
+        const due =
+          override || (current?.nextRunAt && current.nextRunAt <= DateTime.formatIso(now));
+        if (current?.enabled && due && current.gateScript === task.gateScript && !isBusy(current))
+          yield* run(current, now, override, gate);
+      }),
+    );
 
   const handleWebhook = Effect.fn("Schedule.handleWebhook")(function* (
     rawTaskId: string,
@@ -480,7 +551,17 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     return { status: 202, body: { status: "accepted", deliveryId } };
   });
 
+  // Starts what's due, and returns the runs whose gates must go first, outside the permit.
   const tick = Effect.gen(function* () {
+    yield* Effect.promise(settle);
+    const gated: Effect.Effect<void, never, R>[] = [];
+    const start = (task: ScheduledTask, override?: Override) =>
+      Effect.suspend(() => {
+        if (!task.gateScript) return Effect.asVoid(run(task, now, override));
+        gating.add(task.id);
+        gated.push(runGated(task, override));
+        return Effect.void;
+      });
     const now = yield* DateTime.now;
     const at = DateTime.formatIso(now);
     const webhooks = yield* Effect.promise(async () =>
@@ -494,14 +575,14 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
         yield* Effect.promise(async () => (await openBoard()).cancel(entry.id, "task-disabled"));
         continue;
       }
-      if (isBusy(task)) continue;
-      yield* run(task, now, { prompt: entry.spec, boardTaskId: entry.id });
+      if (isBusy(task) || gating.has(task.id)) continue;
+      yield* start(task, { prompt: entry.spec, boardTaskId: entry.id });
     }
     const due = list()
       .filter((task) => task.nextRunAt && task.nextRunAt <= at)
       .toSorted((a, b) => (a.nextRunAt ?? "").localeCompare(b.nextRunAt ?? ""));
     for (const task of due) {
-      if (isBusy(task)) continue;
+      if (isBusy(task) || gating.has(task.id)) continue;
       if (
         task.nextRunAt &&
         isMissedFixedTimeRun(task.schedule, DateTime.makeUnsafe(task.nextRunAt), now) &&
@@ -515,23 +596,19 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
           lastRunError: "Missed a scheduled run because the environment was busy or unavailable.",
         });
         yield* turns.changed;
-      } else yield* run(task, now);
+      } else yield* start(task);
     }
+    return gated;
   });
 
   const finish = (id: ScheduledTaskId, error: string | null) => {
     const active = kv.get<{ boardTaskId: string; claim: string }>("schedule-board:" + id);
     if (active) {
       kv.delete("schedule-board:" + id);
-      void openBoard()
-        .then((board) =>
-          board.finish(
-            active.boardTaskId,
-            active.claim,
-            error ? { failed: error } : { done: "completed" },
-          ),
-        )
-        .catch(() => {});
+      kv.put<Settled>(settledPrefix + active.boardTaskId, {
+        claim: active.claim,
+        outcome: error ? { failed: error } : { done: "completed" },
+      });
     }
     const task = find(id);
     if (task?.lastRunStatus !== "running") return;

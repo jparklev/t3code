@@ -685,8 +685,6 @@ export class Environment extends DurableObject<Env> {
             return yield* encodeThread({
               ...snap,
               projection: projectThreadProjectionForWire(snap.projection),
-              historyCursor: null,
-              hasMoreHistory: false,
               latestLocalTurnOrdinal: snap.projection.runs.at(-1)?.ordinal ?? null,
             });
           }
