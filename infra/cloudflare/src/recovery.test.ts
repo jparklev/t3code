@@ -381,6 +381,10 @@ import * as ProjectionStore from ${JSON.stringify(path.resolve(cfDir, "../../app
 import * as Receipts from ${JSON.stringify(path.resolve(cfDir, "../../apps/server/src/orchestration-v2/CommandReceiptStore.ts"))};
 import ddl from ${JSON.stringify(path.join(cfDir, "schema.json"))} with { type: "json" };
 import { runAgent } from ${JSON.stringify(path.join(srcDir, "agent.ts"))};
+import {
+  readWindowedHistorySlice,
+  readWindowedSnapshot,
+} from ${JSON.stringify(path.join(srcDir, "handlers.ts"))};
 import { cloud } from ${JSON.stringify(path.join(srcDir, "peerRpc.ts"))};
 import { Project } from ${JSON.stringify(path.join(srcDir, "project.ts"))};
 import {
@@ -1665,6 +1669,125 @@ export class ProdProjectDO extends Project {
       this.env.REVISIONS.put = origPut;
     }
   }
+
+  // Regression: large threads (>400 turn_items) use SQLite windowing without compound UNIONs,
+  // avoiding both 128 MB DO OOM and Cloudflare DO SQLite's compound SELECT limit.
+  async testWindowedSnapshotAndHistory() {
+    for (const stmt of ddl) this.ctx.storage.sql.exec(stmt);
+    const projectId = "proj-win";
+    const threadId = "thread-win";
+    const selection = cloud.modelSelection;
+    const nowDt = DateTime.nowUnsafe();
+    const nowIso = DateTime.formatIso(nowDt);
+    const stores = Layer.mergeAll(
+      EventStore.layer,
+      ProjectionStore.layer,
+      ProjectStore.layer,
+      Receipts.layer,
+    );
+    const rt = ManagedRuntime.make(
+      Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores))).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Sqlite.layer({ storage: this.ctx.storage }),
+            Digest.layerWebCrypto,
+            Mac.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto)),
+          ),
+        ),
+      ),
+    );
+    try {
+      await rt.runPromise(
+        Effect.gen(function* () {
+          const projects = yield* ProjectStore.ProjectStoreV2;
+          yield* projects.apply({
+            type: "project.created",
+            payload: {
+              projectId,
+              title: "Window Test",
+              workspaceRoot: "/workspace",
+              defaultModelSelection: selection,
+              scripts: [],
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+          });
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.write({
+            events: [
+              threadCreated(
+                {
+                  threadId,
+                  projectId,
+                  title: "Huge Thread",
+                  modelSelection: selection,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  branch: null,
+                  createdBy: "user",
+                  creationSource: "web",
+                },
+                nowDt,
+              ),
+            ],
+          });
+        }),
+      );
+      // Seed 700 turn_items directly in SQLite (simulating a huge multi-hour thread).
+      for (let i = 1; i <= 700; i++) {
+        const id = "item-" + String(i).padStart(4, "0");
+        const payload = JSON.stringify({
+          id,
+          threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: i,
+          type: "reasoning",
+          status: "completed",
+          title: null,
+          text: "step-" + i,
+          streaming: false,
+          startedAt: nowIso,
+          completedAt: nowIso,
+          updatedAt: nowIso,
+        });
+        this.ctx.storage.sql.exec(
+          "INSERT INTO orchestration_v2_projection_turn_items(turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id, parent_item_id, ordinal, type, status, updated_at, payload_json) VALUES(?, ?, NULL, NULL, NULL, NULL, NULL, ?, 'reasoning', 'completed', ?, ?)",
+          id,
+          threadId,
+          i,
+          nowIso,
+          payload,
+        );
+      }
+      const storage = this.ctx.storage;
+      const snap = await rt.runPromise(
+        Effect.flatMap(ProjectionStore.ProjectionStoreV2, (p) =>
+          readWindowedSnapshot(storage, p, threadId),
+        ),
+      );
+      const historySlice = await rt.runPromise(
+        Effect.flatMap(ProjectionStore.ProjectionStoreV2, (p) =>
+          readWindowedHistorySlice(storage, p, threadId, 450),
+        ),
+      );
+      return {
+        snapItemCount: snap.projection.turnItems.length,
+        snapFirstOrdinal: snap.projection.turnItems[0]?.ordinal ?? null,
+        snapLastOrdinal: snap.projection.turnItems.at(-1)?.ordinal ?? null,
+        historyItemCount: historySlice.visibleTurnItems.length,
+        historyFirstOrdinal: historySlice.visibleTurnItems[0]?.item.ordinal ?? null,
+        historyLastOrdinal: historySlice.visibleTurnItems.at(-1)?.item.ordinal ?? null,
+        historyHasOlder: historySlice.hasOlder,
+      };
+    } finally {
+      await rt.dispose();
+    }
+  }
 }
 
 function makeJob(requestId, threadId = "t-1", projectId = "p-1", launchSeq = undefined) {
@@ -1772,7 +1895,7 @@ export default {
     if (url.pathname === "/prod-recovery") {
       const projFence = env.PROJ.getByName("proj-fence");
       await projFence.seedProjectWorkspace("proj-fence");
-      const [hung, fin, steers, wasm, stalled6, promoted, overlap, delayedStart, legacyAnswer, outOfOrder, beginRace] = await Promise.all([
+      const [hung, fin, steers, wasm, stalled6, promoted, overlap, delayedStart, legacyAnswer, outOfOrder, beginRace, windowed] = await Promise.all([
         env.PROJ.getByName("thread:fence").testHungFencingWhileActive(makeJob("r-fence", "t-fence", "proj-fence"), projFence),
         env.PROJ.getByName("thread:fin").testFinalizationDurability(makeJob("r-fin")),
         env.PROJ.getByName("thread:steer").testSteerDurability(makeJob("r-steer")),
@@ -1798,6 +1921,7 @@ export default {
           env.PROJ.getByName("thread:order"),
         ),
         env.PROJ.getByName("proj:begin-race").testBeginReleaseRace(),
+        env.PROJ.getByName("env:windowed").testWindowedSnapshotAndHistory(),
       ]);
       const freshFile = await readRpcBytes(await projFence.read("/workspace/fresh.txt", true));
       const staleFile = await readRpcBytes(await projFence.read("/workspace/stale.txt", true));
@@ -1813,6 +1937,7 @@ export default {
         legacyAnswer,
         outOfOrder,
         beginRace,
+        windowed,
         freshFileOk: freshFile !== null && freshFile[0] === 2,
         staleFileAbsent: staleFile === null,
       });
@@ -1994,6 +2119,15 @@ export default {
                 replacementOk: boolean;
                 activeAtEnd: string[];
               };
+              windowed: {
+                snapItemCount: number;
+                snapFirstOrdinal: number | null;
+                snapLastOrdinal: number | null;
+                historyItemCount: number;
+                historyFirstOrdinal: number | null;
+                historyLastOrdinal: number | null;
+                historyHasOlder: boolean;
+              };
               freshFileOk: boolean;
               staleFileAbsent: boolean;
             };
@@ -2125,6 +2259,17 @@ export default {
             expect(recRes.beginRace.lateBeginRejected).toBe(true);
             expect(recRes.beginRace.replacementOk).toBe(true);
             expect(recRes.beginRace.activeAtEnd).toEqual([]);
+
+            // Regression 9: Large-thread SQLite windowing bounds snapshot & history to <=400 items without compound UNIONs
+            expect(recRes.windowed).toEqual({
+              snapItemCount: 400,
+              snapFirstOrdinal: 301,
+              snapLastOrdinal: 700,
+              historyItemCount: 400,
+              historyFirstOrdinal: 51,
+              historyLastOrdinal: 450,
+              historyHasOlder: true,
+            });
           } finally {
             await worker?.stop();
             process.chdir(prevCwd);

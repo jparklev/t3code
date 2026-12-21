@@ -1164,7 +1164,7 @@ const make = Effect.fn("Turns.make")(function* (
       minOrdinal: number,
       includeRunningUser = false,
     ) {
-      const { projection } = yield* projections.getThreadSnapshot(sourceId);
+      const projection = yield* projections.getThreadRecords(sourceId, ["runs", "messages"]);
       const completed = new Set(
         projection.runs
           .filter((r) => r.ordinal >= minOrdinal && r.status === "completed")

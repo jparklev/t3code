@@ -75,7 +75,12 @@ import { Turns, turnsLayer } from "./turns.ts";
 import { hosted, type Hosted } from "./hosted.ts";
 import { getAssetSigningSecret, handleAttachmentUpload, serveArtifactAsset } from "./artifacts.ts";
 import { browser, environment } from "./browser.ts";
-import { handlers, makeShellReader } from "./handlers.ts";
+import {
+  handlers,
+  makeShellReader,
+  readWindowedHistorySlice,
+  readWindowedSnapshot,
+} from "./handlers.ts";
 
 declare const WebSocketPair: typeof import("@cloudflare/workers-types").WebSocketPair;
 
@@ -676,13 +681,72 @@ export class Environment extends DurableObject<Env> {
           return Response.json({ error: "Invalid history cursor." }, { status: 400 });
         }
       }
+      const storage = this.storage;
       const result = await this.services.runPromise(
         Effect.gen(function* () {
           const { serial } = yield* Turns;
           if (threadId) {
             const projections = yield* ProjectionStore.ProjectionStoreV2;
             const id = yield* parseThreadId(decodeURIComponent(threadId));
-            const snap = yield* serial(projections.getThreadSnapshot(id));
+            if (subroute === "history") {
+              const cursor = query.get("cursor")!;
+              const conversationOnly = query.get("view") === "conversation";
+              const decoded = decodeThreadHistoryCursor(cursor);
+              const anchorOrdinal =
+                decoded.o ??
+                storage.sql
+                  .exec<{ ordinal: number }>(
+                    "SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND turn_item_id = ? LIMIT 1",
+                    id,
+                    decoded.si,
+                  )
+                  .toArray()[0]?.ordinal;
+              const slice = yield* serial(
+                readWindowedHistorySlice(storage, projections, id, anchorOrdinal),
+              );
+              const allItems = conversationOnly
+                ? slice.visibleTurnItems.filter((row) => isConversationHistoryItem(row.item))
+                : slice.visibleTurnItems;
+              const selected = selectHistoryPageFromCursor({
+                items: allItems,
+                cursor,
+                snapshotSequence: slice.snapshotSequence,
+                throughEntryId: query.get("throughEntryId") ?? undefined,
+                ...(slice.hasOlder
+                  ? { prefix: { hasUserTurn: true, startedRuns: new Set<string>() } }
+                  : {}),
+              });
+              const messageIds = new Set(
+                selected.items.flatMap((row) =>
+                  row.item.type === "user_message" || row.item.type === "assistant_message"
+                    ? [row.item.messageId]
+                    : [],
+                ),
+              );
+              const subagentIds = new Set(
+                selected.items.flatMap((row) =>
+                  row.item.type === "subagent" ? [row.item.subagentId] : [],
+                ),
+              );
+              const messages = slice.messages.filter((m) => messageIds.has(m.id));
+              const subagents = slice.subagents.filter((s) => subagentIds.has(s.id));
+              const page: OrchestrationV2ThreadHistoryPage = {
+                snapshotSequence: slice.snapshotSequence,
+                items: selected.items,
+                nextCursor: selected.nextCursor,
+                hasMoreHistory: selected.hasMoreHistory,
+                ...(messages.length ? { messages } : {}),
+                ...(subagents.length ? { subagents } : {}),
+              };
+              const compacted =
+                query.get("compactItemBodies") === "1" ? compactHistoryPageForWire(page) : page;
+              const deduped =
+                query.get("dedupeBodies") === "1" ? dedupeHistoryPageBodies(compacted) : compacted;
+              return yield* encodeHistoryPage(
+                query.get("compactIds") === "1" ? { ...deduped, idTable: true as const } : deduped,
+              );
+            }
+            const snap = yield* serial(readWindowedSnapshot(storage, projections, id));
             if (subroute === "bounded") {
               const pruneOffWindowMessages = query.get("pruneOffWindowMessages") === "1";
               const bounded = buildBoundedThreadProjection({
@@ -700,51 +764,6 @@ export class Environment extends DurableObject<Env> {
                   compactItemBodies: query.get("compactItemBodies") === "1",
                 }),
               });
-            }
-            if (subroute === "history") {
-              const cursor = query.get("cursor")!;
-              const conversationOnly = query.get("view") === "conversation";
-              const wireProjection = projectThreadProjectionForWire(snap.projection);
-              const allItems = conversationOnly
-                ? wireProjection.visibleTurnItems.filter((row) =>
-                    isConversationHistoryItem(row.item),
-                  )
-                : wireProjection.visibleTurnItems;
-              const selected = selectHistoryPageFromCursor({
-                items: allItems,
-                cursor,
-                snapshotSequence: snap.snapshotSequence,
-                throughEntryId: query.get("throughEntryId") ?? undefined,
-              });
-              const messageIds = new Set(
-                selected.items.flatMap((row) =>
-                  row.item.type === "user_message" || row.item.type === "assistant_message"
-                    ? [row.item.messageId]
-                    : [],
-                ),
-              );
-              const subagentIds = new Set(
-                selected.items.flatMap((row) =>
-                  row.item.type === "subagent" ? [row.item.subagentId] : [],
-                ),
-              );
-              const messages = wireProjection.messages.filter((m) => messageIds.has(m.id));
-              const subagents = wireProjection.subagents.filter((s) => subagentIds.has(s.id));
-              const page: OrchestrationV2ThreadHistoryPage = {
-                snapshotSequence: snap.snapshotSequence,
-                items: selected.items,
-                nextCursor: selected.nextCursor,
-                hasMoreHistory: selected.hasMoreHistory,
-                ...(messages.length ? { messages } : {}),
-                ...(subagents.length ? { subagents } : {}),
-              };
-              const compacted =
-                query.get("compactItemBodies") === "1" ? compactHistoryPageForWire(page) : page;
-              const deduped =
-                query.get("dedupeBodies") === "1" ? dedupeHistoryPageBodies(compacted) : compacted;
-              return yield* encodeHistoryPage(
-                query.get("compactIds") === "1" ? { ...deduped, idTable: true as const } : deduped,
-              );
             }
             return yield* encodeThread({
               ...snap,

@@ -55,6 +55,9 @@ import {
   VcsUnsupportedOperationError,
   type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2ThreadProjection,
+  OrchestrationV2TurnItemJson,
   ScheduledTaskError,
   ThreadId,
   isListedThreadLineage,
@@ -67,6 +70,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
+import { createOrchestrationV2TurnItemVisibility } from "../../../packages/shared/src/orchestrationV2Timeline.ts";
 import { applyServerSettingsPatch } from "../../../packages/shared/src/serverSettings.ts";
 import { auth, environment, readSettings } from "./browser.ts";
 import { discoverHomeSkills, mergeSkills, readHome, toAgentToolsSkills } from "./instructions.ts";
@@ -111,6 +115,168 @@ const synchronized =
       ),
       Stream.flattenIterable,
     );
+
+const CF_SNAPSHOT_ITEM_LIMIT = 400;
+const decodeTurnItemJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2TurnItemJson),
+);
+
+// Bound turn_items in SQLite without compound UNION queries (which exceed Cloudflare DO SQLite's
+// compound SELECT limit) so very large threads never OOM the 128 MB Environment Durable Object.
+export const readWindowedSnapshot = Effect.fn("Cloudflare.readWindowedSnapshot")(function* (
+  storage: DurableObjectStorage,
+  projections: ProjectionStoreV2["Service"],
+  threadId: ThreadId,
+) {
+  const count =
+    storage.sql
+      .exec<{ c: number }>(
+        "SELECT count(*) AS c FROM orchestration_v2_projection_turn_items WHERE thread_id = ?",
+        threadId,
+      )
+      .toArray()[0]?.c ?? 0;
+  if (count <= CF_SNAPSHOT_ITEM_LIMIT) {
+    return yield* projections.getThreadSnapshot(threadId);
+  }
+  const records = yield* projections.getThreadRecords(threadId, [
+    "runs",
+    "attempts",
+    "nodes",
+    "providerSessions",
+    "providerThreads",
+    "providerTurns",
+    "runtimeRequests",
+    "messages",
+    "plans",
+    "checkpointScopes",
+    "checkpoints",
+    "contextHandoffs",
+    "contextTransfers",
+    "subagents",
+  ]);
+  if (records.thread.deletedAt !== null) {
+    return yield* Effect.fail("Thread not found.");
+  }
+  const rawRows = storage.sql
+    .exec<{ payload_json: string }>(
+      "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ? ORDER BY ordinal DESC, turn_item_id DESC LIMIT ?",
+      threadId,
+      CF_SNAPSHOT_ITEM_LIMIT,
+    )
+    .toArray()
+    .toReversed();
+  const turnItems = yield* Effect.forEach(rawRows, (row) => decodeTurnItemJson(row.payload_json));
+  const pendingReqIds = records.runtimeRequests
+    .filter((r) => r.status === "pending")
+    .map((r) => r.id);
+  if (pendingReqIds.length) {
+    const seen = new Set(turnItems.map((item) => item.id));
+    const pending = yield* projections.getThreadRecords(threadId, ["turnItems"], {
+      turnItemRequestIds: pendingReqIds,
+    });
+    for (const item of pending.turnItems) {
+      if (!seen.has(item.id)) turnItems.push(item);
+    }
+    turnItems.sort((a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id));
+  }
+  const isVisible = createOrchestrationV2TurnItemVisibility({
+    runs: records.runs,
+    attempts: records.attempts,
+    items: turnItems,
+  });
+  const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = turnItems
+    .filter(isVisible)
+    .map((item, position) => ({
+      position,
+      visibility: "local" as const,
+      sourceThreadId: item.threadId,
+      sourceItemId: item.id,
+      item,
+    }));
+  const snapshotSequence =
+    storage.sql
+      .exec<{ s: number | null }>(
+        "SELECT MAX(sequence) AS s FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?",
+        threadId,
+      )
+      .toArray()[0]?.s ?? 0;
+  const projection: OrchestrationV2ThreadProjection = {
+    ...records,
+    turnItems,
+    visibleTurnItems,
+    updatedAt: records.thread.updatedAt,
+  };
+  return { schemaVersion: 2, snapshotSequence, projection };
+});
+
+export const readWindowedHistorySlice = Effect.fn("Cloudflare.readWindowedHistorySlice")(function* (
+  storage: DurableObjectStorage,
+  projections: ProjectionStoreV2["Service"],
+  threadId: ThreadId,
+  anchorOrdinal: number | undefined,
+) {
+  const records = yield* projections.getThreadRecords(threadId, [
+    "runs",
+    "attempts",
+    "messages",
+    "subagents",
+  ]);
+  const rawRows = (
+    anchorOrdinal === undefined
+      ? storage.sql.exec<{ payload_json: string; ordinal: number }>(
+          "SELECT payload_json, ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id = ? ORDER BY ordinal DESC, turn_item_id DESC LIMIT ?",
+          threadId,
+          CF_SNAPSHOT_ITEM_LIMIT,
+        )
+      : storage.sql.exec<{ payload_json: string; ordinal: number }>(
+          "SELECT payload_json, ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND ordinal <= ? ORDER BY ordinal DESC, turn_item_id DESC LIMIT ?",
+          threadId,
+          anchorOrdinal,
+          CF_SNAPSHOT_ITEM_LIMIT,
+        )
+  )
+    .toArray()
+    .toReversed();
+  const turnItems = yield* Effect.forEach(rawRows, (row) => decodeTurnItemJson(row.payload_json));
+  const oldestOrdinal = rawRows[0]?.ordinal;
+  const hasOlder =
+    oldestOrdinal !== undefined &&
+    storage.sql
+      .exec<{ x: number }>(
+        "SELECT 1 AS x FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND ordinal < ? LIMIT 1",
+        threadId,
+        oldestOrdinal,
+      )
+      .toArray().length > 0;
+  const isVisible = createOrchestrationV2TurnItemVisibility({
+    runs: records.runs,
+    attempts: records.attempts,
+    items: turnItems,
+  });
+  const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = turnItems
+    .filter(isVisible)
+    .map((item, position) => ({
+      position,
+      visibility: "local" as const,
+      sourceThreadId: item.threadId,
+      sourceItemId: item.id,
+      item,
+    }));
+  const snapshotSequence =
+    storage.sql
+      .exec<{ s: number | null }>(
+        "SELECT MAX(sequence) AS s FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?",
+        threadId,
+      )
+      .toArray()[0]?.s ?? 0;
+  return {
+    snapshotSequence,
+    visibleTurnItems,
+    messages: records.messages,
+    subagents: records.subagents,
+    hasOlder,
+  };
+});
 
 export const makeShellReader = Effect.gen(function* () {
   const projections = yield* ProjectionStoreV2;
@@ -737,7 +903,7 @@ export const handlers = (
         return { sequence: receipt.resultSequence };
       });
       const snapshot = (threadId: ThreadId) =>
-        projections.getThreadSnapshot(threadId).pipe(
+        readWindowedSnapshot(storage, projections, threadId).pipe(
           Effect.mapError(
             (cause) =>
               new OrchestrationV2GetThreadProjectionError({
@@ -1349,15 +1515,14 @@ export const handlers = (
             synchronized(requestCompletionMarker),
           ),
         "orchestration.subscribeThread": (input) => {
-          const triggers = SubscriptionRef.changes(revision).pipe(
-            Stream.merge(
-              SubscriptionRef.changes(turns.details).pipe(
-                Stream.drop(1),
-                Stream.filter((event) => event?.threadId === input.threadId),
-              ),
-            ),
+          const threadDetailTriggers = SubscriptionRef.changes(turns.details).pipe(
+            Stream.drop(1),
+            Stream.filter((event) => event?.threadId === input.threadId),
           );
           if (input.acceptBoundedSnapshot !== true) {
+            const triggers = SubscriptionRef.changes(revision).pipe(
+              Stream.merge(threadDetailTriggers),
+            );
             return triggers.pipe(
               Stream.mapEffect(() =>
                 serial(
@@ -1375,6 +1540,22 @@ export const handlers = (
               synchronized(input.requestCompletionMarker),
             );
           }
+          const loadBounded = () => {
+            const pruneOffWindowMessages = input.acceptPrunedOffWindowMessages === true;
+            return snapshot(input.threadId).pipe(
+              Effect.map((snap) => ({
+                snapshotSequence: snap.snapshotSequence,
+                item: buildBoundedThreadStreamSnapshot({
+                  ...snap,
+                  compactTurnItems: input.acceptCompactTurnItems === true,
+                  dedupeBodies: input.acceptDedupedBodies === true,
+                  compactIds: input.acceptCompactIds === true,
+                  compactItemBodies: input.acceptCompactItemBodies === true,
+                  pruneOffWindowMessages,
+                }),
+              })),
+            );
+          };
           const toWireEvent = (stored: Parameters<typeof threadStreamEventItem>[0]) => {
             const item = threadStreamEventItem(stored);
             return input.acceptCompactItemBodies === true
@@ -1408,37 +1589,22 @@ export const handlers = (
                   lastSeq = replay.at(-1)?.sequence ?? input.afterSequence;
                   initial = replay.map(toWireEvent);
                 } else {
-                  const snap = yield* serial(snapshot(input.threadId));
+                  const snap = yield* serial(loadBounded());
                   lastSeq = snap.snapshotSequence;
-                  initial = [
-                    buildBoundedThreadStreamSnapshot({
-                      ...snap,
-                      compactTurnItems: input.acceptCompactTurnItems === true,
-                      dedupeBodies: input.acceptDedupedBodies === true,
-                      compactIds: input.acceptCompactIds === true,
-                      compactItemBodies: input.acceptCompactItemBodies === true,
-                      pruneOffWindowMessages: input.acceptPrunedOffWindowMessages === true,
-                    }),
-                  ];
+                  initial = [snap.item];
                 }
               } else {
-                const snap = yield* serial(snapshot(input.threadId));
+                const snap = yield* serial(loadBounded());
                 lastSeq = snap.snapshotSequence;
-                initial = [
-                  buildBoundedThreadStreamSnapshot({
-                    ...snap,
-                    compactTurnItems: input.acceptCompactTurnItems === true,
-                    dedupeBodies: input.acceptDedupedBodies === true,
-                    compactIds: input.acceptCompactIds === true,
-                    compactItemBodies: input.acceptCompactItemBodies === true,
-                    pruneOffWindowMessages: input.acceptPrunedOffWindowMessages === true,
-                  }),
-                ];
+                initial = [snap.item];
               }
               if (input.requestCompletionMarker === true) {
                 initial = [...initial, { kind: "synchronized" as const }];
               }
-              const live = triggers.pipe(
+              const liveTriggers = SubscriptionRef.changes(revision).pipe(
+                Stream.merge(threadDetailTriggers),
+              );
+              const live = liveTriggers.pipe(
                 Stream.mapEffect(() =>
                   serial(
                     readIncremental(lastSeq).pipe(
