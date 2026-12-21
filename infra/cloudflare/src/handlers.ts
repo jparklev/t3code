@@ -75,7 +75,6 @@ import { createOrchestrationV2TurnItemVisibility } from "../../../packages/share
 import { applyServerSettingsPatch } from "../../../packages/shared/src/serverSettings.ts";
 import { auth, environment, readSettings } from "./browser.ts";
 import { discoverHomeSkills, mergeSkills, readHome, toAgentToolsSkills } from "./instructions.ts";
-import { releaseTask } from "./releases.ts";
 import { selectionEvents, threadCreated, Turns } from "./turns.ts";
 import { provider, reasoning } from "./models.ts";
 import * as Stream from "effect/Stream";
@@ -1058,24 +1057,11 @@ export const handlers = (
       };
       const currentConfig = () => {
         const homeSkills = discoverHomeSkills(readHome(storage));
-        const task = remote && schedule.list().find((t) => t.id === releaseTask && t.enabled);
-        const withSkills = {
+        return {
           ...config,
           settings: currentSettings(),
           providers: config.providers.map((entry) => ({ ...entry, skills: homeSkills })),
         };
-        return task
-          ? {
-              ...withSkills,
-              environment: {
-                ...environment,
-                capabilities: {
-                  ...environment.capabilities,
-                  serverUpdateTask: task.id,
-                },
-              },
-            }
-          : withSkills;
       };
       const noPeer = () =>
         new PeerLinkThreadReadError({
@@ -1452,12 +1438,7 @@ export const handlers = (
         subscribeServerConfig: () =>
           SubscriptionRef.changes(revision).pipe(
             Stream.map(currentConfig),
-            Stream.changesWith(
-              (a, b) =>
-                a.environment.capabilities.serverUpdateTask ===
-                  b.environment.capabilities.serverUpdateTask &&
-                JSON.stringify(a.settings) === JSON.stringify(b.settings),
-            ),
+            Stream.changesWith((a, b) => JSON.stringify(a.settings) === JSON.stringify(b.settings)),
             Stream.map((config) => ({ type: "snapshot" as const, version: 1 as const, config })),
           ),
         "projects.listEntries": ({ cwd, directoryPath }) =>

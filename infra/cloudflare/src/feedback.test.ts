@@ -202,4 +202,23 @@ describe("FeedbackStore backed by Nanocode Board", () => {
     await board?.close();
     sql.close();
   });
+
+  it("refuses a report the Board rejects instead of reporting success", async () => {
+    const post = async () => ({ ok: false, rejection: { kind: "TextTooLong" } });
+    const store = new FeedbackStore(async () => ({ post }) as unknown as Board.Board);
+    await expect(
+      store.submit({
+        title: "t",
+        intent: "i",
+        details: "d",
+        workaround: null,
+        kind: "kink",
+        host: "lab-1",
+        provider: "p",
+        model: "m",
+        project: "fleet",
+        thread_id: "external",
+      }),
+    ).rejects.toThrow("The Board rejected this report: TextTooLong");
+  });
 });

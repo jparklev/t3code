@@ -20,7 +20,7 @@ function readToken(preferAdmin) {
   const adminPath = NodePath.join(CONFIG_DIR, "admin.json");
   if (NodeFS.existsSync(adminPath)) {
     const json = JSON.parse(NodeFS.readFileSync(adminPath, "utf8"));
-    const token = preferAdmin ? json.T3_ADMIN || json.T3_RELEASE : json.T3_MACHINE || json.T3_ADMIN;
+    const token = preferAdmin ? json.T3_ADMIN : json.T3_MACHINE || json.T3_ADMIN;
     if (token) return String(token).trim();
   }
   const machinePath = NodePath.join(CONFIG_DIR, "machine");

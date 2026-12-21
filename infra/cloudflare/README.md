@@ -15,9 +15,8 @@ Root merges are limited to 32 MiB of old and new bytes together. Empty directori
 timestamps, links, and changes outside the eligible tree and Git are not preserved.
 
 A Worker service runs the agent loop and accesses project storage by RPC. Ordinary
-shell commands and Git stay virtual. Choose Codex or Claude Opus 5.5 for the
-parent in T3. Either can coordinate a batch of children. Cloud children use
-the Anthropic Messages API when enabled.
+shell commands and Git stay virtual. Codex, Claude and Gemini can each run a thread
+or coordinate a batch of children.
 
 ## Use Cloudflare from T3 Code desktop
 
@@ -45,8 +44,7 @@ pnpm run pair https://YOUR-WORKER.workers.dev
 
 For routine updates, `deploy:hosted` replaces only the main Worker. Use
 `deploy:subscription` for changes to the vault or relay and `deploy:build` for
-the native test image. Both container builds require Docker. The scheduled
-updater replaces only the main Worker.
+the native test image. Both container builds require Docker.
 
 Pairing opens T3 Code (Nightly) on macOS. Pass a different app name as the
 second argument if needed. Confirm within two minutes. Pairing again replaces only
@@ -56,9 +54,7 @@ Use **Cloudflare** when creating a project. The
 desktop and native test process reconnect after the Worker restarts.
 
 Use **Current checkout**, **Full access**, and default interaction mode.
-Luna remains the project default. GPT-6.3 Astra offers Persistent under
-Reasoning. With `T3_OPUS` configured, choose **Nanocode · Claude** for
-Opus 5.5, including scheduled work. Hosted Codex and Opus roots use JavaScript
+[models.ts](src/models.ts) lists the models. Hosted roots use JavaScript
 Code Mode. Children and local environments without Worker Loader call tools directly. Changing reasoning effort updates the current Nanocode session in place, retaining tool history. Changing the model starts
 a new Nanocode session in the same T3 thread with up to 32,000 characters
 of recent completed dialogue.
@@ -75,13 +71,11 @@ In T3 web or desktop, open the project's settings and find **Cloud project**.
 Share single threads read-only, turn configured MCP tools on or off, and choose
 the default machine and time limit (30 to 900 seconds) for native commands.
 **Refresh** checks the same target inventory that agents read with `execution_targets`.
-A T3 link and a native runner on the same machine have separate permissions.
 **File history** lists checkpoints and can restore one.
 
 Worker secrets set the outer limit. The panel can narrow `T3_CONNECTORS` grants
 but cannot add one, and it never receives URLs or headers. It cannot remove
-threads listed in `T3_THREAD_SHARES`. A linked thread can be shared only while its
-machine is online.
+threads listed in `T3_THREAD_SHARES`.
 
 ### Project memory and MCP
 
@@ -98,38 +92,16 @@ Children receive only context the root passes to them.
 
 The optional `T3_CONNECTORS` Worker secret is a JSON map of project IDs to grants.
 Use `pnpm exec wrangler secret put T3_CONNECTORS -e hosted` to configure it.
-A grant names either an HTTPS MCP endpoint (optional static `headers`) or a linked
-machine's T3 environment ID. For example,
+A grant names an HTTPS MCP endpoint, with optional static `headers`. For example,
 
 ```json
 {
   "PROJECT_UUID": {
-    "docs": { "url": "https://example.org/mcp", "tools": ["search"] },
-    "data": { "t3": "ENVIRONMENT_ID", "server": "acumen", "tools": ["stats"] },
-    "mac": { "t3": "ENVIRONMENT_ID", "tools": ["t3_thread_read"] }
+    "docs": { "url": "https://example.org/mcp", "tools": ["search"] }
   }
 }
 ```
 
-For linked tools also set `~/.config/t3-cloudflare/tools.json` on the bridge host
-(mode 600). Restart the bridge after upgrading its code. It rereads grants on each call.
-
-```json
-{
-  "mcp": {
-    "PROJECT_UUID": {
-      "acumen": { "url": "http://127.0.0.1:8080/mcp", "tools": ["stats"] }
-    }
-  },
-  "ENVIRONMENT_ID": ["t3_thread_read"]
-}
-```
-
-The `data` grant routes to the bridge for the selected environment. The URL and optional
-`headers` stay on the bridge host. Only tools in both lists are eligible. Loopback refers
-to that host. Use HTTPS elsewhere. The separate `mac` grant above enables a built-in
-T3 tool across the entire machine link. Omit that grant and its environment list
-if you want only project-scoped access.
 The Worker checks the project grant and the server's `readOnlyHint` before calling
 any tool. The hint is self-reported. Use trusted servers that keep secrets out of
 results. T3's `tools.list` shows configured grants. Roots see available tools as
@@ -144,80 +116,42 @@ the desktop is offline. Fixed times use UTC. A task can create a thread,
 continue one, or use a fresh model session in the same thread. The latter
 keeps the project files. Tasks wait for the active turn in their project. A fixed-time slot
 missed by more than ten minutes is skipped. Successful one-time tasks leave
-the list. The result stays in the thread. Webhooks, gate scripts, worktrees
-and automatic steering are unsupported.
+the list. The result stays in the thread. Worktrees and automatic steering are
+unsupported.
 
-### Scheduled Worker updates
+A webhook task runs when its URL receives a POST, with optional HMAC signature,
+filters and a replay key. Any task can have a gate script that decides, without a
+model call, whether to wake the thread: shell in the project's virtual workspace,
+`@board:fleet-feedback`, or `@hand:NAME:COMMAND` on a connected machine. Exit 0
+wakes the thread and adds the output to its prompt. An offline Hand counts as a
+skip, so a gate cannot report that its own machine is down. Agents set the same
+kind of watch on their own thread with `watch_set`.
 
-Use a dedicated **T3 Updates** project. The hosted environment recognizes the
-task created with `scheduledTasks.upsert` and command ID `cloudflare-upstream-v1`.
-Use a daily fixed time, a continuing thread and the current checkout. Only this
-task queues the fixed release operation on Nanocode Board. Editing its prompt
-does not change the commands. **Run now** requests a check from any paired client.
-In this fork, **Update all** also queues the enabled task when updating the fleet.
-The thread reports success or failure after the desktop can safely disconnect.
+### Fleet feedback
 
-On one trusted machine with Docker, Wrangler and write access to the fork,
-run the following from a clean checkout of the deployed branch.
-
-```sh
-node schema.ts
-pnpm run updater https://YOUR-WORKER.workers.dev
-```
-
-The [updater](update.mjs) polls once per minute. It merges upstream main into
-`jparklev/t3code`'s `cloudflare-do` branch in a temporary clone and skips the build
-if the deployed tag matches. A fresh container receives a Git archive and an empty
-output directory. It installs frozen dependencies, runs offline protocol tests,
-typechecks the Worker and builds the hosted bundle. The host checks the schema
-and Wrangler configuration, pushes without force and deploys the built bundle.
-The job survives the deployment and records the verified Git revision in T3.
-
-This trusts the fork and upstream code with the Worker's runtime privileges. The
-build container has network access and receives no deployment credentials.
-Changes to the schema or deployment configuration need a manual review and an
-updater restart. Keep the polling process running. If it stops, the release waits
-on Cloudflare. Disable the schedule to stop future automatic checks.
-
-### Running the updater without a laptop
-
-The [release workflow](../../.github/workflows/cloudflare-release.yml) can replace
-the polling process. Install it on the fork's default branch (`main`). Restrict
-the `t3-cloudflare` Actions environment to that branch. Provision a dedicated
-`T3_RELEASE` Worker secret and put its value in that environment along with a
-`CLOUDFLARE_API_TOKEN` scoped to this account. Set the environment variables
-`CLOUDFLARE_ACCOUNT_ID`, `T3_RELEASE_REF` (a reviewed full commit hash for the
-updater and Wrangler configuration) and `T3_SCHEMA_SHA256` (SHA-256 of the
-deployed schema.json). Stop the laptop poller before enabling this workflow.
-
-The environment alarm still owns the schedule. Actions checks for a pending job
-hourly at minute 17 UTC or on manual dispatch. GitHub can delay scheduled
-workflows. A failed push, including one that needs permission to change a
-workflow, stops the release before deployment. A failed check is recorded
-in the T3 thread. The build gets neither the repository token nor Worker secrets.
+Agents here file reports with `submit_feedback`. Agents elsewhere use the
+`fleet-feedback` MCP server, which posts to `/machine/feedback` with the machine
+token. Every report lands on one Board. The "Triage Fleet Feedback" task checks it
+every six hours and works through it with `fleet_board`.
 
 ### Independent conversations
 
 Ask a root agent to find a design discussion and start a separate investigation.
 `t3_thread_list` searches titles and cloud messages in this project (up to 50 recent
-matches), plus the titles of linked or shared threads. `t3_thread_read` returns
+matches), plus the titles of shared threads. `t3_thread_read` returns
 the latest 12 messages, up to 3,500 characters each. `t3_thread_wait` waits up to
 15 seconds for the latest run. A thread can continue after its caller finishes.
 
-`t3_thread_launch` starts a top-level thread. Cloud Opus starts from the project's
-latest published files and merges its own successful changes. A linked Opus or
-Neon starts in an empty T3 scratch folder under the link's approval settings.
-`t3_thread_send` follows up in an idle project Opus or Neon thread. For either
-operation, reuse the same clientRequestId for retries within a turn. A user or
-schedule can initiate up to ten such operations per turn. A cloud turn started
-by another agent cannot start further threads or delegate. Use delegation below
-for isolated proposals that require review.
+`t3_thread_launch` starts a top-level thread from the project's latest published
+files. It merges its own successful changes. `t3_thread_send` follows up in an
+idle project thread. For either operation, reuse the same clientRequestId for
+retries within a turn. A user or schedule can initiate up to ten such operations
+per turn. A cloud turn started by another agent cannot start further threads or
+delegate. Use delegation below for isolated proposals that require review.
 
-For read-only access to a conversation from another project or linked machine,
-share it in the project's settings. To fix a share at deploy time instead, set
+For read-only access to a conversation from another project, share it in the project's settings. To fix a share at deploy time instead, set
 the `T3_THREAD_SHARES` Worker secret. Give the receiving
-project only the specific references it needs. The example shows a cloud thread.
-Use the linked machine's environment ID for an external thread.
+project only the specific references it needs.
 
 ```json
 {
@@ -244,10 +178,8 @@ and 128 KiB including original text.
 
 #### Cloudflare children
 
-Set the optional Worker secret `T3_OPUS` to an Anthropic API key. This enables
-metered Claude Opus 5.5 for parents and children, including scheduled turns.
-No linked machine is required. Remove the secret to disable both uses.
-Keep the secret out of the checkout and deployment logs.
+Claude and Gemini run on the signed-in subscriptions. To pay per token instead, set
+the `T3_OPUS` (Anthropic) or `T3_NEON` (Gemini) Worker secret to an API key.
 
 Each child has a separate Durable Object in the project namespace, a Nanocode
 session and a private copy-on-write filesystem. T3 displays its thread and tool activity.
@@ -269,7 +201,7 @@ each project. Nanocode's MemoryFileSystem loads directories and file contents on
 demand. The thread stores a SQL mutation log for recovery, then discards it on
 completion. Each Board batch layers the parent's pending text changes and any
 prerequisite edits over the pinned revision. Each layer must fit the proposal
-limits. Linked machines receive a bounded text copy of the same snapshot.
+limits.
 
 The listing is limited to 50,000 files and 6 MiB of JSON. Cloud snapshots
 skip symlinks, `.git`, `.env*`, `node_modules` and `target`. Keep secrets out
@@ -300,47 +232,6 @@ A daily project alarm runs cleanup when there are no active turns. It retains
 the latest 20 distinct revisions and everything recorded in the last 30 days.
 It protects shared packs and untracked revisions, including those created before
 history tracking. Interrupted uploads and old untracked objects can persist.
-
-#### Linked T3 agents
-
-Use a dedicated link store at `~/.config/t3-cloudflare/peer`. Pair only the
-machines you want available through `t3 environment link --base-dir
-"$HOME/.config/t3-cloudflare/peer" --from - --access approval-required`.
-Set a separate random `T3_PEER` in the deployment secrets and put only that
-value in `~/.config/t3-cloudflare/agent` (mode 600) on the bridge host.
-
-```sh
-pnpm run peer https://YOUR-WORKER.workers.dev
-```
-
-The bridge dials out to the Worker. It uses T3's own peer links, limits and
-thread relay. Only Opus 5.5 and Neon High appear, subject to availability.
-Restart the bridge after changing the link inventory. With just the URL,
-each child starts with an empty scratch folder and the task description.
-
-To share project snapshots, run a bridge on the same host as the target T3
-server. Pass its environment ID and the absolute path to its scratch root
-(default `~/.config/t3-cloudflare/runner/scratch`). Only the named target on
-that bridge receives files. Use a separate link store per bridge.
-
-```sh
-pnpm run peer https://YOUR-WORKER.workers.dev ENVIRONMENT_ID /absolute/path/to/scratch
-```
-
-The bridge populates a private T3 scratch folder before sending the prompt.
-It requests a structured answer and replacement files via T3’s
-`t3_submit_output`. A null replacement deletes a file. Direct edits on the
-machine stay there.
-
-Use trusted machines. Scratch copies remain there with the child thread.
-The snapshot includes up to 1,024 UTF-8 files and 512 KiB of JSON, excluding
-`.git`, `.env*`, `node_modules` and `target`. Keep other secrets out of the
-project. Symlinks, ambiguous names and binary files block a snapshot.
-
-Open children from the parent timeline. T3 can read a linked child while the
-bridge and its machine are online. A disconnected machine can keep working.
-Check its thread before retrying a lost delegation. Approvals happen on the
-target. A read-only peer cannot receive tasks.
 
 ### Optional native tests
 
@@ -392,8 +283,7 @@ Use `execution_targets` to discover the pool. Use `run_project` to choose one
 machine, `cloudflare`, or `auto`, plus 30–900 seconds (project default 300).
 A named target never falls back. Automatic routing tries a Hand first. A lost
 response can repeat an offline job on Cloudflare. Test failures are final.
-Four Cloudflare slots run disposable standard-1 containers. Linking a T3 agent
-does not grant permission to use its Docker daemon.
+Four Cloudflare slots run disposable standard-1 containers.
 
 Each job references an immutable R2 revision plus up to 32 MiB of private edits.
 The Worker streams hashed packs through a one-use ticket to a Hand, or directly
@@ -412,7 +302,10 @@ It imports working files without Git history. For example, from the checkout:
 git ls-files -z | node /path/to/infra/cloudflare/seed.mjs HTTPS_ORIGIN PROJECT_UUID
 ```
 
-### Keep a Mac Hand and frontend sync running
+### Keep a Hand and frontend sync running
+
+`lab-1` runs its Hand from this directory in the `t3-cloudflare-hand` systemd user
+service. After changing `hand.mjs` or `nanocode-ts`, restart it once no run uses it.
 
 To start the Cloudflare Hand and custom frontend auto-sync at login under
 launchd, enroll each role from `~/.local/share/t3-cloudflare-hand` (or this
@@ -499,9 +392,8 @@ environment, including model usage. Keep this prototype on loopback.
 
 1. [The Worker](src/worker.ts) authenticates the connection. [The handlers](src/handlers.ts)
    accept T3's `orchestration.launchThread` with an initial message or an idle
-   `thread.create`. Follow up with plain text `message.dispatch` in
-   `start_immediately` mode. Select a supported `codex` model, `full-access` and
-   `default`. Full access applies to the virtual workspace.
+   `thread.create`. Follow up with `message.dispatch`. Select a supported model,
+   `full-access` and `default`. Full access applies to the virtual workspace.
 2. [The turn service](src/turns.ts) arms a DO alarm and commits the user message,
    running state and command receipt through T3's event sink. The alarm reads the
    persisted run independently of the client socket.
@@ -519,6 +411,6 @@ Other schema changes need an explicit migration.
 
 Workspace RPCs lock during a turn in that project. Git status omits line counts.
 Some stock controls remain visible for unsupported features, including native
-terminals, worktrees, remote Git and cancellation. Desktop connections with live RPC subscriptions keep the environment active.
-Peer bridges and the Hand relay support WebSocket hibernation. The Codex relay
+terminals, worktrees and remote Git. Desktop connections with live RPC subscriptions keep the environment active.
+The Hand relay supports WebSocket hibernation. The Codex relay
 shuts down after two idle minutes. An interrupted tool with external effects may run more than once.

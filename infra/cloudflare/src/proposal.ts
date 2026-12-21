@@ -8,7 +8,7 @@ import {
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type { FileSystem } from "nanocode-ts/bash";
-import type { Files, Replacements } from "./targets.ts";
+import type { Files } from "./targets.ts";
 
 export type Edit = { path: string; before: string | null; after: string | null };
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -51,33 +51,6 @@ export function validate(files: Files) {
     paths.add(path);
   }
 }
-export function overlay(base: Files, inputs: readonly Edit[][]) {
-  if (!inputs.length) return base;
-  const files = new Map(base.map((f) => [f.path, f.text]));
-  for (const edits of inputs)
-    for (const { path, before, after } of edits) {
-      const actual = files.get(path) ?? null;
-      if (actual !== before && actual !== after)
-        throw new Error("Conflicting prerequisite edits to " + path);
-      if (after === null) files.delete(path);
-      else files.set(path, after);
-    }
-  const result = Array.from(files, ([path, text]) => ({ path, text }));
-  validate(result);
-  return result;
-}
-export function changes(base: Files, files: Replacements) {
-  validate(files.map(({ path, text }) => ({ path, text: text ?? "" })));
-  const original = new Map(base.map((f) => [f.path, f.text]));
-  const edits = files
-    .map(({ path, text }) => ({ path, before: original.get(path) ?? null, after: text }))
-    .filter((edit) => edit.before !== edit.after);
-  overlay(base, [edits]);
-  if (edits.length > 32 || encoder.encode(JSON.stringify(edits)).length > 128 * 1024)
-    throw new Error("Proposal exceeds 32 files or 128 KiB. Split the change.");
-  return edits;
-}
-
 // Check every touched path before changing any. Unrelated parent edits are preserved.
 export async function applyEdits(fs: FileSystem.FileSystem, edits: Edit[]) {
   for (const { path, before } of edits) {

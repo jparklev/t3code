@@ -67,11 +67,6 @@ const Files = Schema.Array(Schema.Struct({ path: Schema.String, text: Schema.Str
 );
 export type Files = typeof Files.Type;
 
-export const Replacements = Schema.Array(
-  Schema.Struct({ path: Schema.String, text: Schema.NullOr(Schema.String) }),
-).check(Schema.isMaxLength(32));
-export type Replacements = typeof Replacements.Type;
-
 export type ToolInfo = {
   readonly name: string;
   readonly description: string;

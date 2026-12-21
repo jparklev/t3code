@@ -256,6 +256,11 @@ export class HandRelay extends DurableObject<unknown> {
       this.missedProbes.delete(hand);
       return true;
     }
+    // A replacement may have attached while this probe waited. Close only the old socket.
+    if (this.ctx.getWebSockets("hand").some((s) => s !== hand && s.readyState === 1)) {
+      this.closeHand(hand, "replaced by a newer connection");
+      return this.probe(timeoutMs, 0);
+    }
     // Evict immediately if the hand has never proven alive; once active, require 2 consecutive misses
     // so a transient CPU spike on a build host does not tear down running brains.
     const misses = (this.missedProbes.get(hand) ?? 0) + 1;
@@ -336,43 +341,33 @@ export class HandRelay extends DurableObject<unknown> {
     let closed = false;
     for (const socket of this.ctx.getWebSockets("hand")) {
       if (socket.readyState === 1) closed = true;
-      this.decoders.delete(socket);
-      try {
-        socket.close(1000, text);
-      } catch {}
+      this.closeHand(socket, text);
     }
-    await this.ctx.storage.delete("catalog");
-    this.lastAliveAt = 0;
-    this.mux.clear();
-    for (const finish of Array.from(this.fileReads.values())) {
-      finish({ error: "Hand disconnected." });
-    }
-    this.fileReads.clear();
-    for (const finish of Array.from(this.gateRuns.values())) {
-      finish({ ok: false, exitCode: 1, output: "Hand disconnected." });
-    }
-    this.gateRuns.clear();
-    for (const brain of this.openBrains()) {
-      this.decoders.delete(brain);
-      try {
-        brain.close(Remote.handLeft, text);
-      } catch {}
-    }
+    await this.forgetHand(text);
     return closed;
   }
 
-  async disconnectBrain(reason?: string) {
-    const text = (reason ?? "the brain was disconnected").slice(0, 120);
-    let closed = false;
+  private closeHand(socket: PeerSocket, reason: string) {
+    this.decoders.delete(socket);
+    try {
+      socket.close(1000, reason);
+    } catch {}
+  }
+
+  private async forgetHand(reason: string) {
+    await this.ctx.storage.delete("catalog");
+    this.lastAliveAt = 0;
+    this.mux.clear();
+    for (const finish of Array.from(this.fileReads.values()))
+      finish({ error: "Hand disconnected." });
+    for (const finish of Array.from(this.gateRuns.values()))
+      finish({ ok: false, exitCode: 1, output: "Hand disconnected." });
     for (const brain of this.openBrains()) {
-      closed = true;
       this.decoders.delete(brain);
-      this.mux.removeBrain(brain);
       try {
-        brain.close(1000, text);
+        brain.close(Remote.handLeft, reason);
       } catch {}
     }
-    return closed;
   }
 
   override fetch(request: CfRequest): Promise<CfResponse> {
@@ -612,21 +607,6 @@ export class HandRelay extends DurableObject<unknown> {
       .getWebSockets("hand")
       .some((other) => other !== socket && other.readyState === 1 && this.isCataloged(other));
     if (hasOther) return;
-    await this.ctx.storage.delete("catalog");
-    this.lastAliveAt = 0;
-    this.mux.clear();
-    for (const finish of Array.from(this.fileReads.values())) {
-      finish({ error: "Hand disconnected." });
-    }
-    this.fileReads.clear();
-    for (const finish of Array.from(this.gateRuns.values())) {
-      finish({ ok: false, exitCode: 1, output: "Hand disconnected." });
-    }
-    this.gateRuns.clear();
-    for (const brain of this.openBrains()) {
-      try {
-        brain.close(Remote.handLeft, "the hand disconnected");
-      } catch {}
-    }
+    await this.forgetHand("the hand disconnected");
   }
 }

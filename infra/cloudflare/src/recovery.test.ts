@@ -1594,7 +1594,6 @@ export class ProdProjectDO extends Project {
         this.ctx.storage,
         fakeEnv,
         [cloud.modelSelection.instanceId],
-        { enqueue: async () => {} },
         () => {},
         () => {},
         null,

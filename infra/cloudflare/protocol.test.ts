@@ -7,7 +7,7 @@ import { fork, merge, listing } from "./src/fork.ts";
 import { MemoryFileSystem, SqlFileSystem } from "nanocode-ts/bash";
 import { Remote } from "nanocode-ts";
 import { mountHome, PROJECT_DOC_SEPARATOR, resolveInstructions } from "./src/instructions.ts";
-import { applyEdits, changes, overlay } from "./src/proposal.ts";
+import { applyEdits } from "./src/proposal.ts";
 import { Board, Sql } from "nanocode-ts/node";
 import { coordinate } from "./src/delegate.ts";
 import * as NodeAssert from "node:assert/strict";
@@ -1130,43 +1130,20 @@ it("coordinates linked children once, reuses outcomes and blocks dependents on f
   }
 });
 
-it("isolates sibling proposals, composes prerequisites and checks all preimages before writing", async () => {
+it("checks every proposal preimage before writing any file", async () => {
   const db = Sql.open(":memory:");
   try {
     const fs = SqlFileSystem.create(db, { scope: "test" });
     await fs.mkdir("/workspace");
-    const write = (name: string, value: string) =>
-      fs.write("/workspace/" + name, new TextEncoder().encode(value));
-    await write("a", "seed");
-    await write(".env.local", "excluded");
-    const readTree = async () =>
-      Promise.all(
-        (await listing(fs, () => {})).map(async ({ path }) => ({
-          path,
-          text: new TextDecoder().decode(await fs.read("/workspace/" + path)),
-        })),
-      );
-    const base = await readTree();
-    NodeAssert.deepEqual(base, [{ path: "a", text: "seed" }]);
-    const left = changes(base, [{ path: "a", text: "new" }]);
-    const right = changes(base, [{ path: "dir/b", text: "extra" }]);
-    NodeAssert.deepEqual(overlay(base, [left, right]), [
-      { path: "a", text: "new" },
-      { path: "dir/b", text: "extra" },
-    ]);
-    NodeAssert.throws(
-      () => overlay(base, [left, changes(base, [{ path: "a", text: null }])]),
-      /Conflicting/,
-    );
-    NodeAssert.deepEqual(await readTree(), base);
-    for (const path of ["../outside", "a/b", ".git/config", "p/.ENV", "/absolute", "A", "\\root"])
-      NodeAssert.throws(() => changes(base, [{ path, text: "bad" }]));
-    await write("a", "changed");
-    await NodeAssert.rejects(applyEdits(fs, [...right, ...left]), /Parent changed/);
-    NodeAssert.deepEqual(await readTree(), [{ path: "a", text: "changed" }]);
-    await applyEdits(fs, right);
-    await applyEdits(fs, changes(await readTree(), [{ path: "a", text: null }]));
-    NodeAssert.deepEqual(await readTree(), [{ path: "dir/b", text: "extra" }]);
+    await fs.write("/workspace/a", new TextEncoder().encode("changed"));
+    await fs.write("/workspace/.env.local", new TextEncoder().encode("excluded"));
+    const paths = async () => (await listing(fs, () => {})).map(({ path }) => path);
+    const left = { path: "a", before: "seed", after: "new" };
+    const right = { path: "dir/b", before: null, after: "extra" };
+    await NodeAssert.rejects(applyEdits(fs, [right, left]), /Parent changed/);
+    NodeAssert.deepEqual(await paths(), ["a"]);
+    await applyEdits(fs, [right, { ...left, before: "changed", after: null }]);
+    NodeAssert.deepEqual(await paths(), ["dir/b"]);
   } finally {
     db.close();
   }
@@ -2001,6 +1978,31 @@ it.live("supports thread groups, swarm auto-grouping, stop, queue, and steer", (
       );
       break;
     }
+
+    // Stopping a scheduled run settles its task instead of leaving it "running".
+    const { task } = yield* client["scheduledTasks.upsert"]({
+      title: "Stopped check",
+      prompt: "Scheduled work",
+      enabled: true,
+      projectId,
+      schedule: { type: "interval", everyMs: 3_600_000 },
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+    });
+    yield* client["scheduledTasks.runNow"]({ id: task.id });
+    yield* Queue.take(requests);
+    const scheduled = (yield* threads(client)).find((t) => t.title === "Stopped check");
+    NodeAssert.ok(scheduled);
+    yield* client["orchestration.dispatchCommand"]({
+      type: "thread.stop",
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      threadId: scheduled.id,
+    });
+    const [settled] = yield* tasksWhen(client, () => true);
+    NodeAssert.equal(settled?.lastRunStatus, "failed");
+    NodeAssert.equal(settled.lastRunError, "Stopped.");
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -2062,6 +2064,27 @@ it.live("evicts unresponsive hands via liveness probe while keeping responsive h
     );
     NodeAssert.equal(byId.awake, "online");
     NodeAssert.equal(byId.sleepy, "offline");
+
+    // A replacement that attaches while the old socket's probe is timing out stays attached.
+    const status = (name: string) =>
+      Effect.map(
+        client["cloudProject.resources"]({ projectId }),
+        ({ targets }) => targets.find((t) => t.kind === "machine" && t.id === name)?.status,
+      );
+    const old = yield* attachFakeHand("swapped", false);
+    const pinged = Effect.promise(
+      () =>
+        new Promise<void>((resolve) =>
+          old.on("message", (data, isBinary) => {
+            if (!isBinary && data.toString() === "ping") resolve();
+          }),
+        ),
+    );
+    const probing = yield* Effect.forkChild(status("swapped"));
+    yield* pinged;
+    yield* attachFakeHand("swapped", true);
+    yield* Fiber.join(probing);
+    NodeAssert.equal(yield* status("swapped"), "online");
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

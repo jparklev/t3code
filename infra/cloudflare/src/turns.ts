@@ -9,7 +9,6 @@ import {
   cloudNeon,
   type Delegation,
 } from "./targets.ts";
-import { releaseTask, type Releases } from "./releases.ts";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
   ProviderDriverKind,
@@ -39,6 +38,7 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -625,7 +625,6 @@ const make = Effect.fn("Turns.make")(function* (
   storage: DurableObjectStorage,
   env: Env,
   instances: readonly string[],
-  releases: Releases,
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
   feedback?: FeedbackStore,
@@ -937,6 +936,11 @@ const make = Effect.fn("Turns.make")(function* (
           env.PROJECT.getByName(thread.projectId).release(target.id),
         ]),
       );
+      const message = yield* projections.getRunMessage(threadId, target.id);
+      if (message?.scheduledTaskId) {
+        schedule.finish(message.scheduledTaskId, "Stopped.");
+        yield* schedule.arm;
+      }
     }
     if (cmd.type === "thread.stop" && cmd.stopDelegatedTasks !== false) {
       for (const task of subagents) {
@@ -1133,13 +1137,6 @@ const make = Effect.fn("Turns.make")(function* (
     const message = yield* projections.getRunMessage(threadId, runId);
     const thread = yield* projections.findThread(threadId);
     if (!run || !message || !thread) return yield* Effect.die("Missing turn records");
-    if (env.T3_ADMIN && message.scheduledTaskId === releaseTask) {
-      yield* Effect.promise(() => releases.enqueue({ id: runId, threadId }));
-      storage.kv.put("dispatched:" + runId, true);
-      yield* sink.write({ events: providerEvents(run, yield* DateTime.now, "running") });
-      yield* changed;
-      return null;
-    }
     if (storage.kv.get("fresh:" + runId)) {
       storage.kv.delete("fresh:" + runId);
       storage.kv.delete("session:" + threadId);
@@ -1255,7 +1252,8 @@ const make = Effect.fn("Turns.make")(function* (
       }),
     );
     if (!jobs.length) return;
-    yield* Effect.forEach(
+    // Try every job before failing the alarm, so one bad launch can't leave the rest reserved.
+    const launches = yield* Effect.forEach(
       jobs,
       (job) =>
         Effect.promise(async () => {
@@ -1266,9 +1264,10 @@ const make = Effect.fn("Turns.make")(function* (
           } finally {
             launching.delete(job.requestId);
           }
-        }),
-      { concurrency: 4, discard: true },
+        }).pipe(Effect.exit),
+      { concurrency: 4 },
     );
+    yield* launches.find(Exit.isFailure) ?? Effect.void;
   });
   const progress = (id: string, requestId: string, update: Progress) =>
     serial(
@@ -1426,7 +1425,7 @@ const make = Effect.fn("Turns.make")(function* (
     const { environmentId } = input;
     const denied = "Thread unavailable in this project.";
     const message = yield* projections.getRunMessage(source, runId);
-    // Any thread the user attached in this conversation, or any thread on a linked peer, is allowed.
+    // Any thread the user attached in this conversation is allowed.
     const attached =
       "threadId" in input
         ? (yield* projections.getThreadRecords(source, ["messages"])).messages
@@ -1922,8 +1921,7 @@ export const turnsLayer = (
   storage: DurableObjectStorage,
   env: Env,
   instances: readonly string[],
-  releases: Releases,
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
   feedback?: FeedbackStore,
-) => Layer.effect(Turns, make(storage, env, instances, releases, kick, scheduleTitle, feedback));
+) => Layer.effect(Turns, make(storage, env, instances, kick, scheduleTitle, feedback));

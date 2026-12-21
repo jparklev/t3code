@@ -131,7 +131,7 @@ export function delegation(
     name: "delegate_task",
     effect: "idempotent",
     description:
-      "When requested, delegate one to ten tasks to T3 targets and wait for the results. Use workspace project for work on this project, only on targets with projectFiles. Each child gets a private text snapshot including uncommitted files and prerequisite edits. Prefer Cloudflare when available. Cloudflare children edit their own virtual /workspace directly. Linked machine children propose changes via structured output. Never ask a child to edit the parent. The user can apply or discard each proposal in T3. Do not apply them yourself. Use empty for tasks needing no files. No secrets. Set needs to earlier zero-based task indices or [] for parallel work. Targets: " +
+      "When requested, delegate one to ten tasks to T3 targets and wait for the results. Use workspace project for work on this project, only on targets with projectFiles. Each child gets a private text snapshot including uncommitted files and prerequisite edits. Prefer Cloudflare when available. Cloudflare children edit their own virtual /workspace directly. Never ask a child to edit the parent. The user can apply or discard each proposal in T3. Do not apply them yourself. Use empty for tasks needing no files. No secrets. Set needs to earlier zero-based task indices or [] for parallel work. Targets: " +
       JSON.stringify(inventory) +
       ". Copy the exact machine and model IDs. Example input: " +
       JSON.stringify(example),

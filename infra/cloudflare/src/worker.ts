@@ -9,7 +9,6 @@ import { cloud, cloudCodex, cloudNeon, type Delegation, type Target } from "./ta
 import { FeedbackStore, parseFeedbackInput, type FeedbackReport } from "./feedback.ts";
 import { readRpcBytes } from "./rpcStream.ts";
 import type { Edit } from "./proposal.ts";
-import { Releases } from "./releases.ts";
 
 import { Machines, type Hand } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
@@ -161,7 +160,6 @@ export interface Env extends Partial<Hosted> {
   T3_NEON?: string;
   T3_CLAUDE_PLAN?: string;
   T3_ANTIGRAVITY_PLAN?: string;
-  T3_RELEASE?: string;
   T3_MACHINE?: string;
   T3_TOKEN?: string;
   T3_BROWSER_PAIRING?: string;
@@ -173,7 +171,6 @@ export interface Env extends Partial<Hosted> {
 const runtime = (
   storage: DurableObjectStorage,
   env: Env,
-  releases: Releases,
   hands: () => Promise<Hand[]>,
   feedback: FeedbackStore,
   kick?: () => void,
@@ -230,9 +227,7 @@ const runtime = (
   );
   return ManagedRuntime.make(
     handlers(instances, !!env.T3_ADMIN, storage, env, hands).pipe(
-      Layer.provideMerge(
-        turnsLayer(storage, env, instances, releases, kick, scheduleTitle, feedback),
-      ),
+      Layer.provideMerge(turnsLayer(storage, env, instances, kick, scheduleTitle, feedback)),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(
         Layer.mergeAll(
@@ -246,7 +241,6 @@ const runtime = (
 };
 
 export class Environment extends DurableObject<Env> {
-  private readonly releases;
   private readonly machine;
   private readonly feedback;
   private readonly services;
@@ -255,7 +249,6 @@ export class Environment extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.storage = ctx.storage;
-    this.releases = new Releases(ctx.storage);
     this.machine = new Machines(ctx.storage, env.HANDS);
     this.feedback = new FeedbackStore(() =>
       Board.open({
@@ -271,7 +264,6 @@ export class Environment extends DurableObject<Env> {
     this.services = runtime(
       ctx.storage,
       env,
-      this.releases,
       () => this.machine.hands(),
       this.feedback,
       () => {
@@ -573,16 +565,6 @@ export class Environment extends DurableObject<Env> {
         const removed = await this.machine.forget(machineMatch[1]!);
         return Response.json({ ok: true, removed }, { headers: { "Cache-Control": "no-store" } });
       }
-      if (path === "/admin/update") {
-        if (
-          request.headers.get("Authorization") !==
-          "Bearer " + (this.env.T3_RELEASE || this.env.T3_ADMIN)
-        )
-          return new Response(null, { status: 401 });
-        return this.releases.handle(request, (thread, id, result) =>
-          this.finish(thread, id, result),
-        );
-      }
       const response = await hosted(
         request,
         this.storage,
@@ -748,9 +730,7 @@ const FRONTEND_KEY = "v1/frontend/bundle.tar.gz";
 
 async function handleFrontendBundle(request: Request, env: Env) {
   const auth = request.headers.get("Authorization") ?? "";
-  const isAdmin =
-    (env.T3_ADMIN && auth === "Bearer " + env.T3_ADMIN) ||
-    (env.T3_RELEASE && auth === "Bearer " + env.T3_RELEASE);
+  const isAdmin = env.T3_ADMIN && auth === "Bearer " + env.T3_ADMIN;
   const isMachine = env.T3_MACHINE && auth === "Bearer " + env.T3_MACHINE;
   if (request.method === "PUT") {
     if (!isAdmin) return new Response(null, { status: 401 });
@@ -810,7 +790,6 @@ export default {
     if (
       ![
         "/ws",
-        "/peer",
         "/machine",
         "/machine/feedback",
         "/api/auth/session",

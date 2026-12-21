@@ -199,7 +199,7 @@ export class FeedbackStore {
     const id = `${DateTime.toEpochMillis(now)}-${SecureRandom.uuidV4Unsafe().slice(0, 8)}`;
     const full: FeedbackReport = { id, created_at, ...report };
     const b = await this.board();
-    await b.post(
+    const posted = await b.post(
       {
         id,
         spec: JSON.stringify(full),
@@ -207,6 +207,7 @@ export class FeedbackStore {
       },
       { key: id },
     );
+    if (!posted.ok) throw new Error(`The Board rejected this report: ${posted.rejection.kind}`);
     return full;
   }
 
