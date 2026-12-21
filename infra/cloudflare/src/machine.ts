@@ -20,7 +20,18 @@ export type HandExecutor = {
 export type AttachedHands = {
   readonly attached: readonly { connection: string; hand: string }[];
   readonly remote: NonNullable<Contracts.RuntimeOptions["remote"]>;
+  readonly runtimeReplaced?: () => boolean;
+  readonly onRuntimeReplaced?: (listener: (name: string) => void) => () => void;
 };
+
+function catalogRuntimeId(frame: string): string | null {
+  try {
+    const parsed = JSON.parse(frame) as { runtime_id?: unknown };
+    return typeof parsed.runtime_id === "string" && parsed.runtime_id ? parsed.runtime_id : null;
+  } catch {
+    return null;
+  }
+}
 
 const maxFrameBytes = 4 * 1024 * 1024;
 const wire = { upgrade: "websocket", [Remote.wireHeader]: Remote.wireProtocol };
@@ -349,10 +360,20 @@ export async function connectHands(
 ): Promise<AttachedHands> {
   const executors = new Map<string, HandExecutor>(Object.entries(extras));
   const retryDelays = options?.retryDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS;
+  let replaced = false;
+  const replacedListeners = new Set<(name: string) => void>();
+  const markReplaced = (handName: string) => {
+    replaced = true;
+    for (const listener of replacedListeners) listener(handName);
+  };
   await Promise.all(
     names.map(async (name) => {
       const relay = relays.getByName(name);
-      const makeManaged = (first: Awaited<ReturnType<typeof dialBrain>>): HandExecutor => {
+      const makeManaged = (
+        first: Awaited<ReturnType<typeof dialBrain>>,
+        expectedRuntimeId?: string | null,
+      ): HandExecutor => {
+        const baseRuntimeId = expectedRuntimeId ?? catalogRuntimeId(first.catalog);
         const base = Remote.restore(first.socket, {
           catalog: first.catalog,
           frames: first.extra,
@@ -385,6 +406,14 @@ export async function connectHands(
                         next.socket.close(1000, "disposed");
                       } catch {}
                       return;
+                    }
+                    const nextRuntimeId = catalogRuntimeId(next.catalog);
+                    if (
+                      baseRuntimeId !== null &&
+                      nextRuntimeId !== null &&
+                      nextRuntimeId !== baseRuntimeId
+                    ) {
+                      markReplaced(name);
                     }
                     if (
                       base.rebind(
@@ -432,6 +461,7 @@ export async function connectHands(
       if (typeof relay.catalog === "function") {
         const catalog = await relay.catalog().catch(() => null);
         if (!catalog || Remote.toolsOnly(catalog)) return;
+        const cachedRuntimeId = catalogRuntimeId(catalog);
         let disposed = false;
         let failure: string | undefined;
         let liveExecutor: HandExecutor | undefined;
@@ -461,7 +491,15 @@ export async function connectHands(
               } catch {}
               throw new Contracts.RemoteRefusalError("hand disposed");
             }
-            const executor = makeManaged(first);
+            const dialedRuntimeId = catalogRuntimeId(first.catalog);
+            if (
+              cachedRuntimeId !== null &&
+              dialedRuntimeId !== null &&
+              dialedRuntimeId !== cachedRuntimeId
+            ) {
+              markReplaced(name);
+            }
+            const executor = makeManaged(first, cachedRuntimeId);
             liveExecutor = executor;
             if (parkedPoll) {
               const pending = parkedPoll;
@@ -565,6 +603,13 @@ export async function connectHands(
     .map((name) => ({ connection: name, hand: name }));
   return {
     attached,
+    runtimeReplaced: () => replaced,
+    onRuntimeReplaced(listener) {
+      replacedListeners.add(listener);
+      return () => {
+        replacedListeners.delete(listener);
+      };
+    },
     remote: {
       failed: () => Array.from(executors.values()).every((e) => Boolean(e.failure)),
       async execute(request, id) {

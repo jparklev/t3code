@@ -1126,6 +1126,129 @@ export class ProdProjectDO extends Project {
       0,
     );
 
+    // Part G: Hand runtime replacement mid-turn triggers a clean cooperative yield after the
+    // committed tool boundary so the next slice opens a fresh AgentRuntime bound to the new Hand.
+    const sidHand = Contracts.sessionUuid();
+    const reqHand = "req-hand-replaced";
+    let handModelCalls = 0;
+    const runHandSlice = async (replaceOnFirstTool) => {
+      let sawYield = false;
+      const marks = [];
+      let replaced = false;
+      const listeners = new Set();
+      let sliceCalls = 0;
+      const sse = (events) =>
+        new Response(events.map((e) => "data: " + JSON.stringify(e) + "\\n\\n").join(""), {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      const origF = globalThis.fetch;
+      globalThis.fetch = async () => {
+        handModelCalls++;
+        sliceCalls++;
+        if (handModelCalls === 1) {
+          const fc = {
+            type: "function_call",
+            id: "fc_hr_1",
+            call_id: "call_hr_1",
+            name: "step_tool",
+            arguments: "{}",
+            status: "completed",
+          };
+          return sse([
+            { type: "response.created", response: { id: "resp_hr_1" } },
+            { type: "response.output_item.done", output_index: 0, item: fc },
+            {
+              type: "response.completed",
+              response: {
+                id: "resp_hr_1",
+                status: "completed",
+                output: [fc],
+                usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+              },
+            },
+          ]);
+        }
+        const msg = {
+          type: "message",
+          id: "msg_hr_done",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: "HAND_RECOVERED", annotations: [] }],
+        };
+        return sse([
+          { type: "response.created", response: { id: "resp_hr_done" } },
+          { type: "response.output_item.done", output_index: 0, item: msg },
+          {
+            type: "response.completed",
+            response: {
+              id: "resp_hr_done",
+              status: "completed",
+              output: [msg],
+              usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+            },
+          },
+        ]);
+      };
+      try {
+        const text = await runAgent({
+          sql: realSql,
+          workspace: {
+            read: async () => null,
+            readBytes: async () => null,
+            write: async () => {},
+            writeBytes: async () => {},
+            remove: async () => {},
+            run: async () => ({ exit_code: 0, stdout: "", stderr: "" }),
+          },
+          session: sidHand,
+          requestId: reqHand,
+          prompt: "run on hand",
+          inference: { key: "test-key" },
+          selection: { instanceId: "codex", model: "gpt-5.4" },
+          progress: async () => {},
+          workspaceTools: "none",
+          subagents: false,
+          hands: {
+            attached: [],
+            runtimeReplaced: () => replaced,
+            onRuntimeReplaced(listener) {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
+            remote: {
+              failed: () => false,
+              execute: async () => null,
+              cancel: () => {},
+              dispose: async () => {},
+            },
+          },
+          onYield: () => {
+            sawYield = true;
+          },
+          onProgress: (m) => marks.push(...m),
+          delegation: {
+            tools: [{ name: "step_tool", description: "s", parameters: { type: "object", properties: {} } }],
+            host: {
+              call: async () => {
+                if (replaceOnFirstTool) {
+                  replaced = true;
+                  for (const fn of listeners) fn("lab-1");
+                  return { error: "the hand reconnected as a new runtime" };
+                }
+                return { ok: true };
+              },
+            },
+          },
+        });
+        return { text, sawYield, marks, sliceCalls };
+      } finally {
+        globalThis.fetch = origF;
+      }
+    };
+    const hr1 = await runHandSlice(true);
+    const hr2 = await runHandSlice(false);
+
     return {
       partA: { slicesRun, finalReply, maxFailure: partAMaxFailure },
       partB: { marksDuring401, failuresAfter401 },
@@ -1145,6 +1268,13 @@ export class ProdProjectDO extends Project {
         dedupeText: dd2.text,
         maxOccurrencesInS2,
         dedupeSteersAfter2,
+      },
+      partG: {
+        hr1Yielded: hr1.sawYield,
+        hr1Text: hr1.text,
+        hr1Marks: hr1.marks.length,
+        hr1SliceCalls: hr1.sliceCalls,
+        hr2Text: hr2.text,
       },
     };
   }
@@ -2060,6 +2190,13 @@ export default {
                   maxOccurrencesInS2: number;
                   dedupeSteersAfter2: string[];
                 };
+                partG: {
+                  hr1Yielded: boolean;
+                  hr1Text: string | null;
+                  hr1Marks: number;
+                  hr1SliceCalls: number;
+                  hr2Text: string | null;
+                };
               };
               stalled6: {
                 attempts: number;
@@ -2178,6 +2315,13 @@ export default {
             expect(recRes.wasm.partD.d1Text).toBe("WASM_DONE");
             expect(recRes.wasm.partD.d2Text).toBe("WASM_DONE");
             expect(recRes.wasm.partD.fetchCalledOnReopen).toBe(false);
+
+            // Regression: Hand runtime replacement triggers clean yield after tool boundary so next slice binds new Hand
+            expect(recRes.wasm.partG.hr1Yielded).toBe(true);
+            expect(recRes.wasm.partG.hr1Text).toBeNull();
+            expect(recRes.wasm.partG.hr1Marks).toBeGreaterThan(0);
+            expect(recRes.wasm.partG.hr1SliceCalls).toBe(1);
+            expect(recRes.wasm.partG.hr2Text).toBe("HAND_RECOVERED");
 
             // Regression 2: Stalled yield with zero progress stops at 6 failures (never retries forever)
             expect(recRes.stalled6.attempts).toBe(6);

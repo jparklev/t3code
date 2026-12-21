@@ -82,6 +82,8 @@ function transport(
       auth.signal && stop ? AbortSignal.any([auth.signal, stop]) : (auth.signal ?? stop);
     return {
       dispatch(request, signal) {
+        const merged = combineSignal(outer, signal);
+        merged.throwIfAborted();
         if (!request.endpoint.startsWith(prefix)) throw new Error("Unexpected model endpoint");
         return dispatch(
           {
@@ -89,7 +91,7 @@ function transport(
             headers: request.headers,
             body: request.body as Uint8Array,
           },
-          combineSignal(outer, signal),
+          merged,
         );
       },
     };
@@ -99,6 +101,8 @@ function transport(
       auth.signal && stop ? AbortSignal.any([auth.signal, stop]) : (auth.signal ?? stop);
     return {
       dispatch(request, signal) {
+        const merged = combineSignal(outer, signal);
+        merged.throwIfAborted();
         if (!request.endpoint.startsWith(geminiApi)) throw new Error("Unexpected model endpoint");
         const headers = new Headers(request.headers);
         headers.set("x-goog-api-key", auth.neon);
@@ -107,7 +111,7 @@ function transport(
           method: "POST",
           headers,
           body: request.body as NonNullable<RequestInit["body"]>,
-          signal: combineSignal(outer, signal),
+          signal: merged,
           redirect: "manual",
         });
       },
@@ -118,6 +122,8 @@ function transport(
       auth.signal && stop ? AbortSignal.any([auth.signal, stop]) : (auth.signal ?? stop);
     return {
       dispatch(request, signal) {
+        const merged = combineSignal(outer, signal);
+        merged.throwIfAborted();
         if (request.endpoint !== anthropic) throw new Error("Unexpected model endpoint");
         const headers = new Headers(request.headers);
         headers.set("x-api-key", auth.opus);
@@ -126,7 +132,7 @@ function transport(
           method: "POST",
           headers,
           body: request.body as NonNullable<RequestInit["body"]>,
-          signal: combineSignal(outer, signal),
+          signal: merged,
           redirect: "manual",
         });
       },
@@ -135,6 +141,8 @@ function transport(
   if ("key" in auth)
     return {
       dispatch(request, signal) {
+        const merged = combineSignal(stop, signal);
+        merged.throwIfAborted();
         if (request.endpoint !== api + "/responses")
           throw new Error("Unexpected inference endpoint");
         // oxlint-disable-next-line effecttsgo/global-fetch -- The SDK consumes a native streaming Response.
@@ -146,13 +154,15 @@ function transport(
             accept: "text/event-stream",
           },
           body: request.body as NonNullable<RequestInit["body"]>,
-          signal: combineSignal(stop, signal),
+          signal: merged,
           redirect: "manual",
         });
       },
     };
   return {
     dispatch(request, signal) {
+      const merged = combineSignal(stop, signal);
+      merged.throwIfAborted();
       if ("dispatch" in auth && auth.dispatch) {
         if (!request.endpoint.startsWith(codexApi)) throw new Error("Unexpected model endpoint");
         return auth.dispatch(
@@ -161,7 +171,7 @@ function transport(
             headers: request.headers,
             body: request.body as Uint8Array,
           },
-          combineSignal(stop, signal),
+          merged,
         );
       }
       throw new Error("Codex requires the model socket.");
@@ -315,6 +325,10 @@ export async function runAgent(input: {
   const stop = new AbortController();
   let cancelled = false;
   let yielded = false;
+  let handReplaced = Boolean(input.hands?.runtimeReplaced?.());
+  const unsubHandReplaced = input.hands?.onRuntimeReplaced?.(() => {
+    handReplaced = true;
+  });
   const onExternalAbort = () => {
     cancelled = true;
     stop.abort();
@@ -387,6 +401,12 @@ export async function runAgent(input: {
       if (type === "tool.result" && typeof payload?.call_id === "string" && payload.call_id) {
         mark = "tool:" + payload.call_id;
         hitSafeBoundary = true;
+        if (
+          typeof payload.output === "string" &&
+          payload.output.includes("reconnected as a new runtime")
+        ) {
+          handReplaced = true;
+        }
       } else if (type === "model.call.completed" && payload?.status === "completed") {
         for (const steerId of appliedSteerIds) readySteerIds.add(steerId);
         appliedSteerIds.clear();
@@ -416,8 +436,9 @@ export async function runAgent(input: {
     if (
       hitSafeBoundary &&
       !completedTurn &&
-      input.maxSliceMs &&
-      DateTime.toEpochMillis(DateTime.nowUnsafe()) - sliceStart >= input.maxSliceMs
+      ((handReplaced && Boolean(input.onYield)) ||
+        (input.maxSliceMs &&
+          DateTime.toEpochMillis(DateTime.nowUnsafe()) - sliceStart >= input.maxSliceMs))
     ) {
       triggerYield();
     }
@@ -632,8 +653,9 @@ export async function runAgent(input: {
     for (let first = true; !stop.signal.aborted; first = false) {
       if (!first) {
         if (
-          input.maxSliceMs &&
-          DateTime.toEpochMillis(DateTime.nowUnsafe()) - sliceStart >= input.maxSliceMs
+          (handReplaced && Boolean(input.onYield)) ||
+          (input.maxSliceMs &&
+            DateTime.toEpochMillis(DateTime.nowUnsafe()) - sliceStart >= input.maxSliceMs)
         ) {
           triggerYield();
           input.onYield?.();
@@ -714,6 +736,7 @@ export async function runAgent(input: {
   } finally {
     clearInterval(controlTimer);
     clearTimeout(yieldTimer);
+    unsubHandReplaced?.();
     input.signal?.removeEventListener("abort", onExternalAbort);
     await runtime.dispose().catch(() => {});
     // A cell can outlive the turn. The project must not finish while its children run.

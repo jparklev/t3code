@@ -370,4 +370,91 @@ describe("connectHands mid-turn reconnect", () => {
     expect(polled.frames).toEqual([replyFrame]);
     await runner2.remote.dispose();
   });
+
+  it("flags runtimeReplaced when a Hand reconnects with a new runtime_id on active or lazy paths", async () => {
+    const cat1 = JSON.stringify({
+      type: "catalog",
+      name: "lab-1",
+      runtime_id: "rt-1",
+      definitions: [],
+    });
+    const cat2 = JSON.stringify({
+      type: "catalog",
+      name: "lab-1",
+      runtime_id: "rt-2",
+      definitions: [],
+    });
+    let currentCatalog = cat1;
+    const sockets: MockWebSocket[] = [];
+    const relays = {
+      getByName: () => ({
+        async catalog() {
+          return currentCatalog;
+        },
+        async fetch() {
+          const enc = new Remote.WireEncoder();
+          const frame = currentCatalog;
+          const sock = new MockWebSocket(() => sock.emitBinary(enc.encodeOne(frame)));
+          sockets.push(sock);
+          return { webSocket: sock };
+        },
+        async probe() {
+          return true;
+        },
+      }),
+    } as unknown as DurableObjectNamespace<HandRelay>;
+
+    // Active path: same runtime_id reconnect does NOT flag replacement; new runtime_id DOES.
+    const replacedActive: string[] = [];
+    const active = await connectHands(relays, ["lab-1"], {}, { retryDelaysMs: [1] });
+    active.onRuntimeReplaced?.((name) => replacedActive.push(name));
+    await active.remote.execute(
+      {
+        op: "remote_send",
+        connection: "lab-1",
+        frames: ['{"type":"request","id":1}'],
+        refused: [],
+      } as never,
+      1,
+    );
+    expect(active.runtimeReplaced?.()).toBe(false);
+
+    // Drop and reconnect with the SAME runtime_id -> delivers cat1, NOT replaced.
+    const samePoll = active.remote.execute({ op: "remote_poll", connection: "lab-1" } as never, 2);
+    sockets[0]!.close();
+    expect(await samePoll).toEqual({ frames: [cat1] });
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+    expect(active.runtimeReplaced?.()).toBe(false);
+    expect(replacedActive).toEqual([]);
+
+    // Drop and reconnect with a NEW runtime_id -> flagged replaced, and delivers new catalog frame.
+    const poll = active.remote.execute({ op: "remote_poll", connection: "lab-1" } as never, 3);
+    currentCatalog = cat2;
+    sockets.at(-1)!.close();
+    const polled = (await poll) as { frames?: string[] };
+    expect(polled.frames).toEqual([cat2]);
+    expect(active.runtimeReplaced?.()).toBe(true);
+    expect(replacedActive).toEqual(["lab-1"]);
+    await active.remote.dispose();
+
+    // Lazy path: Hand restarts between initial catalog read and first remote_send.
+    currentCatalog = cat1;
+    const replacedLazy: string[] = [];
+    const lazy = await connectHands(relays, ["lab-1"], {}, { retryDelaysMs: [1] });
+    lazy.onRuntimeReplaced?.((name) => replacedLazy.push(name));
+    expect(lazy.runtimeReplaced?.()).toBe(false);
+    currentCatalog = cat2;
+    await lazy.remote.execute(
+      {
+        op: "remote_send",
+        connection: "lab-1",
+        frames: ['{"type":"request","id":1}'],
+        refused: [],
+      } as never,
+      1,
+    );
+    expect(lazy.runtimeReplaced?.()).toBe(true);
+    expect(replacedLazy).toEqual(["lab-1"]);
+    await lazy.remote.dispose();
+  });
 });
