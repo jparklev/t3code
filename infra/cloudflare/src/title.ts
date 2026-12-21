@@ -145,7 +145,7 @@ export async function generateThreadTitle(env: Env, message: string): Promise<st
   if (!("connect" in auth || "port" in auth)) return null;
   try {
     const response = (await ("connect" in auth
-      ? auth.connect()
+      ? auth.connect([["OpenAI-Beta", "responses_websockets=2026-02-06"]])
       : // oxlint-disable-next-line effecttsgo/global-fetch -- Workers exposes the upgraded socket on the native Response.
         fetch("http://127.0.0.1:" + auth.port, {
           headers: { upgrade: "websocket", authorization: "Bearer " + auth.token },

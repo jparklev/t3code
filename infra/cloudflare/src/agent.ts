@@ -24,7 +24,7 @@ export type PlanDispatch = (
 export type Inference =
   | {
       loader: LoaderCells.Env["LOADER"];
-      connect: () => Promise<Response>;
+      connect: (headers: [string, string][]) => Promise<Response>;
       dispatch?: PlanDispatch;
     }
   | { key: string }
@@ -178,14 +178,18 @@ function transport(
     },
     socket: {
       async admit() {},
-      async open(_, signal) {
+      async open(request, signal) {
         const merged = combineSignal(stop, signal);
         merged.throwIfAborted();
         const response = (await ("connect" in auth
-          ? auth.connect()
+          ? auth.connect(request.headers)
           : // oxlint-disable-next-line effecttsgo/global-fetch -- Workers exposes the upgraded socket on the native Response.
             fetch("http://127.0.0.1:" + auth.port, {
-              headers: { upgrade: "websocket", authorization: "Bearer " + auth.token },
+              headers: [
+                ...request.headers,
+                ["upgrade", "websocket"],
+                ["authorization", "Bearer " + auth.token],
+              ],
               signal: merged,
               redirect: "manual",
             }))) as Response & { webSocket?: Contracts.MessageSocket & { accept(): void } };

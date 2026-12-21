@@ -36,7 +36,7 @@ const account = "owner";
 // Only this fixed vault and the Codex socket are accessible to the runtime.
 export function codexSocket(env: Hosted) {
   const binding = gateway(env);
-  return () =>
+  return (headers: [string, string][]) =>
     binding.fetch(
       new Request("https://egress.internal/socket", {
         headers: {
@@ -44,7 +44,8 @@ export function codexSocket(env: Hosted) {
           "x-nanocode-socket": JSON.stringify({
             provider: "codex",
             authority: { account_id: account },
-            headers: [["OpenAI-Beta", "responses_websockets=2026-02-06"]],
+            // They name the session, which leads back to the machine that holds its prompt cache.
+            headers,
           }),
         },
       }),

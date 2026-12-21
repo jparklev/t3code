@@ -3297,6 +3297,7 @@ it.live(
         status: "completed",
         content: [{ type: "output_text", text: "Published.", annotations: [] }],
       };
+      const cacheRoutes: unknown[][] = [];
       const relay = yield* Effect.acquireRelease(
         Effect.promise(
           () =>
@@ -3305,8 +3306,14 @@ it.live(
                 { host: "127.0.0.1", port: 0 },
                 () => resolve(server),
               );
-              server.on("connection", (socket: WebSocket) =>
+              server.on("connection", (socket: WebSocket, request: { headers: object }) =>
                 socket.on("message", (raw: WebSocket.RawData) => {
+                  const key = JSON.parse(raw.toString()).prompt_cache_key;
+                  if (key)
+                    cacheRoutes.push([
+                      (request.headers as Record<string, unknown>)["session-id"],
+                      key,
+                    ]);
                   const item = raw.toString().includes("call_publish") ? done : publish;
                   for (const event of [
                     { type: "response.created", response: { id: item.id } },
@@ -3354,6 +3361,8 @@ it.live(
         },
       });
       NodeAssert.equal(yield* answer(client, threadId, 1), "Published.");
+      // Without this header the model service can't find the session's prompt cache.
+      NodeAssert.ok(cacheRoutes.length && cacheRoutes.every(([route, key]) => route === key));
       const { artifacts = [] } = yield* client["cloudProject.resources"]({ projectId });
       const { artifactId } = artifacts.find((a) => a.title === "Fleet")!;
       const query = (name: string) =>
