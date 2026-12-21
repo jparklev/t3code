@@ -750,7 +750,7 @@ it.live(
         providers.map((p) => [p.instanceId, p.models[0]?.slug]),
         [
           ["codex", "gpt-6.3-astra"],
-          ["claudeAgent", "claude-opus-5-5"],
+          ["claudeAgent", "claude-opus-5-6"],
         ],
       );
       NodeAssert.ok(
@@ -760,7 +760,7 @@ it.live(
       for (const modelSelection of [
         {
           instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           options: [{ id: "effort", value: "high" }],
         },
         {

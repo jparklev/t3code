@@ -4,6 +4,15 @@ import type { ModelSelection, ServerProviderModel } from "@t3tools/contracts";
 import { cloud } from "./targets.ts";
 
 const catalog = (harness: string) => nanocode.harnesses.find((h) => h.id === harness)!.models;
+const builtInClaude = catalog("claude");
+const builtInClaudeIds = new Set(builtInClaude.map((entry) => entry.id));
+const claudeTemplate = builtInClaude[0]!;
+const extraClaude = [
+  { id: "claude-opus-5-6", name: "Claude Opus 5.6", priority: true },
+  { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", priority: false },
+]
+  .filter((entry) => !builtInClaudeIds.has(entry.id))
+  .map((entry) => ({ ...claudeTemplate, ...entry }));
 
 // T3 provider instances, with each default model first.
 const providers: Record<
@@ -21,7 +30,7 @@ const providers: Record<
   [cloud.modelSelection.instanceId]: {
     displayName: "Nanocode · Claude",
     option: "effort",
-    catalog: catalog("claude"),
+    catalog: [...extraClaude, ...builtInClaude],
   },
   antigravity: {
     displayName: "Nanocode · Antigravity",
@@ -29,6 +38,9 @@ const providers: Record<
     catalog: catalog("antigravity"),
   },
 };
+
+export const claudeMaxTokens = (model: string): number | undefined =>
+  builtInClaudeIds.has(model) ? undefined : 128_000;
 
 export const provider = (instance: string) => {
   const { displayName, option, catalog } = providers[instance]!;

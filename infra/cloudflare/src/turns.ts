@@ -648,8 +648,11 @@ const make = Effect.fn("Turns.make")(function* (
   const cloudTargetFor = (model: string) =>
     model === cloudCodex.modelSelection.model && instances.includes("codex")
       ? cloudCodex
-      : model === cloud.modelSelection.model && instances.includes(cloud.modelSelection.instanceId)
-        ? cloud
+      : (model === cloud.modelSelection.model ||
+            model === "claude-sonnet-5-6" ||
+            model === "claude-opus-5-5") &&
+          instances.includes(cloud.modelSelection.instanceId)
+        ? { ...cloud, modelSelection: { ...cloud.modelSelection, model } }
         : model === cloudNeon.modelSelection.model && instances.includes("antigravity")
           ? cloudNeon
           : undefined;

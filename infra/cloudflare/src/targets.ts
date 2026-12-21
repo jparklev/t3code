@@ -16,6 +16,8 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 
 export const modelIds = [
   "gpt-6.3-astra",
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
   "claude-opus-5-5",
   "gemini-4-neon",
   "gemini-4-neon-high",
@@ -41,7 +43,7 @@ export const cloud: Target = {
   environmentId: EnvironmentId.make("cloudflare"),
   label: "Cloudflare · Nanocode",
   driver: ProviderDriverKind.make("claudeAgent"),
-  modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" },
+  modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-6" },
   projectFiles: true,
 };
 export const cloudNeon: Target = {

@@ -61,7 +61,7 @@ describe("climb helpers", () => {
         unit: "cycles",
         workers: 3,
         maxLegs: 9,
-        models: ["claude-opus-5-5", "gpt-6.3-astra", "gemini-4-neon"],
+        models: ["claude-opus-5-6", "gpt-6.3-astra", "gemini-4-neon"],
       },
       ["codex", "claudeAgent", "antigravity"],
       fallback,
