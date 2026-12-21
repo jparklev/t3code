@@ -42,7 +42,11 @@ pnpm run pair https://YOUR-WORKER.workers.dev --codex
 pnpm run pair https://YOUR-WORKER.workers.dev
 ```
 
-For routine updates, `deploy:hosted` replaces only the main Worker. Use
+For routine updates, `deploy:hosted` replaces only the main Worker. It is safe
+while turns run: a running turn keeps its code until it ends, for up to a day,
+and so do the commands it started. The app reconnects within seconds to the new
+code. Old and new code call each other during that day, so keep the methods they
+share compatible. Use
 `deploy:subscription` for changes to the vault or relay and `deploy:build` for
 the container image. Both container builds require Docker.
 

@@ -1080,7 +1080,8 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         }
       },
     };
-    const host = this.env.ENVIRONMENT.getByName("default");
+    // A handle to a restarted object stays broken, so ask for a new one each time.
+    const host = () => this.env.ENVIRONMENT.getByName("default");
     const auth = inference(this.env)[job.selection.instanceId];
     if (!auth) return { ok: false, text: "Missing inference credentials." };
     const needTargets =
@@ -1168,7 +1169,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     // Stage 1: fetch base revision, home, targets, connectors, and online Hands in 2 parallel RPCs.
     const [base, bootJson, cloudHand] = await Promise.all([
       project.begin(job.requestId, job.threadId, gen),
-      host.turnBootstrap(projectId, needTargets, needConnectors),
+      host().turnBootstrap(projectId, needTargets, needConnectors),
       cloudHandPromise,
     ]);
     const { home, targets, remote, onlineHands } = JSON.parse(bootJson) as {
@@ -1222,7 +1223,8 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       [resolvedDoc, computeHint].filter(Boolean).join("\n\n") || undefined;
     const progress = async (update: Progress) => {
       reached(update.type === "ready" ? "model asked" : "first output");
-      await host.progress(job.threadId, job.requestId, update);
+      const send = () => host().progress(job.threadId, job.requestId, update);
+      await send().catch(send);
     };
     const native =
       this.env.T3_ADMIN || this.env.CLOUD_TEST ? execution(this.env, projectId) : undefined;
@@ -1268,7 +1270,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         }
         if (name === feedbackTool.name) {
           const parsed = parseFeedbackInput(input);
-          const report = await host.submitFeedback({
+          const report = await host().submitFeedback({
             ...parsed,
             host: "t3-nanocode",
             provider: job.selection.instanceId,
@@ -1279,7 +1281,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           return { ok: true, id: report.id, kind: report.kind };
         }
         if (name === fleetBoardTool.name) {
-          return host.fleetBoard(input, job.threadId);
+          return host().fleetBoard(input, job.threadId);
         }
         const subagentAllowed =
           subagentReadOnly.has(name) ||
@@ -1287,13 +1289,13 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
             ["list", "read"].includes(String((input as { action?: unknown } | null)?.action)));
         if (context.subagent && !subagentAllowed) return { error: "Root tools only." };
         if (name === watchSetTool.name) {
-          return host.watch(job.threadId, job.requestId, input);
+          return host().watch(job.threadId, job.requestId, input);
         }
-        if (name === machineClaimTool.name) return host.claimMachine(input, job.threadId);
+        if (name === machineClaimTool.name) return host().claimMachine(input, job.threadId);
         if (native?.tools.some((t) => t.name === name)) return native.call(name);
         if (name === delegate?.tool.name) return delegate.host.call(name, input, signal, context);
         if (conversations.some((t) => t.name === name))
-          return host.conversation(job.threadId, job.requestId, name, input);
+          return host().conversation(job.threadId, job.requestId, name, input);
         if (name === "project_history") return project.listHistory(job.requestId, gen);
         if (name === "project_memory") return project.memory(job.requestId, input, gen);
         if (name === PUBLISH_ARTIFACT_TOOL_NAME) {
@@ -1324,7 +1326,8 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
             },
           });
         }
-        if (remote.some((t) => t.name === name)) return host.callConnector(projectId, name, input);
+        if (remote.some((t) => t.name === name))
+          return host().callConnector(projectId, name, input);
         return { error: "Unknown tool." };
       },
     };

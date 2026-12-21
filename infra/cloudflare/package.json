@@ -16,7 +16,7 @@
     "deploy:python": "node stage-python.mjs && wrangler deploy -c wrangler.python.jsonc",
     "deploy:subscription": "wrangler deploy -c wrangler.subscription.jsonc --secrets-file \"$HOME/.config/t3-cloudflare/subscription.json\"",
     "deploy:build": "wrangler deploy -c wrangler.build.jsonc",
-    "deploy:hosted": "node schema.ts && wrangler deploy -e hosted --secrets-file \"$HOME/.config/t3-cloudflare/admin.json\"",
+    "deploy:hosted": "node schema.ts && wrangler deploy -e hosted --secrets-file \"$HOME/.config/t3-cloudflare/admin.json\" && node reload.mjs",
     "pair": "node pair.mjs",
     "sync:home": "node sync-home.mjs",
     "history": "node history.mjs",

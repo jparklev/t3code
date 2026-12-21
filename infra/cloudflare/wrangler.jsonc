@@ -38,10 +38,12 @@
       ],
       "limits": { "cpu_ms": 300000 },
       "worker_loaders": [{ "binding": "LOADER" }],
+      "version_metadata": { "binding": "VERSION" },
       "workers_dev": true,
       "preview_urls": false,
       "durable_objects": {
-        "code_update_strategy": { "mode": "immediate" },
+        // Running turns and their commands keep their code until they finish. reload.mjs moves the rest.
+        "code_update_strategy": { "mode": "deferred", "max_delay": 86400 },
         "bindings": [
           { "name": "ENVIRONMENT", "class_name": "Environment" },
           { "name": "PROJECT", "class_name": "Project" },

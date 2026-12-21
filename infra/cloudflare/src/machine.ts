@@ -1,8 +1,4 @@
-import type {
-  DurableObjectNamespace,
-  DurableObjectStorage,
-  Request as WorkerRequest,
-} from "@cloudflare/workers-types";
+import type { DurableObjectNamespace, DurableObjectStorage } from "@cloudflare/workers-types";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { AgentRuntime, Contracts, Remote } from "nanocode-ts";
@@ -43,6 +39,12 @@ const NO_SQL: Contracts.SqlHost = {
   },
 };
 
+export const attachHand = (
+  relays: DurableObjectNamespace<HandRelay>,
+  name: string,
+  probe: boolean,
+) => relays.getByName(name).fetch(relayUrl("hand", probe), { headers: wire });
+
 // Registry of named Nanocode Hands backed by per-machine HandRelay Durable Objects.
 export class Machines {
   private readonly storage: DurableObjectStorage;
@@ -57,15 +59,10 @@ export class Machines {
     return Array.from(this.storage.kv.list({ prefix: "machine:" }), ([key]) => key.slice(8));
   }
 
-  async attach(request: WorkerRequest) {
-    const params = new URL(request.url).searchParams;
-    const name = params.get("name") ?? "";
-    if (["auto", "cloudflare"].includes(name) || !/^[\w.-]{1,64}$/.test(name))
-      return new Response(null, { status: 400 });
+  add(name: string) {
+    if (["auto", "cloudflare"].includes(name) || !/^[\w.-]{1,64}$/.test(name)) return false;
     this.storage.kv.put("machine:" + name, true);
-    return this.relays
-      .getByName(name)
-      .fetch(relayUrl("hand", params.get("probe") === "1"), { headers: wire });
+    return true;
   }
 
   async forget(name: string) {

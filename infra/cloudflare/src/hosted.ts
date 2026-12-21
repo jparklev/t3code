@@ -24,6 +24,7 @@ const permissions = authScopeResponse([
 
 export interface Hosted extends LoaderEnv {
   PLANS: DurableObjectNamespace;
+  VERSION?: { id: string };
   RELAY: Parameters<typeof relay>[0];
   T3_ADMIN: string;
 }
@@ -149,6 +150,7 @@ export async function hosted(
   if (admin && path === "/admin/status") {
     const status = await plans(env, account).status();
     return ok({
+      version: env.VERSION?.id,
       machines,
       codex: status.codex.state === "authenticated",
       antigravity: status.antigravity.state === "authenticated",

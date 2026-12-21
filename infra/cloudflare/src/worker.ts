@@ -9,7 +9,7 @@ import { cloud, cloudCodex, cloudNeon, type Delegation, type Target } from "./ta
 import { FeedbackStore, parseFeedbackInput, type FeedbackReport } from "./feedback.ts";
 import { readRpcBytes } from "./rpcStream.ts";
 
-import { Machines } from "./machine.ts";
+import { attachHand, Machines } from "./machine.ts";
 import { DurableObject } from "cloudflare:workers";
 import { HandRelay } from "./relay.ts";
 import {
@@ -392,6 +392,9 @@ export class Environment extends DurableObject<Env> {
     );
   }
 
+  addMachine(name: string) {
+    return this.machine.add(name);
+  }
   override fetch(request: Request) {
     return this.handle(request) as unknown as Promise<import("@cloudflare/workers-types").Response>;
   }
@@ -450,14 +453,6 @@ export class Environment extends DurableObject<Env> {
             ).read("/workspace/" + relativePath, true),
           ),
       );
-    }
-    if (path === "/machine") {
-      const authHeader = request.headers.get("Authorization");
-      const expected = this.env.T3_ADMIN ? this.env.T3_MACHINE : this.env.T3_TOKEN;
-      if (!(await bearerMatches(authHeader, expected))) return new Response(null, { status: 401 });
-      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
-        return new Response(null, { status: 426 });
-      return this.machine.attach(request);
     }
     if (["/machine/feedback", "/machine/fleet"].includes(path) && request.method === "POST") {
       const authHeader = request.headers.get("Authorization");
@@ -564,6 +559,11 @@ export class Environment extends DurableObject<Env> {
           return new Response(null, { status: 401 });
         const removed = await this.machine.forget(machineMatch[1]!);
         return Response.json({ ok: true, removed }, { headers: { "Cache-Control": "no-store" } });
+      }
+      if (path === "/admin/reload" && request.method === "POST") {
+        if (request.headers.get("Authorization") !== "Bearer " + this.env.T3_ADMIN)
+          return new Response(null, { status: 401 });
+        this.ctx.abort("reload");
       }
       const response = await hosted(
         request,
@@ -767,6 +767,19 @@ export default {
     // The stock web client sends trace batches even with tracing disabled. Discard locally.
     if (path === "/api/observability/v1/traces" && request.method === "POST")
       return new Response(null, { status: 204 });
+    if (path === "/machine") {
+      const expected = env.T3_ADMIN ? env.T3_MACHINE : env.T3_TOKEN;
+      if (!(await bearerMatches(request.headers.get("Authorization"), expected)))
+        return new Response(null, { status: 401 });
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+        return new Response(null, { status: 426 });
+      // Straight to its relay, so a restart of the environment leaves Hands and commands alone.
+      const query = new URL(request.url).searchParams;
+      const name = query.get("name") ?? "";
+      if (!(await env.ENVIRONMENT.getByName("default").addMachine(name)))
+        return new Response(null, { status: 400 });
+      return attachHand(env.HANDS, name, query.get("probe") === "1");
+    }
     if (path === "/machine/frontend" && env.T3_ADMIN) return handleFrontendBundle(request, env);
     if (env.T3_ADMIN) {
       const cors = {
@@ -788,7 +801,6 @@ export default {
     if (
       ![
         "/ws",
-        "/machine",
         "/machine/feedback",
         "/machine/fleet",
         "/api/auth/session",
