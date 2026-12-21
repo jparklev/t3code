@@ -20,6 +20,17 @@ type TextRow = Extract<Row, { text: string }>;
 type SubagentRow = Extract<Row, { type: "subagent" }>;
 
 const limit = 16000;
+const maxSingleRowBytes = 16 * 1024 * 1024;
+const maxClippedTextChars = 4 * 1024 * 1024;
+const encoder = new TextEncoder();
+const defaultMaxBatchBytes = 2 * 1024 * 1024;
+
+function boundRow(row: Row): [Row, number] {
+  const size = encoder.encode(JSON.stringify(row)).length;
+  if (size <= maxSingleRowBytes || !("text" in row)) return [row, size];
+  const clipped: Row = { ...row, text: row.text.slice(-maxClippedTextChars) };
+  return [clipped, encoder.encode(JSON.stringify(clipped)).length];
+}
 
 function handOf(args: unknown): string | undefined {
   if (!args || typeof args !== "object") return undefined;
@@ -71,7 +82,11 @@ function toolRow(cell: Tool.Cell, args: unknown): Row {
 
 // Nanocode reuses sequence numbers and gets new message IDs when it recovers a turn.
 // Positions within a model call and tool call IDs stay the same, so T3 updates the same rows.
-export function timeline(requestId: string, send: (rows: Row[]) => Promise<void>) {
+export function timeline(
+  requestId: string,
+  send: (rows: Row[]) => Promise<void>,
+  maxBatchBytes = defaultMaxBatchBytes,
+) {
   const tools = new Map<unknown, { cell: Tool.Cell; args: unknown }>();
   const subagents = new Map<number, SubagentRow>();
   const messages = new Map<unknown, TextRow>();
@@ -90,11 +105,25 @@ export function timeline(requestId: string, send: (rows: Row[]) => Promise<void>
       const batch = dirty;
       dirty = new Map();
       lastSent = DateTime.toEpochMillis(DateTime.nowUnsafe());
-      try {
-        await send([...batch.values()]);
-      } catch {
-        dirty = new Map([...batch, ...dirty]);
-        return;
+      const entries = [...batch.entries()];
+      let idx = 0;
+      while (idx < entries.length) {
+        const chunk: [string, Row][] = [];
+        let bytes = 0;
+        while (idx < entries.length) {
+          const entry = entries[idx]!;
+          const [bounded, size] = boundRow(entry[1]);
+          if (chunk.length && bytes + size > maxBatchBytes) break;
+          chunk.push([entry[0], bounded]);
+          bytes += size;
+          idx++;
+        }
+        try {
+          await send(chunk.map(([, row]) => row));
+        } catch {
+          dirty = new Map([...chunk, ...entries.slice(idx), ...dirty]);
+          return;
+        }
       }
     }
   };

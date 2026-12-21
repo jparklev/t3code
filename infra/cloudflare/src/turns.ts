@@ -920,6 +920,7 @@ const make = Effect.fn("Turns.make")(function* (
     });
     if (target) {
       storage.kv.delete("dispatched:" + target.id);
+      storage.kv.delete("launchSeq:" + target.id);
       for (const [key] of storage.kv.list({ prefix: "outgoing:" + target.id + ":" }))
         storage.kv.delete(key);
       yield* Effect.promise(() =>
@@ -1212,11 +1213,19 @@ const make = Effect.fn("Turns.make")(function* (
           "\nCurrent message:\n" +
           prompt;
     }
+    const seqKey = "launchSeq:" + runId;
+    let launchSeq = storage.kv.get<number>(seqKey);
+    if (launchSeq === undefined) {
+      launchSeq = (storage.kv.get<number>("threadLaunchSeq:" + threadId) ?? 0) + 1;
+      storage.kv.put("threadLaunchSeq:" + threadId, launchSeq);
+      storage.kv.put(seqKey, launchSeq);
+    }
     launching.add(runId);
     return {
       projectId: thread.projectId,
       threadId,
       requestId: runId,
+      launchSeq,
       session: session.id,
       prompt,
       ...(message.attachments.length ? { attachments: message.attachments } : {}),
@@ -1341,6 +1350,7 @@ const make = Effect.fn("Turns.make")(function* (
             Effect.andThen(
               Effect.sync(() => {
                 storage.kv.delete("dispatched:" + runId);
+                storage.kv.delete("launchSeq:" + runId);
                 for (const [key] of storage.kv.list({ prefix: "outgoing:" + runId + ":" }))
                   storage.kv.delete(key);
                 if (message?.scheduledTaskId)

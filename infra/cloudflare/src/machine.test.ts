@@ -307,4 +307,67 @@ describe("connectHands mid-turn reconnect", () => {
     await workerA.remote.dispose();
     await workerC.remote.dispose();
   });
+
+  it("reports uncertain external command outcome as missing across runner replacement and executes subsequent calls", async () => {
+    const catalog = JSON.stringify({
+      type: "catalog",
+      name: "lab-1",
+      runtime_id: "rt-1",
+      definitions: [],
+    });
+    const sockets: { sock: MockWebSocket; enc: Remote.WireEncoder }[] = [];
+
+    const relays = {
+      getByName: () => ({
+        async catalog() {
+          return catalog;
+        },
+        async fetch() {
+          const enc = new Remote.WireEncoder();
+          const sock = new MockWebSocket(() => sock.emitBinary(enc.encodeOne(catalog)));
+          sockets.push({ sock, enc });
+          return { webSocket: sock };
+        },
+        async probe() {
+          return true;
+        },
+      }),
+    } as unknown as DurableObjectNamespace<HandRelay>;
+
+    // Runner 1 starts an external command and disappears before receiving any reply.
+    const runner1 = await connectHands(relays, ["lab-1"], {}, { retryDelaysMs: [1] });
+    await runner1.remote.execute(
+      {
+        op: "remote_send",
+        connection: "lab-1",
+        frames: [JSON.stringify({ type: "call", id: "in-flight-1" })],
+        refused: [],
+      } as never,
+      1,
+    );
+    await runner1.remote.dispose();
+
+    // Replacement Runner 2 probes recovery -> honest "missing" outcome, then runs a new command cleanly.
+    const runner2 = await connectHands(relays, ["lab-1"], {}, { retryDelaysMs: [1] });
+    const recovered = await runner2.remote.execute(
+      { op: "remote_recover", connection: "lab-1", call_id: "in-flight-1" } as never,
+      1,
+    );
+    expect(recovered).toEqual({ status: "missing" });
+
+    const nextCall = JSON.stringify({ type: "call", id: "after-replace-2" });
+    await runner2.remote.execute(
+      { op: "remote_send", connection: "lab-1", frames: [nextCall], refused: [] } as never,
+      2,
+    );
+    const active = sockets.at(-1)!;
+    const replyFrame = JSON.stringify({ type: "result", id: "after-replace-2", ok: true });
+    active.sock.emitBinary(active.enc.encodeOne(replyFrame));
+    const polled = (await runner2.remote.execute(
+      { op: "remote_poll", connection: "lab-1" } as never,
+      3,
+    )) as { frames?: string[] };
+    expect(polled.frames).toEqual([replyFrame]);
+    await runner2.remote.dispose();
+  });
 });

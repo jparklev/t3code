@@ -8,6 +8,7 @@ import { Peers } from "./peers.ts";
 import { readHome } from "./instructions.ts";
 import { cloud, cloudCodex, cloudNeon, type Delegation, type Target } from "./peerRpc.ts";
 import { FeedbackStore, parseFeedbackInput, type FeedbackReport } from "./feedback.ts";
+import { readRpcBytes } from "./rpcStream.ts";
 import type { Edit } from "./proposal.ts";
 import { Releases } from "./releases.ts";
 
@@ -504,9 +505,10 @@ export class Environment extends DurableObject<Env> {
         this.env.REVISIONS,
         getAssetSigningSecret(this.storage),
         async (projectId, relativePath) =>
-          (await openProject(this.storage, this.env, projectId)).read(
-            "/workspace/" + relativePath,
-            true,
+          readRpcBytes(
+            await (
+              await openProject(this.storage, this.env, projectId)
+            ).read("/workspace/" + relativePath, true),
           ),
       );
     }

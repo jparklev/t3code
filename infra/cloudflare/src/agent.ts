@@ -1,12 +1,13 @@
 import * as NodeBuffer from "node:buffer";
 import type { ModelSelection } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import type { Progress } from "./project.ts";
 import { timeline } from "./timeline.ts";
 import { modelName, reasoning } from "./models.ts";
 import type { AttachedHands } from "./machine.ts";
 import * as Effect from "effect/Effect";
 import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
-import { AgentRuntime, HostCells, type Contracts } from "nanocode-ts";
+import { AgentRuntime, Contracts, HostCells } from "nanocode-ts";
 import nanocode from "nanocode-ts/nanocode_wasm.wasm";
 
 const anthropic = "https://api.anthropic.com/v1/messages";
@@ -249,6 +250,15 @@ function cellDelegation(host: ToolHost) {
   };
 }
 
+const terminalTag = Symbol.for("t3.terminalTurnError");
+function terminalTurnError(message: string) {
+  return Object.assign(new Error(message), { [terminalTag]: true as const });
+}
+export function isTerminalTurnError(error: unknown): error is Error {
+  if (error instanceof Contracts.HostFailureError && error.permanent) return true;
+  return error instanceof Error && terminalTag in error;
+}
+
 export type TurnControl = {
   cancelled: boolean;
   steers: { id: string; text: string }[];
@@ -268,8 +278,12 @@ export async function runAgent(input: {
   projectInstructions?: string | undefined;
   hands?: AttachedHands | undefined;
   pollControl?: () => Promise<TurnControl>;
+  ackSteer?: ((id: string) => Promise<void>) | undefined;
   signal?: AbortSignal | undefined;
   onRetry?: ((reason: string) => void) | undefined;
+  onProgress?: ((marks: string[]) => void) | undefined;
+  onYield?: (() => void) | undefined;
+  maxSliceMs?: number | undefined;
   workspaceTools?: Contracts.WorkspaceTools | undefined;
   subagents?: boolean | undefined;
 }) {
@@ -299,35 +313,172 @@ export async function runAgent(input: {
     }),
   );
   const stop = new AbortController();
-  const onExternalAbort = () => stop.abort();
+  let cancelled = false;
+  let yielded = false;
+  const onExternalAbort = () => {
+    cancelled = true;
+    stop.abort();
+  };
   if (input.signal) {
-    if (input.signal.aborted) stop.abort();
-    else input.signal.addEventListener("abort", onExternalAbort, { once: true });
+    if (input.signal.aborted) {
+      cancelled = true;
+      stop.abort();
+    } else {
+      input.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
   }
-  const runtime = await AgentRuntime.instantiate(nanocode, input.sql, {
-    live: publish,
-    published: publish,
-  });
   let lastNote = "";
   const note = (text: string) => {
     if (text) lastNote = text;
   };
+  const sliceStart = DateTime.toEpochMillis(DateTime.nowUnsafe());
+  const pendingMarks: string[] = [];
+  const sentMarks = new Set<string>();
+  const appliedSteerIds = new Set<string>();
+  const readySteerIds = new Set<string>();
+  const flushProgress = () => {
+    if (!input.onProgress || !pendingMarks.length) return;
+    const batch = pendingMarks.splice(0, pendingMarks.length);
+    input.onProgress(batch);
+  };
+  const flushCommittedSteers = async () => {
+    if (!input.ackSteer || !readySteerIds.size) return;
+    const ids = [...readySteerIds];
+    readySteerIds.clear();
+    for (const id of ids) await input.ackSteer(id).catch(() => {});
+  };
+  const triggerYield = () => {
+    if (yielded || cancelled || stop.signal.aborted) return;
+    yielded = true;
+    stop.abort();
+  };
+  const onPublished = (events: Contracts.LoggedEvent[]) => {
+    publish(events);
+    let hitSafeBoundary = false;
+    let completedTurn = false;
+    for (const logged of events) {
+      if (logged.request_id && logged.request_id !== input.requestId) continue;
+      const raw = (
+        logged.event as { event?: { type?: string; payload?: Record<string, unknown> } } | null
+      )?.event;
+      const type = raw?.type;
+      const payload = raw?.payload;
+      if (type === "run.steered") {
+        const steerId = typeof payload?.message_id === "string" ? payload.message_id : "";
+        if (steerId) appliedSteerIds.add(steerId);
+        continue;
+      }
+      if (
+        type === "model.attempt.failed" ||
+        type === "model.call.failed" ||
+        type === "run.failed"
+      ) {
+        const msg =
+          typeof payload?.error === "string"
+            ? payload.error
+            : typeof payload?.message === "string"
+              ? payload.message
+              : "";
+        if (msg) note(`${type}: ${msg.slice(0, 200)}`);
+        continue;
+      }
+      // Allowlist only genuinely completed durable work whose identity survives runtime replacement.
+      let mark = "";
+      if (type === "tool.result" && typeof payload?.call_id === "string" && payload.call_id) {
+        mark = "tool:" + payload.call_id;
+        hitSafeBoundary = true;
+      } else if (type === "model.call.completed" && payload?.status === "completed") {
+        for (const steerId of appliedSteerIds) readySteerIds.add(steerId);
+        appliedSteerIds.clear();
+        const respId = typeof payload.response_id === "string" ? payload.response_id : "";
+        const fallback =
+          typeof payload.turn_id === "string" && typeof payload.call_index === "number"
+            ? `${payload.turn_id}:${payload.call_index}`
+            : "";
+        if (respId || fallback) {
+          mark = "resp:" + (respId || fallback);
+          if (Number(payload.tool_calls ?? 0) > 0) hitSafeBoundary = true;
+        }
+      } else if (type === "assistant.message") {
+        const itemId = typeof payload?.item_id === "string" ? payload.item_id : "";
+        if (itemId) mark = "msg:" + itemId;
+      } else if (type === "run.completed" && payload?.status === "completed") {
+        for (const steerId of appliedSteerIds) readySteerIds.add(steerId);
+        appliedSteerIds.clear();
+        mark = "done:" + input.requestId;
+        completedTurn = true;
+      }
+      if (mark && !sentMarks.has(mark)) {
+        sentMarks.add(mark);
+        pendingMarks.push(mark);
+      }
+    }
+    if (
+      hitSafeBoundary &&
+      !completedTurn &&
+      input.maxSliceMs &&
+      DateTime.toEpochMillis(DateTime.nowUnsafe()) - sliceStart >= input.maxSliceMs
+    ) {
+      triggerYield();
+    }
+  };
+  // Flush staged progress marks and steer acks only after Nanocode's durable log write commits.
+  const trackedSql: Contracts.SqlHost = {
+    ...input.sql,
+    transaction(kind, operation, statements, access) {
+      const res = input.sql.transaction(kind, operation, statements, access);
+      const isLogWrite = kind === "log" && access !== "read" && access !== "schema";
+      if (res instanceof Promise) {
+        return res.then(async (rows) => {
+          if (isLogWrite) {
+            flushProgress();
+            await flushCommittedSteers();
+          }
+          return rows;
+        });
+      }
+      if (isLogWrite) {
+        flushProgress();
+        void flushCommittedSteers();
+      }
+      return res;
+    },
+  };
+  const runtime = await AgentRuntime.instantiate(nanocode, trackedSql, {
+    live: publish,
+    published: onPublished,
+  });
   let controlTimer: ReturnType<typeof setInterval> | undefined;
+  let yieldTimer: ReturnType<typeof setTimeout> | undefined;
   let syncingControl = false;
   const pendingSteers: { id: string; text: string }[] = [];
+  const seenSteerIds = new Set<string>();
   const syncControl = async () => {
     if (!input.pollControl || stop.signal.aborted || syncingControl) return;
     syncingControl = true;
     try {
       const ctrl = await input.pollControl().catch(() => null);
       if (ctrl?.cancelled) {
+        cancelled = true;
         stop.abort();
         await runtime.cancel(input.session, input.requestId, {}).catch(() => {});
         return;
       }
-      if (ctrl?.steers.length) pendingSteers.push(...ctrl.steers);
+      if (ctrl?.steers.length) {
+        for (const s of ctrl.steers) {
+          if (!seenSteerIds.has(s.id)) {
+            seenSteerIds.add(s.id);
+            pendingSteers.push(s);
+          }
+        }
+      }
       while (pendingSteers.length && !stop.signal.aborted) {
         const next = pendingSteers[0]!;
+        if (await runtime.steered(next.id, next.text).catch(() => false)) {
+          pendingSteers.shift();
+          await input.ackSteer?.(next.id).catch(() => {});
+          continue;
+        }
         const applied = await runtime.steer(next.id, next.text, input.requestId).catch(() => false);
         if (!applied) break;
         pendingSteers.shift();
@@ -429,17 +580,63 @@ export async function runAgent(input: {
       metadata: {},
     });
     if (submitted.submitted !== "accepted" && submitted.submitted !== "existing")
-      throw new Error("Nanocode rejected the turn");
+      throw terminalTurnError("Nanocode rejected the turn.");
+    // If a prior runner died after Nanocode committed completion but before saveCompletedReply,
+    // recover the completed reply directly from the journal instead of driving into runtime idle.
+    if (submitted.turn?.report?.status === "completed") {
+      const existingOk = submitted.turn.report.ok;
+      if (
+        existingOk &&
+        typeof existingOk === "object" &&
+        "message" in existingOk &&
+        typeof existingOk.message === "string"
+      ) {
+        return existingOk.message;
+      }
+      let recovered: string | null = null;
+      let cursor = 0;
+      for (;;) {
+        const page = await runtime.page(input.session, cursor, 200, input.requestId);
+        for (const logged of page.events) {
+          const ev = logged.event as {
+            type?: string;
+            report?: { ok?: { message?: unknown } };
+            event?: { type?: string; payload?: { text?: unknown } };
+          } | null;
+          if (ev?.event?.type === "assistant.message" && typeof ev.event.payload?.text === "string")
+            recovered = ev.event.payload.text;
+          else if (ev?.type === "result" && typeof ev.report?.ok?.message === "string")
+            recovered = ev.report.ok.message;
+        }
+        if (!page.has_more) break;
+        cursor = page.next_cursor;
+      }
+      if (recovered !== null) return recovered;
+    }
     if (input.pollControl) {
       await syncControl();
       if (stop.signal.aborted) return null;
       // oxlint-disable-next-line effecttsgo/global-timers -- Poll DO stop/steer control channel while driving a turn.
       controlTimer = setInterval(() => void syncControl(), 750);
     }
+    if (input.maxSliceMs) {
+      // Fallback slice ceiling if a single call runs past the cooperative boundary window.
+      const hardMs = input.maxSliceMs + Math.min(input.maxSliceMs, 90_000);
+      // oxlint-disable-next-line effecttsgo/global-timers -- Bound runner slice before DO invocation ceiling.
+      yieldTimer = setTimeout(triggerYield, hardMs);
+    }
     let cleanedStale = false;
-    let finishedReport: { status?: string; ok?: unknown } | undefined;
+    let finishedReport: { status?: string; ok?: unknown; error?: unknown } | undefined;
     for (let first = true; !stop.signal.aborted; first = false) {
       if (!first) {
+        if (
+          input.maxSliceMs &&
+          DateTime.toEpochMillis(DateTime.nowUnsafe()) - sliceStart >= input.maxSliceMs
+        ) {
+          triggerYield();
+          input.onYield?.();
+          return null;
+        }
         if (
           !(await runtime.pending(input.session)).some(
             (t) => t.report.request_id === input.requestId,
@@ -447,10 +644,22 @@ export async function runAgent(input: {
         )
           break;
         await syncControl();
-        if (stop.signal.aborted) return null;
+        if (stop.signal.aborted) {
+          if (yielded && !cancelled) input.onYield?.();
+          return null;
+        }
       }
       const result = await runtime.drive(input.requestId);
-      if (stop.signal.aborted) return null;
+      if (cancelled) return null;
+      if (result.finished?.report.request_id === input.requestId) {
+        finishedReport = result.finished.report;
+        yielded = false;
+        break;
+      }
+      if (stop.signal.aborted) {
+        if (yielded) input.onYield?.();
+        return null;
+      }
       if (result.retry) {
         input.onRetry?.(lastNote || "runtime retry");
         return null;
@@ -478,7 +687,11 @@ export async function runAgent(input: {
       }
       if (result.waiting) await Effect.runPromise(Effect.sleep("500 millis"));
     }
-    if (stop.signal.aborted) return null;
+    if (cancelled) return null;
+    if (yielded && !finishedReport) {
+      input.onYield?.();
+      return null;
+    }
     const report = finishedReport ?? (await runtime.turn(input.session, input.requestId))?.report;
     const ok = report?.ok;
     if (
@@ -487,15 +700,22 @@ export async function runAgent(input: {
       typeof ok !== "object" ||
       !("message" in ok) ||
       typeof ok.message !== "string"
-    )
-      throw new Error("Missing Nanocode reply");
+    ) {
+      const err =
+        report && "error" in report && typeof report.error === "string" && report.error
+          ? `: ${report.error.slice(0, 240)}`
+          : "";
+      throw terminalTurnError(`Nanocode could not complete the turn${err}.`);
+    }
+    flushProgress();
     return ok.message;
   } finally {
     clearInterval(controlTimer);
+    clearTimeout(yieldTimer);
     input.signal?.removeEventListener("abort", onExternalAbort);
     await runtime.dispose().catch(() => {});
     // A cell can outlive the turn. The project must not finish while its children run.
-    if (!stop.signal.aborted) {
+    if (!cancelled) {
       await queue?.settled();
       await flush();
     }

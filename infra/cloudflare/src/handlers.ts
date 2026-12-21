@@ -18,6 +18,7 @@ import { disabledTools, makeResources, projectRevisions } from "./resources.ts";
 import type { Hand } from "./machine.ts";
 import type { Env } from "./worker.ts";
 import { proposalKey } from "./proposal.ts";
+import { hasRpcBytes, readRpcBytes } from "./rpcStream.ts";
 import {
   AssetAttachmentNotFoundError,
   AssetPreviewTypeValidationError,
@@ -1027,10 +1028,12 @@ export const handlers = (
             Effect.mapError((cause) => new AssetWorkspaceAssetInspectionError({ resource, cause })),
           );
           const fullPath = `/workspace/${normalized.relativePath}`;
-          const bytes = yield* virtualIO(() => sh.read(fullPath, true)).pipe(
+          const exists = yield* virtualIO(async () =>
+            hasRpcBytes(await sh.read(fullPath, true)),
+          ).pipe(
             Effect.mapError((cause) => new AssetWorkspaceAssetInspectionError({ resource, cause })),
           );
-          if (!bytes) {
+          if (!exists) {
             return yield* new AssetWorkspaceAssetNotFoundError({
               resource,
               checkedPath: fullPath,
@@ -1457,7 +1460,7 @@ export const handlers = (
             Effect.flatMap((sh) =>
               virtualIO(async () => {
                 const path = "/workspace/" + relativePath;
-                const bytes = await sh.read(path, !!allowMissing);
+                const bytes = await readRpcBytes(await sh.read(path, !!allowMissing));
                 if (!bytes)
                   return {
                     relativePath,

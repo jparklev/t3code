@@ -57,7 +57,15 @@ import * as DateTime from "effect/DateTime";
 import { Bash, SqlFileSystem } from "nanocode-ts/bash";
 import { Cas, Sql } from "nanocode-ts/cloudflare";
 import psh from "nanocode-ts/psh.wasm";
-import { runAgent, type Inference } from "./agent.ts";
+import { isTerminalTurnError, runAgent, type Inference } from "./agent.ts";
+import {
+  RPC_DIRECT_LIMIT,
+  bytesToStream,
+  decodeRpcStream,
+  encodeRpcStream,
+  estimateBytes,
+  readRpcBytes,
+} from "./rpcStream.ts";
 import { codexSocket, planModel, type Hosted } from "./hosted.ts";
 import { execution } from "./execution.ts";
 import { connectHands, createLocalHand, type HandExecutor } from "./machine.ts";
@@ -70,6 +78,7 @@ export type Job = {
   projectId: string;
   threadId: string;
   requestId: string;
+  launchSeq?: number;
   session: string;
   prompt: string;
   attachments?: readonly ChatAttachment[];
@@ -77,6 +86,28 @@ export type Job = {
   selection: ModelSelection;
 };
 export type Answer = { ok: boolean; text: string; conflict?: Edit[] };
+export type RunOutcome = Answer | { continue: true } | null;
+
+const MAX_CONSECUTIVE_FAILURES = 6;
+const STALL_TIMEOUT_MS = 90_000;
+const MAX_RUNNER_SLICE_MS = 13 * 60_000;
+const COOP_SLICE_MS = 10 * 60_000;
+
+function isMergeRejection(error: unknown) {
+  return (
+    error instanceof Error &&
+    /^(Another turn changed |Cannot merge |Unsafe parent |Invalid checkout path|Turn changes exceed |Proposal exceeds |Conflicting |Inactive parent|Workspace recovery required)/.test(
+      error.message,
+    )
+  );
+}
+
+function clearTurnTables(storage: DurableObjectStorage, requestId: string) {
+  for (const table of ["t3_overlay", "t3_staged", "t3_progress"]) {
+    if (storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name=?", table).toArray().length)
+      storage.sql.exec(`DELETE FROM ${table} WHERE scope=?`, requestId);
+  }
+}
 
 // Inference by T3 provider instance. Each configured credential enables one.
 export function inference(env: Env): Record<string, Inference> {
@@ -143,7 +174,15 @@ export async function openProject(storage: DurableObjectStorage, env: Env, id: s
 }
 
 type Snapshot = { revision: string; git: string; version: number };
-type Running = { threadId: string; base: Snapshot };
+type Running = { threadId: string; base: Snapshot; gen?: number };
+type PendingFinish = {
+  projectId: string;
+  threadId: string;
+  requestId: string;
+  result: Answer;
+  exhausted: boolean;
+  delivered?: boolean;
+};
 function revisionStore(env: Env, project: string) {
   const bucket = env.REVISIONS;
   return Cas.r2(
@@ -181,11 +220,12 @@ export class Project extends DurableObject<Env> {
       },
     };
   }
-  async gitObject(key: string) {
-    return this.gitStore().get(key);
+  async gitObject(key: string): Promise<Uint8Array | ReadableStream<Uint8Array> | null> {
+    const data = await this.gitStore().get(key);
+    return data && data.byteLength > RPC_DIRECT_LIMIT ? bytesToStream(data) : data;
   }
-  async memory(run: string, input: unknown) {
-    this.assertActive(run);
+  async memory(run: string, input: unknown, gen?: number) {
+    this.assertActive(run, gen);
     return memory(this.ctx.storage, input);
   }
   private filesystem() {
@@ -228,11 +268,15 @@ export class Project extends DurableObject<Env> {
     }
     return { entries, truncated: false };
   }
-  async read(path: string, allowMissing: boolean) {
+  async read(
+    path: string,
+    allowMissing: boolean,
+  ): Promise<Uint8Array | ReadableStream<Uint8Array> | null> {
     const { fs } = await this.shell();
     const stat = await fs.stat(path);
     if (allowMissing && stat?.kind !== "file") return null;
-    return fs.read(path);
+    const data = await fs.read(path);
+    return data.byteLength > RPC_DIRECT_LIMIT ? bytesToStream(data) : data;
   }
   async seed(bytes: Uint8Array) {
     return this.exclusive(async () => {
@@ -573,9 +617,11 @@ export class Project extends DurableObject<Env> {
   async stopClimbLeg() {
     this.controller.abort();
   }
-  private assertActive(run: string) {
+  private assertActive(run: string, gen?: number) {
     const running = this.ctx.storage.kv.get<Running>("active:" + run);
     if (!running) throw new Error("Inactive parent.");
+    if (gen !== undefined && running.gen !== undefined && running.gen > gen)
+      throw new Error("Superseded turn");
     return running;
   }
   private history() {
@@ -597,8 +643,8 @@ export class Project extends DurableObject<Env> {
     this.maintenance = next.catch(() => {});
     return next;
   }
-  async listHistory(run: string) {
-    const { base } = this.assertActive(run);
+  async listHistory(run: string, gen?: number) {
+    const { base } = this.assertActive(run, gen);
     return { base: base.revision, revisions: this.history().list().slice(0, 100) };
   }
   async skills() {
@@ -679,19 +725,28 @@ export class Project extends DurableObject<Env> {
     kv.put("head", next);
     return next;
   }
-  async begin(run: string, threadId: string) {
+  async begin(run: string, threadId: string, gen?: number) {
     return this.exclusive(async () => {
       const { kv } = this.ctx.storage;
+      if (kv.get("released:" + run)) throw new Error("Superseded turn");
       const key = "active:" + run;
       const current = kv.get<Running>(key);
-      if (current) return current.base;
+      if (current) {
+        if (gen !== undefined && current.gen !== undefined && gen < current.gen) {
+          throw new Error("Superseded turn");
+        }
+        if (gen !== undefined && (current.gen === undefined || gen > current.gen)) {
+          kv.put(key, { ...current, gen });
+        }
+        return current.base;
+      }
       const base = await this.snapshot();
-      kv.put(key, { threadId, base });
+      kv.put(key, { threadId, base, ...(gen !== undefined ? { gen } : {}) });
       return base;
     });
   }
-  async conflict(run: string, edits: Edit[]) {
-    this.assertActive(run);
+  async conflict(run: string, edits: Edit[], gen?: number) {
+    this.assertActive(run, gen);
     const fs = this.filesystem();
     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     const rebased: Edit[] = [];
@@ -712,24 +767,33 @@ export class Project extends DurableObject<Env> {
     await this.saveChildEdits(run, run, rebased);
     return rebased;
   }
-  async commit(run: string, updates: Update[]) {
-    this.assertActive(run);
+  async commit(run: string, updates: Update[], gen?: number) {
+    this.assertActive(run, gen);
     const storage = this.ctx.storage;
     if (!updates.length || storage.kv.get("merged:" + run)) return;
     await this.exclusive(() =>
       storage.transaction(async (txn) => {
+        this.assertActive(run, gen);
         if (await txn.get("merged:" + run)) return;
         await merge(this.filesystem(), updates);
         await txn.put("merged:" + run, true);
       }),
     );
   }
+  async commitStream(run: string, stream: ReadableStream<Uint8Array>, gen?: number) {
+    this.assertActive(run, gen);
+    const updates = await decodeRpcStream<Update[]>(stream);
+    return this.commit(run, updates, gen);
+  }
   async release(run: string) {
-    const { kv } = this.ctx.storage;
-    for (const [key] of kv.list({ prefix: "base:delegate:" + run + ":" })) kv.delete(key);
-    kv.delete("batch:" + run);
-    kv.delete("active:" + run);
-    kv.delete("merged:" + run);
+    return this.exclusive(async () => {
+      const { kv } = this.ctx.storage;
+      kv.put("released:" + run, true);
+      for (const [key] of kv.list({ prefix: "base:delegate:" + run + ":" })) kv.delete(key);
+      kv.delete("batch:" + run);
+      kv.delete("active:" + run);
+      kv.delete("merged:" + run);
+    });
   }
   async source(run: string, id: string, needs: string[]) {
     const { base } = this.assertActive(run);
@@ -795,11 +859,11 @@ export class Project extends DurableObject<Env> {
   // A restarted model can generate a fresh tool ID and reword the whole plan.
   // Finish the outstanding Board batch before accepting another one for this run.
   private readonly coordinating = new Set<string>();
-  async delegate(run: string, call: string, input: unknown, edits: Edit[]) {
+  async delegate(run: string, call: string, input: unknown, edits: Edit[], gen?: number) {
     if (this.coordinating.has(run))
       return { error: "A delegation is already running. Group parallel tasks in one call." };
     const { kv } = this.ctx.storage;
-    const { threadId } = this.assertActive(run);
+    const { threadId } = this.assertActive(run, gen);
     const key = "batch:" + run;
     const pending = kv.get<{ call: string; input: unknown; edits: Edit[] }>(key) ?? {
       call,
@@ -848,88 +912,383 @@ export class Project extends DurableObject<Env> {
     if (pending) await this.delegate(run, pending.call, pending.input, pending.edits);
   }
   private drivingId: string | null = null;
-  private readonly turnWrites = new Map<string, number>();
-  transaction(
+  private drivingGen = 0;
+  private driveStarted = 0;
+  private lastActivity = 0;
+  private assertActiveGen(id: string, gen?: number) {
+    const { kv } = this.ctx.storage;
+    if (kv.get<Job>("job")?.requestId !== id) throw new Error("Superseded turn");
+    if (gen !== undefined && (kv.get<number>("gen") ?? 0) !== gen)
+      throw new Error("Superseded turn");
+  }
+  private async runTransaction(
+    id: string,
+    gen: number | undefined,
+    kind: Contracts.SqlKind,
+    operation: string,
+    statements: Contracts.Statement[],
+    access?: Contracts.SqlAccess,
+  ): Promise<Contracts.SqlValue[][][] | ReadableStream<Uint8Array>> {
+    this.assertActiveGen(id, gen);
+    this.lastActivity = now();
+    const result = await this.sql.transaction(kind, operation, statements, access);
+    return estimateBytes(result) > RPC_DIRECT_LIMIT ? encodeRpcStream(result) : result;
+  }
+  async transaction(
     id: string,
     kind: Contracts.SqlKind,
     operation: string,
     statements: Contracts.Statement[],
     access?: Contracts.SqlAccess,
-  ) {
-    if (this.ctx.storage.kv.get<Job>("job")?.requestId !== id) throw new Error("Superseded turn");
-    const result = this.sql.transaction(kind, operation, statements, access);
-    if (access === "write") {
-      const n = (this.turnWrites.get(id) ?? 0) + 1;
-      this.turnWrites.set(id, n);
-      // Reset consecutive-failure counter once a resumed turn makes real journal progress.
-      if (n === 3 && this.ctx.storage.kv.get<number>("attempts")) {
-        this.ctx.storage.kv.put("attempts", 0);
-        this.ctx.storage.kv.delete("lastFailure");
-      }
-    }
-    return result;
+    gen?: number,
+  ): Promise<Contracts.SqlValue[][][] | ReadableStream<Uint8Array>> {
+    return this.runTransaction(id, gen, kind, operation, statements, access);
   }
-  noteFailure(requestId: string, reason: string) {
-    if (this.ctx.storage.kv.get<Job>("job")?.requestId !== requestId) return;
-    this.ctx.storage.kv.put("lastFailure", reason.slice(0, 300));
+  async transactionStream(
+    id: string,
+    kind: Contracts.SqlKind,
+    operation: string,
+    stream: ReadableStream<Uint8Array>,
+    access?: Contracts.SqlAccess,
+    gen?: number,
+  ): Promise<Contracts.SqlValue[][][] | ReadableStream<Uint8Array>> {
+    this.assertActiveGen(id, gen);
+    const statements = await decodeRpcStream<Contracts.Statement[]>(stream);
+    return this.runTransaction(id, gen, kind, operation, statements, access);
+  }
+  noteProgress(requestId: string, gen: number, marks: string[]) {
+    const { kv, sql } = this.ctx.storage;
+    if (kv.get<Job>("job")?.requestId !== requestId || (kv.get<number>("gen") ?? 0) !== gen) return;
+    this.lastActivity = now();
+    if (!marks.length) return;
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS t3_progress (scope TEXT, mark TEXT, PRIMARY KEY (scope, mark))",
+    );
+    let advanced = false;
+    for (const mark of marks) {
+      if (!mark) continue;
+      const cur = sql.exec(
+        "INSERT OR IGNORE INTO t3_progress(scope, mark) VALUES(?, ?)",
+        requestId,
+        mark,
+      );
+      if (cur.rowsWritten > 0) advanced = true;
+    }
+    if (advanced) {
+      kv.put("failures", 0);
+      kv.delete("lastFailure");
+    }
+  }
+  saveCompletedReply(requestId: string, gen: number | undefined, text: string) {
+    this.assertActiveGen(requestId, gen);
+    this.lastActivity = now();
+    this.ctx.storage.kv.put("reply:" + requestId, text);
+  }
+  completedReply(requestId: string, gen?: number): string | null {
+    this.assertActiveGen(requestId, gen);
+    this.lastActivity = now();
+    return this.ctx.storage.kv.get<string>("reply:" + requestId) ?? null;
+  }
+  noteFailure(requestId: string, gen: number, reason: string) {
+    const { kv } = this.ctx.storage;
+    if (kv.get<Job>("job")?.requestId !== requestId || (kv.get<number>("gen") ?? 0) !== gen) return;
+    this.lastActivity = now();
+    kv.put("lastFailure", reason.slice(0, 300));
   }
   async start(job: Job) {
     const { storage } = this.ctx;
-    if (storage.kv.get("cancelled:" + job.requestId)) return;
-    if (this.drivingId === job.requestId && storage.kv.get<Job>("job")?.requestId === job.requestId)
+    if (this.migrateLegacyAnswers(job)) {
+      await this.drainFinishes();
+    }
+    if (
+      storage.kv.get("cancelled:" + job.requestId) ||
+      storage.kv.get("done:" + job.requestId) ||
+      storage.kv.get<PendingFinish[]>("pendingFinishes")?.some((e) => e.requestId === job.requestId)
+    )
       return;
-    storage.kv.put("job", job);
+    const cur = storage.kv.get<Job>("job");
+    const maxSeq = storage.kv.get<number>("maxLaunchSeq") ?? 0;
+    if (job.launchSeq !== undefined && cur?.requestId !== job.requestId && job.launchSeq <= maxSeq)
+      return;
+    if (cur && cur.requestId !== job.requestId) {
+      // Reject stale or unversioned starts while another job is active; only a strictly newer
+      // launch sequence (for example after a failed cancel RPC) may supersede it.
+      if (
+        job.launchSeq === undefined ||
+        (cur.launchSeq !== undefined && job.launchSeq <= cur.launchSeq)
+      )
+        return;
+      storage.kv.put("cancelled:" + cur.requestId, true);
+      storage.kv.delete("answer:" + cur.requestId);
+      storage.kv.delete("steers:" + cur.requestId);
+      storage.kv.delete("reply:" + cur.requestId);
+      clearTurnTables(storage, cur.requestId);
+      if (this.drivingId === cur.requestId) {
+        this.drivingId = null;
+        this.drivingGen = 0;
+      }
+    }
+    if (this.drivingId === job.requestId && cur?.requestId === job.requestId) return;
+    if (job.launchSeq !== undefined && job.launchSeq > maxSeq) {
+      storage.kv.put("maxLaunchSeq", job.launchSeq);
+    }
+    if (cur?.requestId !== job.requestId) {
+      storage.kv.put("job", job);
+      storage.kv.delete("failures");
+      storage.kv.delete("lastFailure");
+      storage.kv.delete("reply:" + job.requestId);
+    }
     await this.resume(job);
   }
   async cancel(requestId: string) {
     const { storage } = this.ctx;
     storage.kv.put("cancelled:" + requestId, true);
-    storage.kv.delete("steers:" + requestId);
     storage.kv.delete("answer:" + requestId);
-    if (this.drivingId === requestId) this.drivingId = null;
-    if (storage.kv.get<Job>("job")?.requestId === requestId) {
-      storage.kv.delete("job");
-      storage.kv.delete("attempts");
-      storage.kv.delete("totalAttempts");
-      storage.kv.delete("lastFailure");
-      await storage.deleteAlarm();
+    storage.kv.delete("steers:" + requestId);
+    storage.kv.delete("reply:" + requestId);
+    if (this.drivingId === requestId) {
+      this.drivingId = null;
+      this.drivingGen = 0;
     }
-    this.turnWrites.delete(requestId);
-    if (storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name='t3_overlay'").toArray().length)
-      storage.sql.exec("DELETE FROM t3_overlay WHERE scope=?", requestId);
+    if (storage.kv.get<Job>("job")?.requestId === requestId) {
+      storage.kv.put("gen", (storage.kv.get<number>("gen") ?? 0) + 1);
+      storage.kv.delete("job");
+      storage.kv.delete("failures");
+      storage.kv.delete("lastFailure");
+      if (!storage.kv.get<PendingFinish[]>("pendingFinishes")?.length) {
+        await storage.deleteAlarm();
+      }
+    }
+    clearTurnTables(storage, requestId);
   }
   async steer(requestId: string, id: string, text: string) {
     const { storage } = this.ctx;
-    if (storage.kv.get("cancelled:" + requestId)) return;
+    if (storage.kv.get("cancelled:" + requestId) || storage.kv.get("done:" + requestId)) return;
     const key = "steers:" + requestId;
     const list = storage.kv.get<{ id: string; text: string }[]>(key) ?? [];
     if (!list.some((item) => item.id === id)) storage.kv.put(key, [...list, { id, text }]);
   }
   async poll(
     requestId: string,
+    gen?: number,
   ): Promise<{ cancelled: boolean; steers: { id: string; text: string }[] }> {
     const { storage } = this.ctx;
     const cancelled =
       Boolean(storage.kv.get("cancelled:" + requestId)) ||
-      storage.kv.get<Job>("job")?.requestId !== requestId;
+      storage.kv.get<Job>("job")?.requestId !== requestId ||
+      (gen !== undefined && (storage.kv.get<number>("gen") ?? 0) !== gen);
     if (cancelled) return { cancelled: true, steers: [] };
+    this.lastActivity = now();
     const key = "steers:" + requestId;
     const steers = storage.kv.get<{ id: string; text: string }[]>(key) ?? [];
-    if (steers.length) storage.kv.delete(key);
     return { cancelled: false, steers };
+  }
+  ackSteer(requestId: string, gen: number | undefined, steerId: string) {
+    const { storage } = this.ctx;
+    if (
+      storage.kv.get("cancelled:" + requestId) ||
+      storage.kv.get<Job>("job")?.requestId !== requestId ||
+      (gen !== undefined && (storage.kv.get<number>("gen") ?? 0) !== gen)
+    )
+      return;
+    const key = "steers:" + requestId;
+    const list = storage.kv.get<{ id: string; text: string }[]>(key);
+    if (!list?.length) return;
+    const next = list.filter((item) => item.id !== steerId);
+    if (next.length) storage.kv.put(key, next);
+    else storage.kv.delete(key);
   }
   private async resume(job: Job) {
     const { storage } = this.ctx;
-    await storage.setAlarm(now() + (this.env.T3_ADMIN ? 30000 : 5000));
-    if (this.drivingId === job.requestId) return;
+    await storage.setAlarm(now() + (this.env.T3_ADMIN ? 30_000 : 5_000));
+    if (this.drivingId === job.requestId) {
+      const t = now();
+      const stalled = t - this.lastActivity > STALL_TIMEOUT_MS;
+      const expired = t - this.driveStarted > MAX_RUNNER_SLICE_MS;
+      if (!stalled && !expired) return;
+      if (!storage.kv.get<string>("lastFailure")) {
+        storage.kv.put(
+          "lastFailure",
+          stalled ? "runner stalled (no heartbeat)" : "runner exceeded 13m slice limit",
+        );
+      }
+      this.drivingId = null;
+      this.drivingGen = 0;
+    }
+    const gen = (storage.kv.get<number>("gen") ?? 0) + 1;
+    storage.kv.put("gen", gen);
     this.drivingId = job.requestId;
+    this.drivingGen = gen;
+    this.driveStarted = now();
+    this.lastActivity = this.driveStarted;
     this.ctx.waitUntil(
-      this.drive(job).finally(() => {
-        if (this.drivingId === job.requestId) this.drivingId = null;
+      this.drive(job, gen).finally(() => {
+        if (this.drivingGen === gen) {
+          this.drivingId = null;
+          this.drivingGen = 0;
+        }
       }),
     );
   }
+  private drainingFinishes: Promise<void> | undefined;
+  private drainRequested = false;
+  private enqueueFinish(entry: PendingFinish) {
+    const { kv } = this.ctx.storage;
+    const list = kv.get<PendingFinish[]>("pendingFinishes") ?? [];
+    if (!list.some((item) => item.requestId === entry.requestId)) {
+      kv.put("pendingFinishes", [...list, entry]);
+    }
+  }
+  private finalizeJob(job: Job, result: Answer, exhausted: boolean, clearGen?: number) {
+    const { storage } = this.ctx;
+    this.enqueueFinish({
+      projectId: job.projectId,
+      threadId: job.threadId,
+      requestId: job.requestId,
+      result,
+      exhausted,
+    });
+    storage.kv.put("done:" + job.requestId, true);
+    if (
+      job.launchSeq !== undefined &&
+      job.launchSeq > (storage.kv.get<number>("maxLaunchSeq") ?? 0)
+    ) {
+      storage.kv.put("maxLaunchSeq", job.launchSeq);
+    }
+    storage.kv.delete("answer:" + job.requestId);
+    storage.kv.delete("reply:" + job.requestId);
+    storage.kv.delete("steers:" + job.requestId);
+    clearTurnTables(storage, job.requestId);
+    if (storage.kv.get<Job>("job")?.requestId === job.requestId) {
+      storage.kv.delete("failures");
+      storage.kv.delete("attempts");
+      storage.kv.delete("totalAttempts");
+      storage.kv.delete("lastFailure");
+      storage.kv.delete("job");
+    }
+    if (clearGen !== undefined ? this.drivingGen === clearGen : this.drivingId === job.requestId) {
+      this.drivingId = null;
+      this.drivingGen = 0;
+    }
+  }
+  // Migrate legacy pre-deploy `answer:<requestId>` records into `pendingFinishes` before running.
+  private migrateLegacyAnswers(incoming?: Job): boolean {
+    const { storage } = this.ctx;
+    let migrated = false;
+    const legacyExhausted = (ans: Answer) =>
+      !ans.ok ||
+      (storage.kv.get<number>("attempts") ?? 0) >= MAX_CONSECUTIVE_FAILURES ||
+      (storage.kv.get<number>("totalAttempts") ?? 0) >= 256 ||
+      (storage.kv.get<number>("failures") ?? 0) >= MAX_CONSECUTIVE_FAILURES;
+    const cur = storage.kv.get<Job>("job");
+    for (const candidate of [cur, incoming]) {
+      if (!candidate) continue;
+      const saved = storage.kv.get<Answer>("answer:" + candidate.requestId);
+      if (!saved) continue;
+      if (storage.kv.get("cancelled:" + candidate.requestId)) {
+        storage.kv.delete("answer:" + candidate.requestId);
+        continue;
+      }
+      this.finalizeJob(candidate, saved, legacyExhausted(saved));
+      migrated = true;
+    }
+    const meta = cur ?? incoming ?? storage.kv.get<PendingFinish[]>("pendingFinishes")?.[0];
+    if (meta && typeof storage.kv.list === "function") {
+      for (const [key, ans] of storage.kv.list<Answer>({ prefix: "answer:" })) {
+        const requestId = key.slice("answer:".length);
+        if (!requestId || !ans) continue;
+        if (storage.kv.get("cancelled:" + requestId)) {
+          storage.kv.delete(key);
+          continue;
+        }
+        this.enqueueFinish({
+          projectId: meta.projectId,
+          threadId: meta.threadId,
+          requestId,
+          result: ans,
+          exhausted: !ans.ok,
+        });
+        storage.kv.put("done:" + requestId, true);
+        storage.kv.delete(key);
+        storage.kv.delete("reply:" + requestId);
+        storage.kv.delete("steers:" + requestId);
+        clearTurnTables(storage, requestId);
+        migrated = true;
+      }
+    }
+    return migrated;
+  }
+  private async drainFinishes() {
+    this.drainRequested = true;
+    if (this.drainingFinishes) return this.drainingFinishes;
+    this.drainingFinishes = (async () => {
+      const { storage } = this.ctx;
+      const retryMs = this.env.T3_ADMIN ? 30_000 : 5_000;
+      while (this.drainRequested) {
+        this.drainRequested = false;
+        for (;;) {
+          const snapshot = storage.kv.get<PendingFinish[]>("pendingFinishes");
+          if (!snapshot?.length) break;
+          // Keep an alarm armed throughout finalization RPCs so eviction/errors never strand cleanup.
+          if (!(await storage.getAlarm())) await storage.setAlarm(now() + retryMs);
+          let progressed = false;
+          for (const item of snapshot) {
+            let delivered = Boolean(item.delivered);
+            if (!delivered) {
+              try {
+                if (!item.exhausted)
+                  await this.env.PROJECT.getByName(item.projectId).recover(item.requestId);
+                await this.env.ENVIRONMENT.getByName("default").finish(
+                  item.threadId,
+                  item.requestId,
+                  item.result,
+                );
+                delivered = true;
+                const cur = storage.kv.get<PendingFinish[]>("pendingFinishes") ?? [];
+                storage.kv.put(
+                  "pendingFinishes",
+                  cur.map((e) => (e.requestId === item.requestId ? { ...e, delivered: true } : e)),
+                );
+                progressed = true;
+              } catch {
+                continue;
+              }
+            }
+            if (delivered) {
+              try {
+                await this.env.PROJECT.getByName(item.projectId).release(item.requestId);
+                const cur = storage.kv.get<PendingFinish[]>("pendingFinishes") ?? [];
+                const next = cur.filter((e) => e.requestId !== item.requestId);
+                if (next.length) storage.kv.put("pendingFinishes", next);
+                else storage.kv.delete("pendingFinishes");
+                progressed = true;
+              } catch {
+                continue;
+              }
+            }
+          }
+          const remaining = storage.kv.get<PendingFinish[]>("pendingFinishes");
+          if (!remaining?.length || !progressed) break;
+        }
+      }
+      const remaining = storage.kv.get<PendingFinish[]>("pendingFinishes");
+      if (remaining?.length) {
+        if (!(await storage.getAlarm())) await storage.setAlarm(now() + retryMs);
+      } else if (
+        !storage.kv.get("job") &&
+        storage.kv.get<ClimbState>("climb")?.status !== "running" &&
+        !storage.kv.get("initialized")
+      ) {
+        await storage.deleteAlarm();
+      }
+    })().finally(() => {
+      this.drainingFinishes = undefined;
+    });
+    return this.drainingFinishes;
+  }
   override async alarm() {
+    this.migrateLegacyAnswers();
+    await this.drainFinishes();
     const climb = this.ctx.storage.kv.get<ClimbState>("climb");
     if (climb?.status === "running") return this.climbTick();
     const job = this.ctx.storage.kv.get<Job>("job");
@@ -944,58 +1303,77 @@ export class Project extends DurableObject<Env> {
       });
     }
   }
-  private async drive(job: Job) {
+  private async drive(job: Job, gen: number) {
     const { storage } = this.ctx;
-    const project = this.env.PROJECT.getByName(job.projectId);
-    if (storage.kv.get("cancelled:" + job.requestId)) return;
-    this.turnWrites.delete(job.requestId);
-    const attempts = storage.kv.get<number>("attempts") ?? 0;
-    const totalAttempts = storage.kv.get<number>("totalAttempts") ?? 0;
-    storage.kv.put("attempts", attempts + 1);
-    storage.kv.put("totalAttempts", totalAttempts + 1);
-    const exhausted = attempts >= 6 || totalAttempts >= 256;
-    let result: Answer | null = storage.kv.get<Answer>("answer:" + job.requestId) ?? null;
-    if (!result) {
-      if (exhausted) {
-        const lastFailure = storage.kv.get<string>("lastFailure");
-        const detail = lastFailure ? ` (${lastFailure})` : "";
-        result = {
-          ok: false,
-          text:
-            attempts >= 6
-              ? `Nanocode could not recover this turn after 6 consecutive failures${detail}.`
-              : `Nanocode reached the 256-resume limit on this turn${detail}.`,
-        };
-      } else {
-        try {
-          result = await this.env.RUNNER.run(job);
-        } catch (error) {
-          const msg =
-            error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? "unknown");
-          storage.kv.put("lastFailure", `runner: ${msg}`.slice(0, 300));
+    const isCurrent = () =>
+      !storage.kv.get("cancelled:" + job.requestId) &&
+      storage.kv.get<Job>("job")?.requestId === job.requestId &&
+      (storage.kv.get<number>("gen") ?? 0) === gen;
+    if (!isCurrent()) return;
+    if (this.migrateLegacyAnswers(job)) {
+      await this.drainFinishes();
+      if (!isCurrent()) return;
+    }
+
+    const failureAnswer = (): Answer => {
+      const detail = storage.kv.get<string>("lastFailure");
+      return {
+        ok: false,
+        text: `Nanocode could not recover this turn after ${MAX_CONSECUTIVE_FAILURES} consecutive failures${detail ? ` (${detail})` : ""}.`,
+      };
+    };
+
+    let result: Answer | null = null;
+    let exhausted = false;
+    const failures = storage.kv.get<number>("failures") ?? 0;
+    if (failures >= MAX_CONSECUTIVE_FAILURES) {
+      exhausted = true;
+      result = failureAnswer();
+    } else {
+      // Pre-charge 1 failure; noteProgress resets it to 0 on genuinely new durable work.
+      storage.kv.put("failures", failures + 1);
+      let outcome: RunOutcome;
+      try {
+        outcome = await this.env.RUNNER.run(job, gen);
+      } catch (error) {
+        if (!isCurrent()) return;
+        const msg =
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? "unknown");
+        storage.kv.put("lastFailure", `runner: ${msg}`.slice(0, 300));
+        outcome = null;
+      }
+      if (!isCurrent()) return;
+      if (outcome && "continue" in outcome) {
+        // Only treat a cooperative slice yield as productive if noteProgress reset failures to 0.
+        if ((storage.kv.get<number>("failures") ?? 0) === 0) {
+          if (this.drivingGen === gen) {
+            this.drivingId = null;
+            this.drivingGen = 0;
+          }
+          await storage.setAlarm(now() + 50);
           return;
         }
+        if (!storage.kv.get<string>("lastFailure")) {
+          storage.kv.put("lastFailure", "runner slice timed out without durable progress");
+        }
+        outcome = null;
+      }
+      if (!outcome) {
+        if ((storage.kv.get<number>("failures") ?? 0) >= MAX_CONSECUTIVE_FAILURES) {
+          exhausted = true;
+          result = failureAnswer();
+        } else {
+          return;
+        }
+      } else {
+        result = outcome;
       }
     }
-    if (!result || storage.kv.get("cancelled:" + job.requestId)) return;
-    storage.kv.put("answer:" + job.requestId, result);
-    if (!exhausted) await project.recover(job.requestId);
-    await this.env.ENVIRONMENT.getByName("default").finish(job.threadId, job.requestId, result);
-    await project.release(job.requestId);
-    storage.kv.delete("answer:" + job.requestId);
-    storage.kv.delete("steers:" + job.requestId);
-    if (storage.sql.exec("SELECT 1 FROM sqlite_schema WHERE name='t3_overlay'").toArray().length)
-      storage.sql.exec("DELETE FROM t3_overlay WHERE scope=?", job.requestId);
-    storage.kv.delete("attempts");
-    storage.kv.delete("totalAttempts");
-    storage.kv.delete("lastFailure");
-    this.turnWrites.delete(job.requestId);
-    if (storage.kv.get<Job>("job")?.requestId === job.requestId) {
-      storage.kv.delete("job");
-      await storage.deleteAlarm();
-    } else {
-      await storage.setAlarm(now());
-    }
+    if (!result || !isCurrent()) return;
+    // Persist finalization work independently BEFORE calling finish() so promoted queued turns,
+    // lost finish RPC responses, or transient release failures can never strand delivery or cleanup.
+    this.finalizeJob(job, result, exhausted, gen);
+    await this.drainFinishes();
   }
 }
 
@@ -1004,20 +1382,39 @@ export type Progress = { type: "ready" } | { type: "rows"; rows: Row[] };
 // A service binding keeps inference off the scheduler and out of project alarm handlers.
 // Only an active run can access its project's Nanocode journal and workspace.
 export class TurnRunner extends WorkerEntrypoint<Env> {
-  async run(job: Job): Promise<Answer | null> {
+  async run(job: Job, gen?: number): Promise<RunOutcome> {
     const { projectId } = job;
     const thread = threadObject(this.env, job.threadId);
     const project = this.env.PROJECT.getByName(projectId);
+    let lastSqlError = "";
     const sql: Contracts.SqlHost = {
       sole_writer: true,
       value_limit: Sql.valueLimitBytes,
       // Nanocode distinguishes a native Promise from the Workers RPC thenable.
-      transaction: async (kind, operation, statements, access) =>
-        thread.transaction(job.requestId, kind, operation, statements, access),
+      transaction: async (kind, operation, statements, access) => {
+        try {
+          const raw =
+            estimateBytes(statements) > RPC_DIRECT_LIMIT
+              ? await thread.transactionStream(
+                  job.requestId,
+                  kind,
+                  operation,
+                  encodeRpcStream(statements),
+                  access,
+                  gen,
+                )
+              : await thread.transaction(job.requestId, kind, operation, statements, access, gen);
+          return Array.isArray(raw) ? raw : await decodeRpcStream<Contracts.SqlValue[][][]>(raw);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error ?? "unknown");
+          lastSqlError = `sql ${operation}: ${msg}`;
+          throw error;
+        }
+      },
     };
     const host = this.env.ENVIRONMENT.getByName("default");
     const auth = inference(this.env)[job.selection.instanceId];
-    if (!auth) throw new Error("Missing inference credentials");
+    if (!auth) return { ok: false, text: "Missing inference credentials." };
     const needTargets =
       !job.fromAgent &&
       Boolean(
@@ -1103,7 +1500,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
 
     // Stage 1: fetch base revision, home, targets, connectors, and online Hands in 2 parallel RPCs.
     const [base, bootJson, cloudHand] = await Promise.all([
-      project.begin(job.requestId, job.threadId),
+      project.begin(job.requestId, job.threadId, gen),
       host.turnBootstrap(projectId, needTargets, needConnectors),
       cloudHandPromise,
     ]);
@@ -1125,7 +1522,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       openRevision(revisionStore(this.env, projectId), base.revision, []),
       openRevision(
         {
-          get: async (key) => project.gitObject(key),
+          get: async (key) => readRpcBytes(await project.gitObject(key)),
           async put() {
             throw new Error("Read only");
           },
@@ -1165,7 +1562,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       try {
         const changes =
           (input as { workspace?: string })?.workspace === "project" ? await branch.changes() : [];
-        return await project.delegate(job.requestId, call, input, changes);
+        return await project.delegate(job.requestId, call, input, changes, gen);
       } catch {
         return {
           error: "Cannot delegate this snapshot. Check parent edits and the project limits.",
@@ -1199,6 +1596,9 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const actions: NonNullable<Contracts.RuntimeOptions["tools"]> = {
       async call(name, input, signal, context) {
         signal.throwIfAborted();
+        if (gen !== undefined && (await thread.poll(job.requestId, gen)).cancelled) {
+          throw new Error("Superseded turn");
+        }
         if (name === feedbackTool.name) {
           const parsed = parseFeedbackInput(input);
           const report = await host.submitFeedback({
@@ -1328,8 +1728,8 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         if (name === delegate?.tool.name) return delegate.host.call(name, input, signal, context);
         if (conversations.some((t) => t.name === name))
           return host.conversation(job.threadId, job.requestId, name, input);
-        if (name === "project_history") return project.listHistory(job.requestId);
-        if (name === "project_memory") return project.memory(job.requestId, input);
+        if (name === "project_history") return project.listHistory(job.requestId, gen);
+        if (name === "project_memory") return project.memory(job.requestId, input, gen);
         if (name === PUBLISH_ARTIFACT_TOOL_NAME) {
           return publishArtifact(revisionsBucket, projectId, input, job.threadId);
         }
@@ -1366,8 +1766,40 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const attachmentNotes: string[] = [];
     if (job.attachments?.length) {
       const attDir = "/workspace/.t3-attachments";
+      await sql.transaction(
+        "store",
+        "stage.schema",
+        [
+          [
+            "CREATE TABLE IF NOT EXISTS t3_staged (scope TEXT, id TEXT, path TEXT, size INTEGER, done INTEGER DEFAULT 1, PRIMARY KEY (scope, id))",
+          ],
+        ],
+        "schema",
+      );
+      const [stagedRows] = await sql.transaction(
+        "store",
+        "stage.read",
+        [["SELECT id,path,size,done FROM t3_staged WHERE scope=?", job.requestId]],
+        "read",
+      );
+      const staged = new Map<string, { path: string; size: number; done: number }>(
+        (stagedRows ?? []).map(([id, path, size, done]) => [
+          String(id),
+          { path: String(path), size: Number(size), done: Number(done ?? 1) },
+        ]),
+      );
+      const usedPaths = new Set([...staged.values()].map((s) => s.path));
+      const seenIds = new Set<string>();
       for (const att of job.attachments) {
-        if (!isChatAttachmentId(att.id)) continue;
+        if (!isChatAttachmentId(att.id) || seenIds.has(att.id)) continue;
+        seenIds.add(att.id);
+        const already = staged.get(att.id);
+        if (already?.done === 1) {
+          attachmentNotes.push(
+            `[Attached file: ${att.name} (${att.mimeType}, ${already.size} bytes) saved at ${already.path}]`,
+          );
+          continue;
+        }
         const obj = await this.env.REVISIONS.get(chatAttachmentKey(att.id));
         if (!obj) continue;
         const bytes = new Uint8Array(await obj.arrayBuffer());
@@ -1378,14 +1810,40 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           continue;
         }
         if (!(await branch.fs.stat(attDir))) await branch.fs.mkdir(attDir);
-        const safe =
-          att.name
-            .replace(/[^A-Za-z0-9._-]+/g, "-")
-            .replace(/^\.+/, "")
-            .slice(0, 100) || att.id;
-        let dest = `${attDir}/${safe}`;
-        if (await branch.fs.stat(dest)) dest = `${attDir}/${att.id.slice(-8)}-${safe}`;
+        let dest = already?.path;
+        if (!dest) {
+          const safe =
+            att.name
+              .replace(/[^A-Za-z0-9._-]+/g, "-")
+              .replace(/^\.+/, "")
+              .slice(0, 100) || att.id;
+          dest = `${attDir}/${safe}`;
+          if (usedPaths.has(dest) || (await branch.fs.stat(dest)))
+            dest = `${attDir}/${att.id.slice(-8)}-${safe}`;
+          usedPaths.add(dest);
+          await sql.transaction(
+            "store",
+            "stage.reserve",
+            [
+              [
+                "INSERT OR REPLACE INTO t3_staged(scope,id,path,size,done) VALUES(?,?,?,?,0)",
+                job.requestId,
+                att.id,
+                dest,
+                bytes.byteLength,
+              ],
+            ],
+            "write",
+          );
+        }
         await branch.fs.write(dest, bytes);
+        await sql.transaction(
+          "store",
+          "stage.done",
+          [["UPDATE t3_staged SET done=1 WHERE scope=? AND id=?", job.requestId, att.id]],
+          "write",
+        );
+        staged.set(att.id, { path: dest, size: bytes.byteLength, done: 1 });
         attachmentNotes.push(
           `[Attached file: ${att.name} (${att.mimeType}, ${bytes.byteLength} bytes) saved at ${dest}]`,
         );
@@ -1394,28 +1852,76 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const prompt =
       [job.prompt.trim(), attachmentNotes.join("\n")].filter(Boolean).join("\n\n") ||
       (images.length ? "See attached image." : "See attached.");
+    const commitUpdates = async (updates: Update[]) => {
+      if (estimateBytes(updates) > RPC_DIRECT_LIMIT)
+        await project.commitStream(job.requestId, encodeRpcStream(updates), gen);
+      else await project.commit(job.requestId, updates, gen);
+    };
+    let yielded = false;
+    let progressChain: Promise<void> = Promise.resolve();
     try {
-      const text = await runAgent({
-        ...job,
-        prompt,
-        ...(images.length ? { images } : {}),
-        sql,
-        workspace,
-        inference: auth,
-        progress,
-        delegation: { tools, host: actions },
-        projectInstructions,
-        hands,
-        pollControl: () => thread.poll(job.requestId),
-        onRetry: (reason) => void thread.noteFailure(job.requestId, reason).catch(() => {}),
-      });
-      if (text === null) return null;
+      // Resume directly into commit if a prior runner finished inference before losing commit/delivery.
+      let text: string | null = await thread.completedReply(job.requestId, gen);
+      if (text === null) {
+        text = await runAgent({
+          ...job,
+          prompt,
+          ...(images.length ? { images } : {}),
+          sql,
+          workspace,
+          inference: auth,
+          progress,
+          delegation: { tools, host: actions },
+          projectInstructions,
+          hands,
+          pollControl: () => thread.poll(job.requestId, gen),
+          ackSteer: (steerId) => thread.ackSteer(job.requestId, gen, steerId),
+          maxSliceMs: COOP_SLICE_MS,
+          onYield: () => {
+            yielded = true;
+          },
+          onProgress: (marks) => {
+            if (gen !== undefined) {
+              progressChain = progressChain
+                .then(() => thread.noteProgress(job.requestId, gen, marks))
+                .catch(() => {});
+            }
+          },
+          onRetry: (reason) => {
+            const detail = reason === "runtime retry" && lastSqlError ? lastSqlError : reason;
+            lastSqlError = "";
+            if (gen !== undefined)
+              void thread.noteFailure(job.requestId, gen, detail).catch(() => {});
+          },
+        });
+        await progressChain;
+        if (yielded) return { continue: true };
+        if (text === null) return null;
+        await thread.saveCompletedReply(job.requestId, gen, text);
+      }
       try {
-        await project.commit(job.requestId, await branch.updates());
+        const updates = await branch.updates();
+        try {
+          await commitUpdates(updates);
+        } catch (firstError) {
+          if (isMergeRejection(firstError)) throw firstError;
+          if (firstError instanceof Error && firstError.message === "Superseded turn")
+            throw firstError;
+          // Retry once on transient RPC loss; Project.commit is idempotent via merged:<run>.
+          await commitUpdates(updates);
+        }
       } catch (error) {
+        if (error instanceof Error && error.message === "Superseded turn") return null;
+        if (!isMergeRejection(error)) {
+          const msg =
+            error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? "unknown");
+          if (gen !== undefined)
+            await thread.noteFailure(job.requestId, gen, `commit: ${msg}`).catch(() => {});
+          return null;
+        }
         const conflict = await branch
           .changes()
-          .then((edits) => project.conflict(job.requestId, edits))
+          .then((edits) => project.conflict(job.requestId, edits, gen))
           .catch(() => []);
         return {
           ok: false,
@@ -1430,11 +1936,17 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       }
       return { ok: true, text };
     } catch (error) {
-      const cause = error instanceof Error ? error.name : "Unknown";
-      return {
-        ok: false,
-        text: "Nanocode could not complete the turn (" + cause + "). Check the model connection.",
-      };
+      if (isTerminalTurnError(error)) {
+        return { ok: false, text: error.message };
+      }
+      if (error instanceof Error && error.message === "Superseded turn") {
+        return null;
+      }
+      const msg =
+        error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? "unknown");
+      if (gen !== undefined)
+        await thread.noteFailure(job.requestId, gen, `turn: ${msg}`).catch(() => {});
+      return null;
     } finally {
       await hands?.remote.dispose().catch(() => {});
     }

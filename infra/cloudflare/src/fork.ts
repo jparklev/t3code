@@ -18,6 +18,24 @@ const jsonBytes = (value: unknown) => encoder.encode(JSON.stringify(value)).leng
 const excluded = (name: string) =>
   /^(\.git|node_modules|target)$/i.test(name) || /^\.env/i.test(name);
 
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
+function toTightBytes(data: Uint8Array): Uint8Array {
+  return data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+    ? data
+    : new Uint8Array(data);
+}
+
 function text(path: string, data: Uint8Array) {
   try {
     return decoder.decode(data);
@@ -168,7 +186,7 @@ export async function fork(
   async function apply(op: Op, data?: Uint8Array) {
     switch (op[0]) {
       case "write":
-        return tree.write(op[1], data!, op[2]);
+        return tree.write(op[1], data ?? new Uint8Array(0), op[2]);
       case "mkdir":
       case "remove":
         return tree[op[0]](op[1]);
@@ -186,25 +204,37 @@ export async function fork(
       [
         "CREATE TABLE IF NOT EXISTS t3_overlay (scope TEXT, seq INTEGER PRIMARY KEY, op TEXT, data BLOB)",
       ],
+      ["CREATE INDEX IF NOT EXISTS t3_overlay_scope_seq ON t3_overlay(scope, seq)"],
     ],
     "schema",
   );
-  const [rows] = await sql.transaction(
-    "store",
-    "fork.read",
-    [["SELECT op,data FROM t3_overlay WHERE scope=? ORDER BY seq", scope]],
-    "read",
-  );
   const chunks: Uint8Array[] = [];
-  for (const [op, data] of rows!) {
-    if (data !== null) chunks.push(new Uint8Array(data as ArrayBuffer));
-    if (op !== null) {
-      await apply(
-        JSON.parse(String(op)),
-        chunks.length ? NodeBuffer.Buffer.concat(chunks) : undefined,
-      );
-      chunks.length = 0;
+  const pageSize = 4;
+  let after = 0;
+  for (;;) {
+    const [rows] = await sql.transaction(
+      "store",
+      "fork.read",
+      [
+        [
+          "SELECT seq,op,data FROM t3_overlay WHERE scope=? AND seq>? ORDER BY seq LIMIT ?",
+          scope,
+          after,
+          pageSize,
+        ],
+      ],
+      "read",
+    );
+    if (!rows?.length) break;
+    for (const [seq, op, data] of rows) {
+      after = Number(seq);
+      if (data !== null) chunks.push(new Uint8Array(data as ArrayBuffer));
+      if (op !== null) {
+        await apply(JSON.parse(String(op)), chunks.length ? concatBytes(chunks) : undefined);
+        chunks.length = 0;
+      }
     }
+    if (rows.length < pageSize) break;
   }
   let failed = false;
   let writing: Promise<void> = Promise.resolve();
@@ -357,7 +387,7 @@ export async function merge(fs: FileSystem.FileSystem, updates: Update[]) {
       parent += "/" + name;
       if (!(await fs.stat(parent))) await fs.mkdir(parent);
     }
-    await fs.write(path, after);
+    await fs.write(path, toTightBytes(after));
     if ((await fs.stat(path))?.mode !== mode) await fs.chmod!(path, mode!);
   }
 }
