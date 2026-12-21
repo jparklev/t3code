@@ -412,31 +412,25 @@ It imports working files without Git history. For example, from the checkout:
 git ls-files -z | node /path/to/infra/cloudflare/seed.mjs HTTPS_ORIGIN PROJECT_UUID
 ```
 
-### Keep a Mac adapter running
+### Keep a Mac Hand and frontend sync running
 
-To start an adapter at login and restart it after a crash, enroll it with
-launchd. Each role is optional and separate. First set up its credential as
-above and stop any copy you started by hand.
-
-```sh
-node launch-agent.mjs install machine https://YOUR-WORKER.workers.dev my-mac
-node launch-agent.mjs install peer https://YOUR-WORKER.workers.dev ENVIRONMENT_ID /absolute/path/to/scratch
-```
-
-The arguments match `pnpm run machine` and `pnpm run peer`. Run install again
-to change them, or after you move the checkout or change Node or Docker. The
-adapter runs from this checkout, so keep it in place. Logs go to
-`~/Library/Logs/t3-cloudflare`. The agent definition holds no credentials.
+To start the Cloudflare Hand and custom frontend auto-sync at login under
+launchd, enroll each role from `~/.local/share/t3-cloudflare-hand` (or this
+directory) after placing your mode-600 token at `~/.config/t3-cloudflare/machine`:
 
 ```sh
-launchctl print gui/$(id -u)/com.t3-cloudflare.machine
-launchctl kickstart -k gui/$(id -u)/com.t3-cloudflare.machine
-node launch-agent.mjs uninstall machine
+node launch-agent.mjs install hand https://YOUR-WORKER.workers.dev mbp-m4
+node launch-agent.mjs install frontend
 ```
 
-These show, restart and remove one role. Use `peer` for the bridge. Restarting
-drops a running job. Uninstall keeps credentials, links and logs. The agents run
-only while you are signed in. Docker and the linked T3 server must start on their own.
+Logs go to `~/Library/Logs/t3-cloudflare-hand.log` and
+`~/Library/Logs/t3-cloudflare-frontend.log`. The plists hold no credentials.
+
+```sh
+launchctl print gui/$(id -u)/com.jparklev.t3-cloudflare-hand
+launchctl kickstart -k gui/$(id -u)/com.jparklev.t3-cloudflare-hand
+node launch-agent.mjs uninstall hand
+```
 
 ## Run the local T3 web app
 

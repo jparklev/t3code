@@ -7,7 +7,7 @@ import { runAgent } from "./agent.ts";
 import { inference } from "./project.ts";
 import { openRevision } from "./revisions.ts";
 import { fork } from "./fork.ts";
-import { cloud } from "./peerRpc.ts";
+import { cloud } from "./targets.ts";
 import { execution } from "./execution.ts";
 import { resolveInstructions } from "./instructions.ts";
 import { createShell } from "./shell.ts";

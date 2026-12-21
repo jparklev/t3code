@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 import type { Board, Contracts } from "nanocode-ts";
-import { Delegation, type Target } from "./peerRpc.ts";
+import { Delegation, type Target } from "./targets.ts";
 
 const Plan = Schema.Struct({
   workspace: Schema.Literals(["project", "empty"]),

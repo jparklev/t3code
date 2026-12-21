@@ -21,9 +21,7 @@
     "sync:home": "node sync-home.mjs",
     "history": "node history.mjs",
     "seed": "node seed.mjs",
-    "hand": "node hand.mjs",
-    "peer": "node peer.ts",
-    "updater": "node update.mjs"
+    "hand": "node hand.mjs"
   },
   "dependencies": {
     "@cloudflare/containers": "0.3.7",

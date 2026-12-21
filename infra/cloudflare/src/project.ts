@@ -40,8 +40,8 @@ import { fork, merge, type Update } from "./fork.ts";
 import { projectTools, memory } from "./memory.ts";
 import { execute, interrupted, type Assignment, type ChildResult } from "./child.ts";
 import { openRevision, publish } from "./revisions.ts";
-import { applyEdits, changes, proposalKey, validate, type Edit } from "./proposal.ts";
-import { cloud, type Files, type Replacements, type Target } from "./peerRpc.ts";
+import { applyEdits, proposalKey, type Edit } from "./proposal.ts";
+import { cloud, type Target } from "./targets.ts";
 import boardModule from "nanocode-ts/nanocode_board.wasm";
 import nanocode from "nanocode-ts/nanocode_wasm.wasm";
 import { coordinate, delegation as makeDelegation } from "./delegate.ts";
@@ -812,31 +812,6 @@ export class Project extends DurableObject<Env> {
   async saveProposal(id: string, edits: Edit[]) {
     if (edits.length) this.ctx.storage.kv.put(proposalKey(id), edits);
   }
-  // Linked machines receive a bounded UTF-8 copy of the same base and overlays.
-  async checkout(run: string, id: string, needs: string[]): Promise<Files> {
-    const { revision, edits } = await this.source(run, id, needs);
-    const { files, read, links } = await openRevision(this.store(), revision, edits);
-    if (links || files.length > 1024 || files.reduce((n, f) => n + f.size, 0) > 512 * 1024)
-      throw new Error("Project exceeds linked machine limits.");
-    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-    const result = await Promise.all(
-      files.map(async ({ path, text }) => ({
-        path,
-        text: text ?? decoder.decode(await read(path)),
-      })),
-    );
-    validate(result);
-    return result;
-  }
-  async propose(run: string, id: string, needs: string[], files: Replacements) {
-    const key = proposalKey(id);
-    const { kv } = this.ctx.storage;
-    const saved = kv.get<Edit[]>(key);
-    if (saved) return saved;
-    const edits = changes(await this.checkout(run, id, needs), files);
-    if (edits.length) kv.put(key, edits);
-    return edits;
-  }
   async decide(key: string, accept: boolean) {
     if (!key.startsWith("proposal:")) return "Unknown proposal.";
     const storage = this.ctx.storage;
@@ -1418,7 +1393,6 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const needTargets =
       !job.fromAgent &&
       Boolean(
-        this.env.T3_PEER ||
         this.env.T3_OPUS ||
         this.env.T3_NEON ||
         this.env.T3_CLAUDE_PLAN === "1" ||

@@ -30,6 +30,7 @@ import {
   AttachmentUploadSigningKeyError,
   CloudflareWsRpcGroup as group,
   CloudProjectError,
+  PeerLinkThreadReadError,
   type CloudProjectRevisions,
   DEFAULT_SERVER_SETTINGS,
   SERVER_SETTINGS_DEFAULTS_DIGEST,
@@ -294,7 +295,6 @@ export const makeShellReader = Effect.gen(function* () {
 export const handlers = (
   instances: readonly string[],
   remote: boolean,
-  linked: boolean,
   storage: DurableObjectStorage,
   env: Env,
   hands: () => Promise<Hand[]>,
@@ -308,7 +308,7 @@ export const handlers = (
       const receipts = yield* CommandReceiptStoreV2;
       const turns = yield* Turns;
       const { revision, changed, serial, schedule } = turns;
-      const resources = yield* makeResources(storage, env, turns.peers, hands);
+      const resources = yield* makeResources(storage, env, hands);
       const artifactQueries = new ArtifactQueryRunner();
       const revisions = Effect.fn("CloudProject.revisions")(function* (
         projectId: ProjectId,
@@ -1064,22 +1064,31 @@ export const handlers = (
           settings: currentSettings(),
           providers: config.providers.map((entry) => ({ ...entry, skills: homeSkills })),
         };
-        return task || linked
+        return task
           ? {
               ...withSkills,
               environment: {
                 ...environment,
                 capabilities: {
                   ...environment.capabilities,
-                  ...(linked ? { peerLinks: true } : {}),
-                  ...(task ? { serverUpdateTask: task.id } : {}),
+                  serverUpdateTask: task.id,
                 },
               },
             }
           : withSkills;
       };
+      const noPeer = () =>
+        new PeerLinkThreadReadError({
+          reason: "unreachable",
+          label: null,
+          message: "Peer links are not enabled on Cloudflare.",
+        });
       return group.of({
-        ...turns.peers.reads,
+        "peerLinks.list": () => Effect.succeed({ links: [] }),
+        "peerLinks.names": () => Effect.succeed({ links: [] }),
+        "peerLinks.subscribeThread": () => Stream.fail(noPeer()),
+        "peerLinks.threadHistoryPage": () => Effect.fail(noPeer()),
+        "peerLinks.threadItem": () => Effect.fail(noPeer()),
         "attachments.createUploadUrl": Effect.fn("CloudProject.attachmentsCreateUploadUrl")(
           function* (input) {
             return yield* Effect.tryPromise({
@@ -1261,14 +1270,7 @@ export const handlers = (
                 bucket: env.REVISIONS,
                 cloudTest: env.CLOUD_TEST,
                 callConnector: (pid, tool, input) =>
-                  callConnector(
-                    pid,
-                    env.T3_CONNECTORS,
-                    disabledTools(storage, pid),
-                    turns.peers,
-                    tool,
-                    input,
-                  ),
+                  callConnector(pid, env.T3_CONNECTORS, disabledTools(storage, pid), tool, input),
                 currentRevision: async (pid) => env.PROJECT.getByName(pid).headRevision(),
               }),
             catch: (cause) =>

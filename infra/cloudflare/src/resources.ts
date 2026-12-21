@@ -17,8 +17,7 @@ import { ProjectionStoreV2 } from "../../../apps/server/src/orchestration-v2/Pro
 import { listArtifacts } from "./artifacts.ts";
 import { catalog, toolKey } from "./connectors.ts";
 import type { Hand } from "./machine.ts";
-import { cloud, cloudNeon, type Target } from "./peerRpc.ts";
-import type { Peers } from "./peers.ts";
+import { cloud, cloudNeon, type Target } from "./targets.ts";
 import { configuredShares, sameThread, type Ref } from "./threads.ts";
 import type { Turns } from "./turns.ts";
 import type { Env } from "./worker.ts";
@@ -82,7 +81,6 @@ export const inventory = Effect.fn("CloudProject.inventory")(function* (
     Env,
     "CLOUD_TEST" | "T3_OPUS" | "T3_NEON" | "T3_ADMIN" | "T3_CLAUDE_PLAN" | "T3_ANTIGRAVITY_PLAN"
   >,
-  peers: Pick<Peers, "links" | "targets">,
   hands: () => Promise<Hand[]>,
 ) {
   const machines = yield* Effect.tryPromise({ try: hands, catch: unreachable }).pipe(
@@ -122,19 +120,6 @@ export const inventory = Effect.fn("CloudProject.inventory")(function* (
       models: [],
     })),
     ...(cloudModels.length ? [agent(cloud, "online", "isolated", cloudModels)] : []),
-    ...peers
-      .links()
-      .filter((link) => link.environmentId !== cloud.environmentId)
-      .map((link) => {
-        const readOnly = link.access === "read-only";
-        return agent(
-          link,
-          link.status === "reachable" ? "online" : "offline",
-          // The bridge starts every thread supervised, whatever more the link allows.
-          readOnly ? "read-only" : "approval-required",
-          readOnly ? [] : peers.targets().filter((t) => t.environmentId === link.environmentId),
-        );
-      }),
   ] satisfies CloudProjectTarget[];
 });
 
@@ -152,7 +137,6 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
     | "T3_CLAUDE_PLAN"
     | "T3_ANTIGRAVITY_PLAN"
   >,
-  peers: Peers,
   hands: () => Promise<Hand[]>,
 ) {
   const projects = yield* ProjectStoreV2;
@@ -168,7 +152,7 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
     const [connectors, targets, artifacts] = yield* Effect.all(
       [
         catalog(projectId, env.T3_CONNECTORS),
-        inventory(projectId, env, peers, hands),
+        inventory(projectId, env, hands),
         Effect.tryPromise({
           try: () => listArtifacts(env.REVISIONS, projectId),
           catch: unreachable,
@@ -193,32 +177,24 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
       })),
     } satisfies CloudProjectResources;
   });
-  const read = (projectId: ProjectId) => peers.refresh().pipe(Effect.andThen(snapshot(projectId)));
+  const read = snapshot;
 
-  // The title comes from the thread where this host holds it. A linked thread must be readable now.
   const resolve = Effect.fn("CloudProject.resolveThread")(function* (
     projectId: ProjectId,
-    { environmentId, threadId, title }: Ref,
+    { environmentId, threadId }: Ref,
   ) {
-    if (environmentId === cloud.environmentId) {
-      const thread = yield* projections.findThread(threadId).pipe(Effect.orDie);
-      if (
-        !thread ||
-        thread.deletedAt ||
-        thread.archivedAt ||
-        thread.lineage.relationshipToParent === "subagent"
-      )
-        return yield* fail("That thread is not available.");
-      if (thread.projectId === projectId)
-        return yield* fail("This project can already read that thread.");
-      return { environmentId, threadId, title: thread.title };
-    }
-    yield* peers.machine(environmentId).pipe(
-      Effect.flatMap((client) => client.conversation({ environmentId, threadId })),
-      Effect.timeout("20 seconds"),
-      Effect.catch(() => fail("Could not read that thread. Check that its machine is online.")),
-    );
-    return { environmentId, threadId, title };
+    if (environmentId !== cloud.environmentId) return yield* fail("That thread is not available.");
+    const thread = yield* projections.findThread(threadId).pipe(Effect.orDie);
+    if (
+      !thread ||
+      thread.deletedAt ||
+      thread.archivedAt ||
+      thread.lineage.relationshipToParent === "subagent"
+    )
+      return yield* fail("That thread is not available.");
+    if (thread.projectId === projectId)
+      return yield* fail("This project can already read that thread.");
+    return { environmentId, threadId, title: thread.title };
   });
 
   const apply = Effect.fn("CloudProject.change")(function* (
@@ -265,7 +241,7 @@ export const makeResources = Effect.fn("CloudProject.makeResources")(function* (
         const current = executionDefaults(storage, projectId).target;
         if (
           ![current, "auto", "cloudflare"].includes(target) &&
-          !(yield* inventory(projectId, env, peers, hands)).some(
+          !(yield* inventory(projectId, env, hands)).some(
             ({ kind, id, status }) => kind === "machine" && id === target && status !== "offline",
           )
         )

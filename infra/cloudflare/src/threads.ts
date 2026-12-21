@@ -10,7 +10,7 @@ import {
 import type { Contracts } from "nanocode-ts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { cloud, modelIds, type Target } from "./peerRpc.ts";
+import { cloud, modelIds, type Target } from "./targets.ts";
 
 const key = Schema.String.check(Schema.isPattern(/^[\w.-]{1,64}$/));
 const ref = {

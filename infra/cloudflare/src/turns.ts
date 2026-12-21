@@ -1,8 +1,14 @@
 import { directory, linked, threadInput, signatureOf, isPost, sameThread } from "./threads.ts";
 import { threadShares } from "./resources.ts";
 import { proposalEvents, proposalKey, type Edit } from "./proposal.ts";
-import { childEvents, childTask, type Peers } from "./peers.ts";
-import { cloud, cloudCodex, cloudNeon, type Delegation } from "./peerRpc.ts";
+import {
+  childEvents,
+  childTask,
+  cloud,
+  cloudCodex,
+  cloudNeon,
+  type Delegation,
+} from "./targets.ts";
 import { releaseTask, type Releases } from "./releases.ts";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
@@ -620,7 +626,6 @@ const make = Effect.fn("Turns.make")(function* (
   env: Env,
   instances: readonly string[],
   releases: Releases,
-  peers: Peers,
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
   feedback?: FeedbackStore,
@@ -1378,13 +1383,13 @@ const make = Effect.fn("Turns.make")(function* (
     edits.length
       ? (text ?? "") + "\n\nProposed for review: " + edits.map((e) => e.path).join(", ")
       : undefined;
-  const stop = (task: Parameters<typeof peers.stop>[0]) =>
+  const stop = (task: { childThreadId: ThreadId | null }) =>
     task.childThreadId
       ? Effect.tryPromise({
           try: async () => env.PROJECT.getByName("child:" + task.childThreadId).stopChild(),
           catch: () => "Cannot stop the cloud child.",
         })
-      : peers.stop(task);
+      : Effect.fail("Unknown child thread.");
   const conversation = Effect.fn("Turns.conversation")(function* (
     id: string,
     requestId: string,
@@ -1416,8 +1421,6 @@ const make = Effect.fn("Turns.make")(function* (
         ? { matches: dir.search(input.query) }
         : { threads: dir.list(input.query, source) };
     const { environmentId } = input;
-    const local = environmentId === cloud.environmentId;
-    const sender = { environmentId: cloud.environmentId, threadId: source, title: thread.title };
     const denied = "Thread unavailable in this project.";
     const message = yield* projections.getRunMessage(source, runId);
     // Any thread the user attached in this conversation, or any thread on a linked peer, is allowed.
@@ -1430,34 +1433,29 @@ const make = Effect.fn("Turns.make")(function* (
             )
             .find((r) => "threadId" in r && sameThread(r, input))
         : undefined;
-    const peerLink = !local
-      ? peers.links().find((l) => l.environmentId === environmentId)
-      : undefined;
+    if (environmentId !== cloud.environmentId) {
+      if (!attached && !("threadId" in input && dir.shared(input)))
+        return yield* Effect.fail(denied);
+      return yield* Effect.fail("Linked T3 machines are not enabled on Cloudflare.");
+    }
     if ("threadId" in input) {
       if (input.threadId === source) return yield* Effect.fail("Choose another thread.");
-      const target = local ? yield* projections.findThread(input.threadId) : null;
-      const own = local
-        ? target?.projectId === projectId || !!attached
-        : !!(dir.remote(input) ?? attached) || (!!peerLink && peerLink.access !== "read-only");
-      if (!own && !peerLink && !dir.shared(input)) return yield* Effect.fail(denied);
+      const target = yield* projections.findThread(input.threadId);
+      const own = target?.projectId === projectId || !!attached;
+      if (!own && !dir.shared(input)) return yield* Effect.fail(denied);
       if (
-        local &&
-        (!target ||
-          target.deletedAt ||
-          target.archivedAt ||
-          (isPost(input) && target.lineage.relationshipToParent === "subagent"))
+        !target ||
+        target.deletedAt ||
+        target.archivedAt ||
+        (isPost(input) && target.lineage.relationshipToParent === "subagent")
       )
         return yield* Effect.fail(denied);
       if (!isPost(input)) {
-        if (local)
-          return name === "t3_thread_wait"
-            ? yield* dir.wait(input.threadId)
-            : { ...dir.latest(input.threadId), messages: dir.read(input.threadId) };
-        const client = yield* peers.machine(environmentId);
-        if (name === "t3_thread_wait") return yield* client.follow({ ...input, runId: null });
-        return yield* client.conversation(input);
+        return name === "t3_thread_wait"
+          ? yield* dir.wait(input.threadId)
+          : { ...dir.latest(input.threadId), messages: dir.read(input.threadId) };
       }
-      if (!own || (target && !cloudTargetFor(target.modelSelection.model)))
+      if (!own || !cloudTargetFor(target.modelSelection.model))
         return yield* Effect.fail("Send only to supported project threads.");
     }
     if (message?.createdBy !== "user")
@@ -1472,40 +1470,6 @@ const make = Effect.fn("Turns.make")(function* (
     if (!previous && Array.from(kv.list({ prefix })).length >= 10)
       return yield* Effect.fail("At most ten messages or launches per turn.");
     kv.put(key, signature);
-    if (!local) {
-      const client = yield* peers.machine(environmentId);
-      const result =
-        "title" in input
-          ? yield* client.launch({
-              parent: sender,
-              requestId: key,
-              independent: true,
-              input: {
-                machine: environmentId,
-                model: input.model,
-                title: input.title,
-                task: input.message,
-              },
-            })
-          : yield* client.conversation({
-              environmentId,
-              threadId: input.threadId,
-              send: { sender, requestId: key, message: input.message },
-            });
-      const ref = {
-        environmentId,
-        threadId: result.threadId,
-        title:
-          "title" in input
-            ? input.title
-            : (dir.remote(input)?.title ??
-              attached?.label ??
-              dir.shared(input)?.title ??
-              input.threadId),
-      };
-      dir.remember(ref);
-      return { ...linked(ref), runId: result.runId };
-    }
     // The message and run commit together. Replaying after a lost reply reuses both.
     return yield* serial(
       Effect.gen(function* () {
@@ -1739,50 +1703,7 @@ const make = Effect.fn("Turns.make")(function* (
       ]);
       return { status, result: summary };
     }
-    const files = dependencies
-      ? yield* Effect.promise(async () =>
-          project.checkout(requestId, callId, dependencies).catch(() => null),
-        )
-      : undefined;
-    if (files === null)
-      return {
-        error: "Could not snapshot this project. Check text, size, and prerequisite conflicts.",
-      };
-    return yield* peers.delegate(
-      run,
-      thread.title,
-      callId,
-      input,
-      previous,
-      files,
-      (task, output) =>
-        serial(
-          Effect.gen(function* () {
-            const edits =
-              dependencies && output
-                ? yield* Effect.promise(async () =>
-                    project.propose(requestId, callId, dependencies, output).catch(() => null),
-                  )
-                : [];
-            if (edits === null || (files && task.status === "completed" && !output)) {
-              const result =
-                "Could not record a safe proposal. Inspect the linked child before retrying.";
-              yield* sink.write({ events: childEvents({ ...task, status: "failed", result }) });
-              yield* changed;
-              return yield* Effect.fail(result);
-            }
-            const result = describe(task.result, edits);
-            yield* sink.write({
-              events: [
-                ...childEvents(result ? { ...task, result } : task),
-                ...proposalEvents(task, edits),
-              ],
-            });
-            yield* changed;
-            return result;
-          }),
-        ),
-    );
+    return { error: "Only Cloudflare targets are supported for delegation." };
   });
   const retitle = Effect.fn("Turns.retitle")(function* (
     threadId: ThreadId,
@@ -1968,7 +1889,6 @@ const make = Effect.fn("Turns.make")(function* (
     );
   });
   return {
-    peers,
     stop,
     delegate,
     conversation,
@@ -2000,12 +1920,7 @@ export const turnsLayer = (
   env: Env,
   instances: readonly string[],
   releases: Releases,
-  peers: Peers,
   kick?: () => void,
   scheduleTitle?: (threadId: ThreadId, message: string, force?: boolean) => void,
   feedback?: FeedbackStore,
-) =>
-  Layer.effect(
-    Turns,
-    make(storage, env, instances, releases, peers, kick, scheduleTitle, feedback),
-  );
+) => Layer.effect(Turns, make(storage, env, instances, releases, kick, scheduleTitle, feedback));

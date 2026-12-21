@@ -4,9 +4,8 @@ import boardModule from "nanocode-ts/nanocode_board.wasm";
 import { connectors, callConnector } from "./connectors.ts";
 import { disabledTools, projectRevisions, executionDefaults, inventory } from "./resources.ts";
 import type { CloudTestNamespace } from "./cloudTest.ts";
-import { Peers } from "./peers.ts";
 import { readHome } from "./instructions.ts";
-import { cloud, cloudCodex, cloudNeon, type Delegation, type Target } from "./peerRpc.ts";
+import { cloud, cloudCodex, cloudNeon, type Delegation, type Target } from "./targets.ts";
 import { FeedbackStore, parseFeedbackInput, type FeedbackReport } from "./feedback.ts";
 import { readRpcBytes } from "./rpcStream.ts";
 import type { Edit } from "./proposal.ts";
@@ -26,7 +25,6 @@ import {
 export { HandRelay, Project, TurnRunner };
 import type {
   DurableObjectState,
-  WebSocket as PeerSocket,
   DurableObjectNamespace,
   DurableObjectStorage,
   Request,
@@ -157,7 +155,6 @@ export interface Env extends Partial<Hosted> {
   REVISIONS: import("@cloudflare/workers-types").R2Bucket;
   CLOUD_TEST?: CloudTestNamespace;
   HANDS: DurableObjectNamespace<HandRelay>;
-  T3_PEER?: string;
   T3_CONNECTORS?: string;
   T3_THREAD_SHARES?: string;
   T3_OPUS?: string;
@@ -177,7 +174,6 @@ const runtime = (
   storage: DurableObjectStorage,
   env: Env,
   releases: Releases,
-  peers: Peers,
   hands: () => Promise<Hand[]>,
   feedback: FeedbackStore,
   kick?: () => void,
@@ -233,9 +229,9 @@ const runtime = (
     Receipts.layer,
   );
   return ManagedRuntime.make(
-    handlers(instances, !!env.T3_ADMIN, !!env.T3_PEER, storage, env, hands).pipe(
+    handlers(instances, !!env.T3_ADMIN, storage, env, hands).pipe(
       Layer.provideMerge(
-        turnsLayer(storage, env, instances, releases, peers, kick, scheduleTitle, feedback),
+        turnsLayer(storage, env, instances, releases, kick, scheduleTitle, feedback),
       ),
       Layer.provideMerge(Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)))),
       Layer.provide(
@@ -251,8 +247,6 @@ const runtime = (
 
 export class Environment extends DurableObject<Env> {
   private readonly releases;
-  private readonly peers;
-  private readonly bridges = new Map<PeerSocket, { events: EventTarget; close: () => void }>();
   private readonly machine;
   private readonly feedback;
   private readonly services;
@@ -274,12 +268,10 @@ export class Environment extends DurableObject<Env> {
         return board;
       }),
     );
-    this.peers = new Peers(ctx.storage);
     this.services = runtime(
       ctx.storage,
       env,
       this.releases,
-      this.peers,
       () => this.machine.hands(),
       this.feedback,
       () => {
@@ -289,60 +281,20 @@ export class Environment extends DurableObject<Env> {
         ctx.waitUntil(this.retitle(threadId, message, force).catch(() => {}));
       },
     );
-    const bridges = ctx.getWebSockets("peer").filter((ws) => ws.readyState === 1);
-    // A deploy can discard a bridge without running its close handler.
-    const live = new Set(bridges.map((ws) => ws.deserializeAttachment()));
-    for (const [id] of ctx.storage.kv.list({ prefix: "bridge:" }))
-      if (!live.has(id)) ctx.storage.kv.delete(id);
-    for (const ws of bridges) this.bridge(ws);
-  }
-
-  // Cloudflare delivers hibernating socket events to the object instead of the socket.
-  // Keep Effect's RPC protocol and rebuild only its in-memory transport on wake.
-  private bridge(ws: PeerSocket) {
-    const events = Object.assign(new EventTarget(), {
-      readyState: ws.readyState,
-      send: (data: string | Uint8Array<ArrayBuffer>) => ws.send(data),
-      close: () => ws.close(),
-    });
-    const socket = Effect.runSync(
-      Socket.fromWebSocket(Effect.succeed(events), { disableReconnects: true }),
-    );
-    const fiber = Effect.runFork(
-      this.peers.connect(socket, ws).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            this.bridges.delete(ws);
-            ws.close();
-          }),
-        ),
-      ),
-    );
-    this.bridges.set(ws, { events, close: () => Effect.runFork(Fiber.interrupt(fiber)) });
-  }
-  override webSocketMessage(ws: PeerSocket, data: string | ArrayBuffer) {
-    this.bridges.get(ws)?.events.dispatchEvent(Object.assign(new Event("message"), { data }));
-  }
-  override webSocketClose(ws: PeerSocket) {
-    this.bridges.get(ws)?.close();
-  }
-  override webSocketError(ws: PeerSocket) {
-    this.webSocketClose(ws);
   }
   async home() {
     return readHome(this.storage);
   }
   async connectors(projectId: string) {
     const off = disabledTools(this.storage, projectId);
-    return connectors(projectId, this.env.T3_CONNECTORS, off, this.peers);
+    return connectors(projectId, this.env.T3_CONNECTORS, off);
   }
   async callConnector(projectId: string, name: string, input: unknown) {
     const off = disabledTools(this.storage, projectId);
-    return callConnector(projectId, this.env.T3_CONNECTORS, off, this.peers, name, input);
+    return callConnector(projectId, this.env.T3_CONNECTORS, off, name, input);
   }
-  async targets() {
-    const linked = this.peers.targets().filter((t) => t.environmentId !== cloud.environmentId);
-    const local = [
+  async targets(): Promise<Target[]> {
+    return [
       ...(this.env.T3_ADMIN ||
       (this.env.CODEX_RELAY_PORT && this.env.CODEX_RELAY_TOKEN) ||
       this.env.OPENAI_API_KEY
@@ -355,7 +307,6 @@ export class Environment extends DurableObject<Env> {
         ? [cloudNeon]
         : []),
     ];
-    return [...local, ...linked];
   }
   async conversation(
     threadId: string,
@@ -390,12 +341,9 @@ export class Environment extends DurableObject<Env> {
     return executionDefaults(this.storage, projectId);
   }
   async inventory(projectId: string) {
-    const targets = this.peers
-      .refresh()
-      .pipe(Effect.andThen(inventory(projectId, this.env, this.peers, () => this.machine.hands())));
     return {
       execution: await this.execution(projectId),
-      targets: await Effect.runPromise(targets),
+      targets: await Effect.runPromise(inventory(projectId, this.env, () => this.machine.hands())),
     };
   }
   async onlineHands() {
@@ -516,19 +464,6 @@ export class Environment extends DurableObject<Env> {
             ).read("/workspace/" + relativePath, true),
           ),
       );
-    }
-    if (path === "/peer") {
-      if (
-        !this.env.T3_PEER ||
-        request.headers.get("Authorization") !== "Bearer " + this.env.T3_PEER ||
-        request.headers.get("upgrade")?.toLowerCase() !== "websocket"
-      )
-        return new Response(null, { status: 401 });
-      const { 0: client, 1: server } = new WebSocketPair();
-      this.ctx.acceptWebSocket(server, ["peer"]);
-      this.bridge(server);
-      const upgrade = { status: 101, webSocket: client };
-      return new Response(null, upgrade);
     }
     if (path === "/machine") {
       const authHeader = request.headers.get("Authorization");

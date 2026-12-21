@@ -385,7 +385,7 @@ import {
   readWindowedHistorySlice,
   readWindowedSnapshot,
 } from ${JSON.stringify(path.join(srcDir, "handlers.ts"))};
-import { cloud } from ${JSON.stringify(path.join(srcDir, "peerRpc.ts"))};
+import { cloud } from ${JSON.stringify(path.join(srcDir, "targets.ts"))};
 import { Project } from ${JSON.stringify(path.join(srcDir, "project.ts"))};
 import {
   decodeRpcStream,
@@ -1465,7 +1465,6 @@ export class ProdProjectDO extends Project {
         fakeEnv,
         [cloud.modelSelection.instanceId],
         { enqueue: async () => {} },
-        { get: () => null },
         () => {},
         () => {},
         null,

@@ -1,7 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { Board, type Contracts } from "nanocode-ts";
-import { cloud } from "./peerRpc.ts";
+import { cloud } from "./targets.ts";
 
 export type FeedbackKind = "bug" | "kink" | "improvement";
 

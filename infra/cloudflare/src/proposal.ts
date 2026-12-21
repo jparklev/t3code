@@ -8,7 +8,7 @@ import {
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type { FileSystem } from "nanocode-ts/bash";
-import type { Files, Replacements } from "./peerRpc.ts";
+import type { Files, Replacements } from "./targets.ts";
 
 export type Edit = { path: string; before: string | null; after: string | null };
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

@@ -1,7 +1,6 @@
 import { unpack, validCommand } from "./cloud-test/commands.ts";
 import { checkoutStream } from "./src/checkout.ts";
 import { Machines } from "./src/machine.ts";
-import { cloud } from "./src/peerRpc.ts";
 import { inventory } from "./src/resources.ts";
 import { openRevision, publish } from "./src/revisions.ts";
 import { fork, merge, listing } from "./src/fork.ts";
@@ -1015,12 +1014,7 @@ it.live("keeps project shares, grants, run defaults and file history across rest
         },
       ],
       execution: { target: "cloudflare", timeoutSeconds: 900 },
-      targets: yield* inventory(
-        projectId,
-        {},
-        { links: () => [], targets: () => [] },
-        async () => [],
-      ),
+      targets: yield* inventory(projectId, {}, async () => []),
     });
     const grant = (tools: string[], enabled: boolean) =>
       client["cloudProject.updateResources"]({
@@ -1070,28 +1064,7 @@ it.effect("keeps Hand and T3 link grants apart when one computer has both", () =
         getByName: (name: string) => ({ status: async () => ({ hands: connected[name] }) }),
       } as never,
     );
-    const date = yield* DateTime.now;
-    const link = (id: string, access: "full-access" | "read-only", up = true) => ({
-      environmentId: EnvironmentId.make(id),
-      label: "lab-1",
-      urls: [],
-      access,
-      linkedAt: date,
-      expiresAt: date,
-      lastReachedAt: null,
-      lastError: null,
-      status: up ? ("reachable" as const) : ("unreachable" as const),
-    });
-    const links = [
-      link("env-lab", "full-access"),
-      link("env-reader", "read-only"),
-      link("env-down", "full-access", false),
-    ];
-    const peers = {
-      links: () => links,
-      targets: () => links.map(({ environmentId }) => ({ ...cloud, environmentId })),
-    };
-    const targets = yield* inventory("project", {}, peers, () => machines.hands());
+    const targets = yield* inventory("project", {}, () => machines.hands());
     NodeAssert.deepEqual(
       targets.map((t) => [t.kind, t.id, t.status, t.access, t.capabilities.join()]),
       [
@@ -1099,9 +1072,6 @@ it.effect("keeps Hand and T3 link grants apart when one computer has both", () =
         ["container", "cloudflare", "offline", "isolated", "files,commands"],
         ["machine", "lab-1", "online", "full-access", "files,commands"],
         ["machine", "old", "offline", "full-access", "files,commands"],
-        ["agent", "env-lab", "online", "approval-required", "tasks,project-files,threads"],
-        ["agent", "env-reader", "online", "read-only", "threads"],
-        ["agent", "env-down", "offline", "approval-required", "tasks,project-files,threads"],
       ],
     );
   }),

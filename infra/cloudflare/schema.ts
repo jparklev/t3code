@@ -30,12 +30,9 @@ export const generate = Effect.gen(function* () {
   const escapeScript = (code: string) => code.replace(/<\/script/gi, "<\\/script");
   const d3 = escapeScript(yield* fs.readFileString(d3Path));
   const plot = escapeScript(yield* fs.readFileString(plotPath));
-  const encodeBundle = Schema.encodeEffect(
-    Schema.fromJsonString(Schema.Struct({ d3: Schema.String, plot: Schema.String })),
-  );
   yield* fs.writeFileString(
-    import.meta.dirname + "/plot-bundle.json",
-    yield* encodeBundle({ d3, plot }),
+    import.meta.dirname + "/plot-bundle.txt",
+    `<script>${d3}</script><script>${plot}</script>`,
   );
 }).pipe(Effect.provide(layerMemory));
 if (import.meta.main) NodeRuntime.runMain(Effect.provide(generate, NodeServices.layer));
