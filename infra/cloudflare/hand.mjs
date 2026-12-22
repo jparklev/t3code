@@ -154,6 +154,23 @@ const writable = (rawPath) => {
 
 const run = NodeUtil.promisify(NodeChildProcess.execFile);
 const gib = (bytes) => Math.round((bytes / 2 ** 30) * 10) / 10;
+// What sets this machine apart, so agents can send each part of a job to the right one.
+const about = {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- A standalone script, without Effect.
+  cpu: `${NodeOS.cpus()[0]?.model.trim()}, ${NodeOS.platform()} ${NodeOS.arch()}`,
+  tools: NodeChildProcess.execFileSync("bash", [
+    "-c",
+    `for tool in forge cargo bazel lake uv node pnpm swift xcodebuild ffmpeg agent-browser google-chrome nvidia-smi; do
+       command -v $tool >/dev/null && echo $tool
+     done
+     [ -w /var/run/docker.sock ] && echo docker
+     [ -d "/Applications/Google Chrome.app" ] && echo google-chrome
+     true`,
+  ])
+    .toString()
+    .trim()
+    .split("\n"),
+};
 async function load() {
   const total = NodeOS.totalmem();
   // macOS reports only untouched pages as free, so ask it how much it could reclaim.
@@ -164,6 +181,7 @@ async function load() {
       : NodeOS.freemem();
   const disk = await NodeFSP.statfs(cwd);
   return {
+    ...about,
     cores: NodeOS.cpus().length,
     load1m: Math.round(NodeOS.loadavg()[0] * 10) / 10,
     memoryGiB: gib(total),

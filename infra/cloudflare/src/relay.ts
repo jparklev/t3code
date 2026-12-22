@@ -22,6 +22,8 @@ const textEncoder = new TextEncoder();
 
 // What a Hand measures about its machine and sends with each liveness reply.
 export type Load = {
+  cpu?: string;
+  tools?: string[];
   cores: number;
   load1m: number;
   memoryGiB: number;

@@ -1426,6 +1426,7 @@ it.live("attaches a real Nanocode Hand, with its load, claims and T3 threads", (
     NodeAssert.equal(targets[0].claims[0].threadId, "a");
     for (const field of ["cores", "memoryGiB", "freeGiB", "diskFreeGiB"])
       NodeAssert.ok(targets[0].load[field] > 0, field);
+    NodeAssert.ok(targets[0].load.cpu && targets[0].load.tools.includes("node"));
 
     const link = { environmentId: "env-lab", threadId: "t1" };
     NodeAssert.match((yield* fleet("t3_thread_read", link)).error, /Unknown environment/);
