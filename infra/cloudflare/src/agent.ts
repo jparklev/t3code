@@ -766,8 +766,14 @@ export async function runAgent(input: {
       try {
         result = await runtime.drive(input.requestId);
       } catch (err) {
-        if (yielded && !cancelled) {
+        if (cancelled) return null;
+        if (yielded) {
           input.onYield?.();
+          return null;
+        }
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        if (/durability store operation was not committed|agent runtime is closed/i.test(msg)) {
+          input.onRetry?.(lastNote || "runtime retry");
           return null;
         }
         throw err;

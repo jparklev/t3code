@@ -874,7 +874,12 @@ export class ProdProjectDO extends Project {
     await this.setupThreadJob(makeJob(req401), 1);
     this.ctx.storage.kv.put("failures", 0);
     const before401Marks = progressMarksLog.length;
-    await runSlice(1, { session: sid401, requestId: req401, totalTools: 0, http401: true });
+    let error401 = "";
+    try {
+      await runSlice(1, { session: sid401, requestId: req401, totalTools: 0, http401: true });
+    } catch (err) {
+      error401 = err instanceof Error ? err.message : String(err ?? "");
+    }
     const marksDuring401 = progressMarksLog.length - before401Marks;
     const failuresAfter401 = this.ctx.storage.kv.get("failures") ?? 0;
 
@@ -1592,7 +1597,7 @@ export class ProdProjectDO extends Project {
 
     return {
       partA: { slicesRun, finalReply, maxFailure: partAMaxFailure },
-      partB: { marksDuring401, failuresAfter401 },
+      partB: { marksDuring401, failuresAfter401, error401 },
       partC: { y1Yielded: y1.sawYield, y1Text: y1.text, y2Text: y2.text },
       partD: { d1Text: d1.text, d2Text, fetchCalledOnReopen },
       partE: {
@@ -2532,7 +2537,7 @@ export default {
               };
               wasm: {
                 partA: { slicesRun: number; finalReply: string | null; maxFailure: number };
-                partB: { marksDuring401: number; failuresAfter401: number };
+                partB: { marksDuring401: number; failuresAfter401: number; error401: string };
                 partC: { y1Yielded: boolean; y1Text: string | null; y2Text: string | null };
                 partD: {
                   d1Text: string | null;
@@ -2694,6 +2699,7 @@ export default {
             expect(recRes.wasm.partA.maxFailure).toBe(0);
             expect(recRes.wasm.partB.marksDuring401).toBe(0);
             expect(recRes.wasm.partB.failuresAfter401).toBe(1);
+            expect(recRes.wasm.partB.error401).toContain("HTTP 401");
             expect(recRes.wasm.partC.y1Yielded).toBe(true);
             expect(recRes.wasm.partC.y1Text).toBeNull();
             expect(recRes.wasm.partC.y2Text).toBe("WASM_DONE");
