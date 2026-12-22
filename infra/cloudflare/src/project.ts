@@ -47,6 +47,7 @@ import {
   readRpcBytes,
 } from "./rpcStream.ts";
 import { codexSocket, planModel, type Hosted } from "./hosted.ts";
+import { environmentOf } from "./environment.ts";
 import { execution } from "./execution.ts";
 import { connectHands, createLocalHand, type HandExecutor } from "./machine.ts";
 import { discoverProjectSkills, resolveInstructions, type HomeBundle } from "./instructions.ts";
@@ -552,7 +553,7 @@ export class Project extends DurableObject<Env> {
         actor: "agent:coordinator",
       });
       try {
-        const host = this.env.ENVIRONMENT.getByName("default");
+        const host = environmentOf(this.env);
         const batch = "delegate:" + run + ":" + pending.call;
         const result = await coordinate(
           board,
@@ -912,11 +913,7 @@ export class Project extends DurableObject<Env> {
               try {
                 if (!item.exhausted)
                   await this.env.PROJECT.getByName(item.projectId).recover(item.requestId);
-                await this.env.ENVIRONMENT.getByName("default").finish(
-                  item.threadId,
-                  item.requestId,
-                  item.result,
-                );
+                await environmentOf(this.env).finish(item.threadId, item.requestId, item.result);
                 delivered = true;
                 const cur = storage.kv.get<PendingFinish[]>("pendingFinishes") ?? [];
                 storage.kv.put(
@@ -1086,7 +1083,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
       },
     };
     // A handle to a restarted object stays broken, so ask for a new one each time.
-    const host = () => this.env.ENVIRONMENT.getByName("default");
+    const host = () => environmentOf(this.env);
     const auth = inference(this.env)[job.selection.instanceId];
     if (!auth) return { ok: false, text: "Missing inference credentials." };
     const needTargets =

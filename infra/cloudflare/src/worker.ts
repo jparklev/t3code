@@ -71,8 +71,8 @@ import { Turns, turnsLayer } from "./turns.ts";
 import { hosted, type Hosted } from "./hosted.ts";
 import { getAssetSigningSecret, handleAttachmentUpload, serveArtifactAsset } from "./artifacts.ts";
 import { browser } from "./browser.ts";
-import { readPage } from "./copy.ts";
-import { environment } from "./environment.ts";
+import { copyFrom, readPage, type Page } from "./copy.ts";
+import { environment, environmentOf } from "./environment.ts";
 import { Fleet } from "./fleet.ts";
 import { front } from "./front.ts";
 import {
@@ -244,15 +244,17 @@ const runtime = (
 };
 
 export class Environment extends DurableObject<Env> {
-  private readonly machine;
-  private readonly fleet;
-  private readonly feedback;
-  private readonly services;
+  private readonly machine!: Machines;
+  private readonly fleet!: Fleet;
+  private readonly feedback!: FeedbackStore;
+  private readonly services!: ReturnType<typeof runtime>;
   private readonly storage;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.storage = ctx.storage;
+    // Once frozen, this object only gives out its data. Everything else fails until it is thawed.
+    if (ctx.storage.kv.get("frozen")) return;
     this.machine = new Machines(ctx.storage, env.HANDS);
     this.fleet = new Fleet(ctx.storage, env, this.machine);
     this.feedback = new FeedbackStore(() =>
@@ -386,7 +388,8 @@ export class Environment extends DurableObject<Env> {
   async finish(threadId: string, runId: string, result: Answer) {
     await this.services.runPromise(Effect.flatMap(Turns, (t) => t.finish(threadId, runId, result)));
   }
-  override alarm() {
+  override async alarm() {
+    if (this.storage.kv.get("frozen")) return;
     return this.services.runPromise(Effect.flatMap(Turns, (turns) => turns.alarm));
   }
   private retitle(threadId: ThreadId, message: string, force = false) {
@@ -395,9 +398,37 @@ export class Environment extends DurableObject<Env> {
     );
   }
 
-  // Only a Worker bound to this namespace can call this; no route reaches it.
+  // For move.ts. Only a Worker bound to this namespace can call these; no route reaches them.
   copyPage(table?: string, after?: number) {
     return readPage(this.storage, table, after);
+  }
+  async freeze(on: boolean) {
+    if (!on && this.storage.kv.get("copying")) throw new Error("The copy did not finish.");
+    this.storage.kv.put("frozen", on);
+    await (on
+      ? this.storage.deleteAlarm()
+      : this.storage.setAlarm(DateTime.toEpochMillis(DateTime.nowUnsafe())));
+    await this.storage.sync();
+    this.ctx.abort(on ? "frozen" : "thawed");
+  }
+  async become(name: string) {
+    const { kv, sql } = this.storage;
+    if (
+      !kv.get("frozen") ||
+      (!kv.get("copying") &&
+        sql.exec("SELECT 1 FROM orchestration_events LIMIT 1").toArray().length)
+    )
+      throw new Error("Only a new, frozen environment can be filled.");
+    await this.storage.deleteAll();
+    kv.put("frozen", true);
+    kv.put("copying", true);
+    const source = this.env.ENVIRONMENT.getByName(name);
+    const counts = await copyFrom(
+      this.storage,
+      (table, after) => source.copyPage(table, after) as Promise<Page>,
+    );
+    kv.delete("copying");
+    return counts;
   }
   addMachine(name: string) {
     return this.machine.add(name);
@@ -406,6 +437,7 @@ export class Environment extends DurableObject<Env> {
     return this.handle(request) as unknown as Promise<import("@cloudflare/workers-types").Response>;
   }
   private async handle(request: Request) {
+    if (this.storage.kv.get("frozen")) return new Response("Moving.", { status: 503 });
     const path = new URL(request.url).pathname;
     const hookMatch = path.match(/^\/api\/hooks\/([^/]+)\/([^/]+)$/);
     if (hookMatch && ["POST", "PUT", "PATCH", "GET"].includes(request.method)) {
@@ -780,7 +812,7 @@ export default {
       // Straight to its relay, so a restart of the environment leaves Hands and commands alone.
       const query = new URL(request.url).searchParams;
       const name = query.get("name") ?? "";
-      const host = env.ENVIRONMENT.getByName("default");
+      const host = environmentOf(env);
       const known = await host.addMachine(name).catch((error: Error) => {
         // After a deploy the environment can run older code for a day; code from before addMachine attaches Hands itself.
         if (error.message.includes("does not implement")) return null;
@@ -808,6 +840,6 @@ export default {
       !path.startsWith("/api/attachments/upload/")
     )
       return new Response(null, { status: 404 });
-    return env.ENVIRONMENT.getByName("default").fetch(request);
+    return environmentOf(env).fetch(request);
   },
 };

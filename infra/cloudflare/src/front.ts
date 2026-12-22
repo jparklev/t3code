@@ -1,5 +1,5 @@
 import type { Fetcher, Request } from "@cloudflare/workers-types";
-import { environment } from "./environment.ts";
+import { environment, environmentOf } from "./environment.ts";
 import type { Env } from "./worker.ts";
 
 const cors = {
@@ -17,7 +17,7 @@ export async function front(request: Request, env: Pick<Env, "ENVIRONMENT">) {
     return new Response(null, { status: 204, headers: cors });
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   if (path === "/.well-known/t3/environment") return Response.json(environment, { headers: cors });
-  const response = await env.ENVIRONMENT.getByName("default").fetch(request);
+  const response = await environmentOf(env).fetch(request);
   if (response.status === 101) return response;
   const headers = new Headers(response.headers);
   for (const [key, value] of Object.entries(cors)) headers.set(key, value);

@@ -1,0 +1,12 @@
+{
+  "name": "t3-move",
+  "main": "src/move.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [
+      { "name": "ENVIRONMENT", "class_name": "Environment", "script_name": "t3-nanocode" },
+    ],
+  },
+}

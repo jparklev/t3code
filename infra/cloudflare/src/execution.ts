@@ -1,8 +1,9 @@
 import type { Contracts } from "nanocode-ts";
+import { environmentOf } from "./environment.ts";
 import type { Env } from "./worker.ts";
 
 export function execution(env: Env, projectId: string) {
-  const host = env.ENVIRONMENT.getByName("default");
+  const host = environmentOf(env);
   const tools: Contracts.HostTool[] = [
     {
       name: "execution_targets",

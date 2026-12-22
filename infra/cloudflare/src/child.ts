@@ -12,6 +12,7 @@ import { execution } from "./execution.ts";
 import { resolveInstructions } from "./instructions.ts";
 import { createShell } from "./shell.ts";
 import { threadTools } from "./threads.ts";
+import { environmentOf } from "./environment.ts";
 import type { Edit } from "./proposal.ts";
 import type { Env } from "./worker.ts";
 
@@ -62,7 +63,7 @@ export async function execute(
     if (env.T3_ADMIN || env.CLOUD_TEST) native = execution(env, task.projectId);
   }
   const fs = workspace?.fs ?? SqlFileSystem.create(sql, { scope: task.threadId });
-  const host = env.ENVIRONMENT.getByName("default");
+  const host = environmentOf(env);
   const home = await host.home();
   const shell = await createShell(fs, { python: env.PYTHON, home });
   const projectInstructions = await resolveInstructions(fs, home);
