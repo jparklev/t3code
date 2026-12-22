@@ -28,7 +28,7 @@
     "@effect/sql-sqlite-do": "catalog:",
     "@t3tools/contracts": "workspace:*",
     "effect": "catalog:",
-    "nanocode-ts": "git+https://github.com/jparklev/nanocode-ts.git#dist-3938de5"
+    "nanocode-ts": "git+https://github.com/jparklev/nanocode-ts.git#dist-8bfe177"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "catalog:",
