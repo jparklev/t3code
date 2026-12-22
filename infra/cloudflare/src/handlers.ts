@@ -75,7 +75,8 @@ import * as Result from "effect/Result";
 import { recordThreadOpen } from "../../../packages/shared/src/paletteSearch.ts";
 import { createOrchestrationV2TurnItemVisibility } from "../../../packages/shared/src/orchestrationV2Timeline.ts";
 import { applyServerSettingsPatch } from "../../../packages/shared/src/serverSettings.ts";
-import { auth, environment, readSettings } from "./browser.ts";
+import { auth, readSettings } from "./browser.ts";
+import { environment } from "./environment.ts";
 import { discoverHomeSkills, mergeSkills, readHome, toAgentToolsSkills } from "./instructions.ts";
 import { selectionEvents, threadCreated, Turns } from "./turns.ts";
 import { provider, reasoning } from "./models.ts";
@@ -119,7 +120,9 @@ const synchronized =
       Stream.flattenIterable,
     );
 
-const CF_SNAPSHOT_ITEM_LIMIT = 400;
+// Opening a thread sends its latest items; scrolling up loads the rest in larger pages.
+const CF_SNAPSHOT_ITEM_LIMIT = 100;
+const CF_HISTORY_ITEM_LIMIT = 400;
 const decodeTurnItemJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2TurnItemJson),
 );
@@ -247,13 +250,13 @@ export const readWindowedHistorySlice = Effect.fn("Cloudflare.readWindowedHistor
       ? storage.sql.exec<{ payload_json: string; ordinal: number }>(
           "SELECT payload_json, ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id = ? ORDER BY ordinal DESC, turn_item_id DESC LIMIT ?",
           threadId,
-          CF_SNAPSHOT_ITEM_LIMIT,
+          CF_HISTORY_ITEM_LIMIT,
         )
       : storage.sql.exec<{ payload_json: string; ordinal: number }>(
           "SELECT payload_json, ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND ordinal <= ? ORDER BY ordinal DESC, turn_item_id DESC LIMIT ?",
           threadId,
           anchorOrdinal,
-          CF_SNAPSHOT_ITEM_LIMIT,
+          CF_HISTORY_ITEM_LIMIT,
         )
   )
     .toArray()

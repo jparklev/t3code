@@ -24,6 +24,7 @@ const textEncoder = new TextEncoder();
 export type Load = {
   cpu?: string;
   tools?: string[];
+  notes?: string;
   cores: number;
   load1m: number;
   memoryGiB: number;

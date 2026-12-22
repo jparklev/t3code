@@ -160,7 +160,7 @@ const about = {
   cpu: `${NodeOS.cpus()[0]?.model.trim()}, ${NodeOS.platform()} ${NodeOS.arch()}`,
   tools: NodeChildProcess.execFileSync("bash", [
     "-c",
-    `for tool in forge cargo bazel lake uv node pnpm swift xcodebuild ffmpeg agent-browser google-chrome nvidia-smi; do
+    `for tool in forge cargo bazel lake uv node pnpm swift xcodebuild ffmpeg agent-browser ardia google-chrome nvidia-smi; do
        command -v $tool >/dev/null && echo $tool
      done
      [ -w /var/run/docker.sock ] && echo docker
@@ -171,6 +171,8 @@ const about = {
     .trim()
     .split("\n"),
 };
+// Lasting facts agents write down: which accounts are signed in, which apps and data are here.
+const notesPath = NodePath.join(NodeOS.homedir(), ".config/t3-machine.md");
 async function load() {
   const total = NodeOS.totalmem();
   // macOS reports only untouched pages as free, so ask it how much it could reclaim.
@@ -182,6 +184,7 @@ async function load() {
   const disk = await NodeFSP.statfs(cwd);
   return {
     ...about,
+    notes: (await NodeFSP.readFile(notesPath, "utf8").catch(() => "")).slice(0, 4000),
     cores: NodeOS.cpus().length,
     load1m: Math.round(NodeOS.loadavg()[0] * 10) / 10,
     memoryGiB: gib(total),

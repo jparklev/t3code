@@ -1,0 +1,16 @@
+{
+  // The address clients use. Deploy after t3-nanocode, which holds the Durable Objects.
+  "name": "t3-cloud",
+  "main": "src/front.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "minify": true,
+  "services": [{ "binding": "MAIN", "service": "t3-nanocode" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "ENVIRONMENT", "class_name": "Environment", "script_name": "t3-nanocode" },
+    ],
+  },
+}

@@ -70,8 +70,10 @@ import { Turns, turnsLayer } from "./turns.ts";
 
 import { hosted, type Hosted } from "./hosted.ts";
 import { getAssetSigningSecret, handleAttachmentUpload, serveArtifactAsset } from "./artifacts.ts";
-import { browser, environment } from "./browser.ts";
+import { browser } from "./browser.ts";
+import { environment } from "./environment.ts";
 import { Fleet } from "./fleet.ts";
+import { front } from "./front.ts";
 import {
   handlers,
   makeShellReader,
@@ -764,9 +766,6 @@ async function handleFrontendBundle(request: Request, env: Env) {
 export default {
   async fetch(request: Request, env: Env) {
     const path = new URL(request.url).pathname;
-    // The stock web client sends trace batches even with tracing disabled. Discard locally.
-    if (path === "/api/observability/v1/traces" && request.method === "POST")
-      return new Response(null, { status: 204 });
     if (path === "/machine") {
       const expected = env.T3_ADMIN ? env.T3_MACHINE : env.T3_TOKEN;
       if (!(await bearerMatches(request.headers.get("Authorization"), expected)))
@@ -787,22 +786,7 @@ export default {
       return attachHand(env.HANDS, name, query.get("probe") === "1");
     }
     if (path === "/machine/frontend" && env.T3_ADMIN) return handleFrontendBundle(request, env);
-    if (env.T3_ADMIN) {
-      const cors = {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "*",
-        "Access-Control-Max-Age": "600",
-      };
-      if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
-      if (path === "/.well-known/t3/environment")
-        return Response.json(environment, { headers: cors });
-      const response = await env.ENVIRONMENT.getByName("default").fetch(request);
-      if (response.status === 101) return response;
-      const headers = new Headers(response.headers);
-      for (const [key, value] of Object.entries(cors)) headers.set(key, value);
-      return new Response(response.body, { status: response.status, headers });
-    }
+    if (env.T3_ADMIN || path === "/api/observability/v1/traces") return front(request, env);
     if (path === "/.well-known/t3/environment") return Response.json(environment);
     if (
       ![

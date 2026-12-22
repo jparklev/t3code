@@ -24,6 +24,8 @@ import {
   AuthTokenExchangeGrantType,
   ChatAttachmentId,
   CommandId,
+  ORCHESTRATION_PROTOCOL_VERSION,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ComposerContextId,
   EnvironmentId,
   MessageId,
@@ -245,6 +247,14 @@ it.live(
           const observer = yield* connect(port, token);
           const config = yield* client["server.getConfig"]({});
           NodeAssert.equal(config.environment.environmentId, "cloudflare");
+          NodeAssert.equal(
+            config.environment.orchestrationProtocolVersion,
+            ORCHESTRATION_PROTOCOL_VERSION,
+          );
+          NodeAssert.equal(
+            config.environment.capabilities.fileAttachments?.maxUploadBytes,
+            PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+          );
           const initial = Option.getOrThrow(
             yield* Stream.runHead(observer.subscribeServerConfig({})),
           );
@@ -1347,6 +1357,8 @@ it.live("attaches a real Nanocode Hand, with its load, claims and T3 threads", (
       payload_json: JSON.stringify({ text: "It's the Bazel cache. " + "x".repeat(9000) }),
     });
     db.close();
+    yield* fs.makeDirectory(path.join(root, ".config"));
+    yield* fs.writeFileString(path.join(root, ".config/t3-machine.md"), "Mail is signed in.");
     const handle = yield* spawner.spawn(
       ChildProcess.make(
         process.execPath,
@@ -1354,6 +1366,7 @@ it.live("attaches a real Nanocode Hand, with its load, claims and T3 threads", (
         {
           env: {
             ...process.env,
+            HOME: root,
             T3CODE_HOME: root,
             T3CODE_HAND_TOKEN: token,
             T3CODE_HAND_ROOTS: root,
@@ -1427,6 +1440,7 @@ it.live("attaches a real Nanocode Hand, with its load, claims and T3 threads", (
     for (const field of ["cores", "memoryGiB", "freeGiB", "diskFreeGiB"])
       NodeAssert.ok(targets[0].load[field] > 0, field);
     NodeAssert.ok(targets[0].load.cpu && targets[0].load.tools.includes("node"));
+    NodeAssert.equal(targets[0].load.notes, "Mail is signed in.");
 
     const link = { environmentId: "env-lab", threadId: "t1" };
     NodeAssert.match((yield* fleet("t3_thread_read", link)).error, /Unknown environment/);

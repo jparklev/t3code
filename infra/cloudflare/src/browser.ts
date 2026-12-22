@@ -1,9 +1,6 @@
 import type { DurableObjectStorage, Request } from "@cloudflare/workers-types";
 import {
   DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  ORCHESTRATION_PROTOCOL_VERSION,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ServerSettings,
   authScopeResponse,
   type ServerConfig,
@@ -19,30 +16,6 @@ export const readSettings = (storage: DurableObjectStorage): ServerSettings =>
     decodeSettings(storage.kv.get<unknown>("settings")),
     () => DEFAULT_SERVER_SETTINGS,
   );
-
-export const environment: ServerConfig["environment"] = {
-  environmentId: EnvironmentId.make("cloudflare"),
-  label: "Cloudflare",
-  platform: { os: "unknown", arch: "other" },
-  serverVersion: "0.1.16-cloudflare",
-  orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
-  capabilities: {
-    repositoryIdentity: false,
-    connectionProbe: true,
-    oneTimeSchedules: true,
-    scheduledTaskThreadModes: true,
-    scheduledTaskGateScripts: true,
-    cloudProjectResources: true,
-    attachmentUploads: true,
-    fileAttachments: { maxUploadBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES },
-    inlineMessageContext: true,
-    sideChats: true,
-    threadSettlement: true,
-    threadSnooze: true,
-    threadGroups: true,
-    threadStop: true,
-  },
-};
 
 export const auth: ServerConfig["auth"] = {
   policy: "loopback-browser",

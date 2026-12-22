@@ -131,9 +131,14 @@ export async function hosted(
     });
   }
   if (admin && path === "/admin/status") {
-    const status = await plans(env, account).status();
+    const [status, trace] = await Promise.all([
+      plans(env, account).status(),
+      // oxlint-disable-next-line effecttsgo/global-fetch -- The hosted Worker's admin routes run outside Effect.
+      fetch("https://www.cloudflare.com/cdn-cgi/trace").then((r) => r.text()),
+    ]);
     return ok({
       version: env.VERSION?.id,
+      colo: /colo=(\w+)/.exec(trace)?.[1],
       machines,
       codex: status.codex.state === "authenticated",
       antigravity: status.antigravity.state === "authenticated",

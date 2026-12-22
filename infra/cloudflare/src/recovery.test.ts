@@ -2411,9 +2411,9 @@ export default {
             // Regression 9: Large-thread SQLite windowing bounds snapshot & history to <=400 items without compound UNIONs
             expect(recRes.windowed).toEqual({
               snapHasMore: true,
-              snapCursorItem: "item-0301",
-              snapItemCount: 400,
-              snapFirstOrdinal: 301,
+              snapCursorItem: "item-0601",
+              snapItemCount: 100,
+              snapFirstOrdinal: 601,
               snapLastOrdinal: 700,
               historyItemCount: 400,
               historyFirstOrdinal: 51,
