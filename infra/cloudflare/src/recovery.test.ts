@@ -246,6 +246,75 @@ describe("rpcStream codec and atomic 32 MiB merge", () => {
     await expect(decodeRpcStream(truncated)).rejects.toThrow(/Unexpected end/);
   });
 
+  it("refuses a write past 32 MiB so the turn stays mergeable and files can still be deleted", async () => {
+    const db = Sql.open(":memory:");
+    try {
+      const MiB = 1024 * 1024;
+      const seed = filled(10 * MiB, 7);
+      const open = () =>
+        fork(
+          db,
+          "budget",
+          [{ path: "seed.bin", size: seed.length, mode: 0o644 }],
+          async () => seed,
+        );
+      const branch = await open();
+      // An identical rewrite changes nothing, so it must not use up the budget.
+      await branch.fs.write("/workspace/seed.bin", seed);
+      for (let i = 0; i < 8; i++)
+        await branch.fs.write(`/workspace/copy-${i}.bin`, filled(4 * MiB, i));
+      await expect(branch.fs.write("/workspace/one-more", filled(1, 1))).rejects.toThrow(
+        /32 MiB.*Delete files/,
+      );
+      await expect(branch.fs.write("/workspace/copy-0.bin", filled(1, 1), true)).rejects.toThrow(
+        /32 MiB/,
+      );
+      await branch.fs.mkdir("/tmp");
+      await branch.fs.write("/tmp/outside.bin", filled(MiB, 1));
+      expect(await branch.updates()).toHaveLength(8);
+
+      // Moving a project file counts its old and new bytes: 20 MiB here, so 12 MiB is left.
+      const moved = await fork(
+        db,
+        "budget-move",
+        [{ path: "seed.bin", size: seed.length, mode: 0o644 }],
+        async () => seed,
+      );
+      await moved.fs.write("/workspace/small", filled(1, 1));
+      await moved.fs.rename("/workspace/seed.bin", "/workspace/moved.bin");
+      await expect(moved.fs.write("/workspace/big", filled(12 * MiB, 1))).rejects.toThrow(/32 MiB/);
+      await moved.fs.write("/workspace/big", filled(12 * MiB - 1, 1));
+      expect(await moved.updates()).toHaveLength(4);
+
+      // A file moved in from outside counts too.
+      const incoming = await fork(db, "budget-incoming", [], async () => seed);
+      await incoming.fs.mkdir("/tmp");
+      await incoming.fs.write("/workspace/small", filled(1, 1));
+      await incoming.fs.write("/tmp/large", filled(20 * MiB, 1));
+      await incoming.fs.rename("/tmp/large", "/workspace/large");
+      await expect(incoming.fs.write("/workspace/big", filled(12 * MiB, 1))).rejects.toThrow(
+        /32 MiB/,
+      );
+
+      // A resumed turn sees the same budget, and deleting makes room.
+      const resumed = await open();
+      expect(await resumed.fs.stat("/workspace/one-more")).toBeNull();
+      await expect(resumed.fs.write("/workspace/one-more", filled(1, 1))).rejects.toThrow(/32 MiB/);
+      await resumed.fs.remove("/workspace/copy-0.bin");
+      await resumed.fs.write("/workspace/one-more", filled(1, 1));
+      expect(await resumed.updates()).toHaveLength(8);
+
+      // Appending to a changed file costs only the added bytes: 28 MiB + 1 is used, so 4 MiB - 1 fits.
+      await resumed.fs.write("/workspace/copy-1.bin", filled(4 * MiB - 1, 1), true);
+      await expect(resumed.fs.write("/workspace/copy-1.bin", filled(1, 1), true)).rejects.toThrow(
+        /32 MiB/,
+      );
+      expect(await resumed.updates()).toHaveLength(8);
+    } finally {
+      db.close();
+    }
+  });
+
   it("merges exactly 32 MiB of old+new bytes atomically and rejects stale preimages all-or-nothing", async () => {
     const db = Sql.open(":memory:");
     try {

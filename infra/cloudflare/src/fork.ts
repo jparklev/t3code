@@ -10,6 +10,7 @@ export type Manifest = { path: string; size: number; mode: number; text?: string
 const root = "/workspace";
 const maxFiles = 50_000;
 const maxManifestBytes = 6 * 1024 * 1024;
+const maxTurnBytes = 32 * 1024 * 1024;
 const maxEdits = 32;
 const maxEditBytes = 128 * 1024;
 const encoder = new TextEncoder();
@@ -236,6 +237,42 @@ export async function fork(
     }
     if (rows.length < pageSize) break;
   }
+  // Bytes that can still be written before the changes need measuring again.
+  let room = 0;
+  // Refuse a write that would leave the turn too large to merge, while files can still be deleted.
+  async function reserve(target: string, length: number, append: boolean) {
+    if (!target.startsWith(root + "/")) return;
+    const original = entries.get(target)?.size ?? 0;
+    let need = original * (append ? 2 : 1) + length;
+    if (need > room) {
+      const delta = await tree.changes();
+      room = maxTurnBytes;
+      for (const path of new Set([
+        ...delta.removed,
+        ...delta.written.map(([path]) => path),
+        ...delta.modes.map(([path]) => path),
+      ])) {
+        if (!path.startsWith(root + "/") || (path === target && !append)) continue;
+        if (path === target) need = length;
+        const before = entries.get(path)?.size ?? 0;
+        const stat = await tree.lstat!(path);
+        const after = stat?.kind === "file" ? stat.size : 0;
+        const unchanged =
+          path !== target &&
+          before === after &&
+          stat?.mode === entries.get(path)?.mode &&
+          NodeBuffer.Buffer.compare(await lower.read(path), await tree.read(path)) === 0;
+        if (!unchanged) room -= before + after;
+      }
+      if (need > room) {
+        room = 0;
+        throw new Error(
+          "Turn changes would exceed 32 MiB with " + target + ". Delete files you no longer need.",
+        );
+      }
+    }
+    room -= need;
+  }
   let failed = false;
   let writing: Promise<void> = Promise.resolve();
   function mutate(op: Op, data?: Uint8Array) {
@@ -245,6 +282,14 @@ export async function fork(
   }
   async function record(op: Op, data?: Uint8Array) {
     if (failed) throw new Error("Workspace recovery required.");
+    if (op[0] === "write") await reserve(op[1], data?.length ?? 0, op[2]);
+    // Links, moves into the project, and any other change to its files can also grow the merge.
+    else if (
+      op[0] === "link" ||
+      (op[0] === "rename" && !op[1].startsWith(root + "/")) ||
+      op.slice(1).some((p) => entries.has(String(p)) || children.has(String(p)))
+    )
+      room = 0;
     await apply(op, data);
     const statements: Contracts.Statement[] = [];
     const chunk = 1024 * 1024;
@@ -323,7 +368,7 @@ export async function fork(
         continue;
       total += (before?.length ?? 0) + (after?.length ?? 0);
       if (proposal && (total > maxEditBytes || updates.length >= maxEdits)) tooLarge();
-      if (total > 32 * 1024 * 1024) throw new Error("Turn changes exceed 32 MiB.");
+      if (total > maxTurnBytes) throw new Error("Turn changes exceed 32 MiB.");
       updates.push({
         path,
         before,
