@@ -16,6 +16,60 @@ const api = "https://api.openai.com/v1";
 const codexApi = "https://chatgpt.com/backend-api/codex/";
 const geminiApi = "https://generativelanguage.googleapis.com";
 const antigravityApi = "https://daily-cloudcode-pa.googleapis.com";
+const MAX_CELL_YIELD_MS = 180_000;
+const EXEC_PRAGMA = "// @exec:";
+
+export function sliceCellYieldBudget(maxSliceMs: number | undefined, elapsedMs: number): number {
+  if (!maxSliceMs) return MAX_CELL_YIELD_MS;
+  const floor = Math.min(15_000, Math.max(100, Math.floor(maxSliceMs / 2)));
+  const reserve = Math.min(30_000, Math.floor(maxSliceMs / 4));
+  const remaining = maxSliceMs - Math.max(0, elapsedMs);
+  return Math.min(MAX_CELL_YIELD_MS, Math.max(floor, remaining - reserve));
+}
+
+function capYieldMs(value: unknown, cap: number): number | undefined {
+  if (typeof value !== "number") return undefined;
+  return !Number.isFinite(value) || value > cap ? cap : value;
+}
+
+function capExecPragma(source: string, cap: number): string {
+  if (!source.startsWith(EXEC_PRAGMA)) return source;
+  const end = source.indexOf("\n");
+  const line = end < 0 ? source : source.slice(0, end);
+  try {
+    const parsed = JSON.parse(line.slice(EXEC_PRAGMA.length)) as Record<string, unknown>;
+    const capped = capYieldMs(parsed.yield_time_ms, cap);
+    if (capped === undefined || capped === parsed.yield_time_ms) return source;
+    return `${EXEC_PRAGMA} ${JSON.stringify({ ...parsed, yield_time_ms: capped })}${end < 0 ? "" : source.slice(end)}`;
+  } catch {
+    return source;
+  }
+}
+
+export function boundCellYield(cells: HostCells.Cells, capMs: () => number): HostCells.Cells {
+  return {
+    cancel: (id) => cells.cancel(id),
+    execute(request, id) {
+      if (request.op !== "host_cell_exec" && request.op !== "host_cell_wait") {
+        return cells.execute(request, id);
+      }
+      const cap = Math.max(100, capMs());
+      const yieldMs = capYieldMs(request.yield_ms, cap);
+      const source =
+        request.op === "host_cell_exec" && typeof request.source === "string"
+          ? capExecPragma(request.source, cap)
+          : request.source;
+      return cells.execute(
+        {
+          ...request,
+          ...(yieldMs === undefined ? {} : { yield_ms: yieldMs }),
+          ...(source === request.source ? {} : { source }),
+        },
+        id,
+      );
+    },
+  };
+}
 
 export type PlanDispatch = (
   request: {
@@ -314,15 +368,23 @@ export async function runAgent(input: {
     (!claude && !neon && !("key" in input.inference));
   const loader = "loader" in input.inference ? input.inference.loader : undefined;
   const orchestration = loader && !neon ? "code_mode" : "direct";
+  const sliceStart = DateTime.toEpochMillis(DateTime.nowUnsafe());
   const stop = new AbortController();
   const cells = loader
-    ? HostCells.create({
-        evaluate: LoaderCells.create({ loader: queueCells(loader, () => stop.signal.aborted) }),
-        workspace: { host: input.workspace, root: "/workspace" },
-        async fetch() {
-          throw new Error("Network access is disabled for code cells.");
-        },
-      })
+    ? boundCellYield(
+        HostCells.create({
+          evaluate: LoaderCells.create({ loader: queueCells(loader, () => stop.signal.aborted) }),
+          workspace: { host: input.workspace, root: "/workspace" },
+          async fetch() {
+            throw new Error("Network access is disabled for code cells.");
+          },
+        }),
+        () =>
+          sliceCellYieldBudget(
+            input.maxSliceMs,
+            DateTime.toEpochMillis(DateTime.nowUnsafe()) - sliceStart,
+          ),
+      )
     : undefined;
   const queue = cells && input.delegation && cellDelegation(input.delegation.host);
   const { publish, flush } = timeline(input.requestId, (rows) =>
@@ -354,7 +416,6 @@ export async function runAgent(input: {
   const note = (text: string) => {
     if (text) lastNote = text;
   };
-  const sliceStart = DateTime.toEpochMillis(DateTime.nowUnsafe());
   const pendingMarks: string[] = [];
   const sentMarks = new Set<string>();
   const appliedSteerIds = new Set<string>();
@@ -595,8 +656,8 @@ export async function runAgent(input: {
                   }
                 : {}),
               code_mode: !!cells,
-              // Delegated tasks take minutes. The default yields to the model every 10 seconds.
-              ...(cells ? { cell_yield_ms: 600_000 } : {}),
+              // Cap cell yields well under COOP_SLICE_MS so long waits return before a slice ends.
+              ...(cells ? { cell_yield_ms: MAX_CELL_YIELD_MS } : {}),
             }
           : {}),
         hands: !!attachedHands,
@@ -666,8 +727,8 @@ export async function runAgent(input: {
       controlTimer = setInterval(() => void syncControl(), 750);
     }
     if (input.maxSliceMs) {
-      // Fallback slice ceiling if a single call runs past the cooperative boundary window.
-      const hardMs = input.maxSliceMs + Math.min(input.maxSliceMs, 90_000);
+      // Fallback slice ceiling with enough grace for an in-flight persistent model call to finish.
+      const hardMs = input.maxSliceMs + Math.min(input.maxSliceMs, 4 * 60_000);
       // oxlint-disable-next-line effecttsgo/global-timers -- Bound runner slice before DO invocation ceiling.
       yieldTimer = setTimeout(triggerYield, hardMs);
     }

@@ -72,8 +72,8 @@ export type RunOutcome = Answer | { continue: true } | null;
 
 const MAX_CONSECUTIVE_FAILURES = 6;
 const STALL_TIMEOUT_MS = 90_000;
-const MAX_RUNNER_SLICE_MS = 13 * 60_000;
-const COOP_SLICE_MS = 10 * 60_000;
+const MAX_RUNNER_SLICE_MS = 14 * 60_000;
+const COOP_SLICE_MS = 8 * 60_000;
 
 function isMergeRejection(error: unknown) {
   return (
@@ -784,7 +784,7 @@ export class Project extends DurableObject<Env> {
       if (!storage.kv.get<string>("lastFailure")) {
         storage.kv.put(
           "lastFailure",
-          stalled ? "runner stalled (no heartbeat)" : "runner exceeded 13m slice limit",
+          stalled ? "runner stalled (no heartbeat)" : "runner exceeded 14m slice limit",
         );
       }
       this.drivingId = null;
@@ -1218,6 +1218,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
         ? "Compute routing: local WASM has no network or native binaries (use it for reading, editing, git, and quick scripts); prefer personal Hands for native tools (forge, cast, cargo, uv, ~/.local/bin/agent-browser on lab-1) and network/RPC work; use hand 'cloudflare' as fallback when personal Hands are offline or for isolated container runs. Check execution_targets for load before picking a machine, and call machine_claim before heavy work. Use copy_from_hand to copy screenshots, videos, or binary files from a Hand into /workspace in one call."
         : "",
       "Use publish_artifact (with libraries: ['plot'] for Observable Plot charts and optional queries) to render interactive visuals inline. In Code Mode cells, pass a base64 data URI (not a file path) to image(), or call Read on a /workspace image after copy_from_hand.",
+      "Never sleep or poll for minutes inside a js cell or shell (runner slices hand off after 8m); for waits over 60s, arm watch_set (runAt or everyMs + gateScript) and end the turn.",
     ]
       .filter(Boolean)
       .join(" ");

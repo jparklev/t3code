@@ -432,7 +432,7 @@ describe("workerd production Project DO RPC, Nanocode WASM recovery, and fencing
         void Contracts;
 
         const workerCode = `
-import { Contracts } from "nanocode-ts";
+import { Contracts, HostCells } from "nanocode-ts";
 import { Sql } from "nanocode-ts/cloudflare";
 import { SqlFileSystem } from "nanocode-ts/bash";
 import * as Sqlite from "@effect/sql-sqlite-do/SqliteClient";
@@ -450,7 +450,8 @@ import * as ProjectionStore from ${JSON.stringify(path.resolve(cfDir, "../../app
 import * as Receipts from ${JSON.stringify(path.resolve(cfDir, "../../apps/server/src/orchestration-v2/CommandReceiptStore.ts"))};
 import ddl from ${JSON.stringify(path.join(cfDir, "schema.json"))} with { type: "json" };
 import { decodeThreadHistoryCursor } from ${JSON.stringify(path.resolve(cfDir, "../../apps/server/src/orchestration-v2/threadHistoryPaging.ts"))};
-import { runAgent } from ${JSON.stringify(path.join(srcDir, "agent.ts"))};
+import * as AgentMod from ${JSON.stringify(path.join(srcDir, "agent.ts"))};
+const { runAgent } = AgentMod;
 import {
   readWindowedHistorySlice,
   readWindowedSnapshot,
@@ -1523,6 +1524,59 @@ export class ProdProjectDO extends Project {
     const hy1 = await runHardSlice(true);
     const hy2 = await runHardSlice(false);
 
+    // Part I: Long sleep cell with 600s yield_time_ms pragma and host_cell_wait must be capped
+    // so a JS cell cannot sleep across the entire runner slice and starve durable progress.
+    const rawCells = HostCells.create({
+      evaluate: async (_source, globals) =>
+        new Promise((resolve) => globals.setTimeout(resolve, 600_000)),
+    });
+    const cappedCells = AgentMod.boundCellYield
+      ? AgentMod.boundCellYield(rawCells, () => 120)
+      : rawCells;
+    const execStart = Date.now();
+    const execResult = await Promise.race([
+      cappedCells.execute(
+        {
+          op: "host_cell_exec",
+          cell: 1,
+          session_id: "s-cap",
+          source: '// @exec: {"yield_time_ms": 600000}\\nawait new Promise(resolve=>setTimeout(resolve,600000))\\n',
+          yield_ms: 600_000,
+        },
+        1,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve({ status: "timed_out" }), 400)),
+    ]);
+    const execElapsed = Date.now() - execStart;
+    const waitStart = Date.now();
+    const waitResult =
+      execResult?.status === "running"
+        ? await Promise.race([
+            cappedCells.execute(
+              {
+                op: "host_cell_wait",
+                cell: 1,
+                session_id: "s-cap",
+                yield_ms: 600_000,
+              },
+              2,
+            ),
+            new Promise((resolve) => setTimeout(() => resolve({ status: "timed_out" }), 400)),
+          ])
+        : { status: "skipped" };
+    const waitElapsed = Date.now() - waitStart;
+    await cappedCells.execute({ op: "host_cell_cancel", session_id: "s-cap" }, 3);
+    const budgetFn = AgentMod.sliceCellYieldBudget;
+    const budgets = budgetFn
+      ? {
+          at0: budgetFn(8 * 60_000, 0),
+          at6m: budgetFn(8 * 60_000, 6 * 60_000),
+          at7m45: budgetFn(8 * 60_000, 7 * 60_000 + 45_000),
+          pastSlice: budgetFn(8 * 60_000, 9 * 60_000),
+          noSlice: budgetFn(undefined, 0),
+        }
+      : null;
+
     return {
       partA: { slicesRun, finalReply, maxFailure: partAMaxFailure },
       partB: { marksDuring401, failuresAfter401 },
@@ -1558,6 +1612,13 @@ export class ProdProjectDO extends Project {
         hardSqlAborts,
         hardUiAborts,
         hy2Text: hy2.text,
+      },
+      partI: {
+        execStatus: execResult?.status ?? null,
+        execElapsed,
+        waitStatus: waitResult?.status ?? null,
+        waitElapsed,
+        budgets,
       },
     };
   }
@@ -2491,6 +2552,19 @@ export default {
                   hardUiAborts: string[];
                   hy2Text: string | null;
                 };
+                partI: {
+                  execStatus: string | null;
+                  execElapsed: number;
+                  waitStatus: string | null;
+                  waitElapsed: number;
+                  budgets: {
+                    at0: number;
+                    at6m: number;
+                    at7m45: number;
+                    pastSlice: number;
+                    noSlice: number;
+                  } | null;
+                };
               };
               stalled6: {
                 attempts: number;
@@ -2627,6 +2701,19 @@ export default {
             expect(recRes.wasm.partH.hardUiAborts).toEqual([]);
             expect(recRes.wasm.partH.childCompletedInSlice2).toBe(true);
             expect(recRes.wasm.partH.hy2Text).toBe("SURVIVED_HARD_YIELD");
+
+            // Regression: Long-sleep JS cell (600s pragma & wait) is bounded well within slice budget
+            expect(recRes.wasm.partI.execStatus).toBe("running");
+            expect(recRes.wasm.partI.execElapsed).toBeLessThan(350);
+            expect(recRes.wasm.partI.waitStatus).toBe("running");
+            expect(recRes.wasm.partI.waitElapsed).toBeLessThan(350);
+            expect(recRes.wasm.partI.budgets).toEqual({
+              at0: 180_000,
+              at6m: 90_000,
+              at7m45: 15_000,
+              pastSlice: 15_000,
+              noSlice: 180_000,
+            });
 
             // Regression 2: Stalled yield with zero progress stops at 6 failures (never retries forever)
             expect(recRes.stalled6.attempts).toBe(6);
