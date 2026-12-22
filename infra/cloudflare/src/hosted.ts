@@ -17,6 +17,7 @@ import { Egress } from "nanocode-ts/plans/cloudflare";
 import { relay } from "nanocode-ts/plans/cloudflare/container";
 import type { PlanDispatch } from "./agent.ts";
 import { auth, permissions as basePermissions } from "./browser.ts";
+import { encodePage, readPage } from "./copy.ts";
 import { discoverHomeSkills, parseHomeBundle, readHome, writeHome } from "./instructions.ts";
 import { account, planRequest } from "./planRequest.ts";
 const permissions = authScopeResponse([
@@ -130,6 +131,17 @@ export async function hosted(
       })),
     });
   }
+  if (admin && path === "/admin/copy")
+    return new Response(
+      encodePage(
+        readPage(
+          storage,
+          url.searchParams.get("table") ?? undefined,
+          Number(url.searchParams.get("after")),
+        ),
+      ),
+      { headers: { "Cache-Control": "no-store" } },
+    );
   if (admin && path === "/admin/status") {
     const [status, trace] = await Promise.all([
       plans(env, account).status(),

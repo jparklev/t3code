@@ -7,13 +7,25 @@ export type Page =
   | { kind: "kv"; entries: [string, unknown][] }
   | { kind: "rows"; table: string; rows: Row[]; next: number | null };
 
+// JSON for a page, with its binary values.
+export const encodePage = (page: Page) =>
+  JSON.stringify(page, (_, value) =>
+    value instanceof ArrayBuffer || value instanceof Uint8Array
+      ? { $bytes: Buffer.from(value as Uint8Array).toString("base64") }
+      : value,
+  );
+export const decodePage = (text: string): Page =>
+  JSON.parse(text, (_, value) =>
+    typeof value?.$bytes === "string" ? new Uint8Array(Buffer.from(value.$bytes, "base64")) : value,
+  );
+
 const pageBytes = 4 * 1024 * 1024;
 const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
 const isTable = ({ type, sql }: { type: string; sql: string }) =>
   type === "table" && !/^CREATE\s+VIRTUAL/i.test(sql);
 
 // Reads one Durable Object's whole storage in pages, so a new object elsewhere can become its copy.
-// Nothing may write to the source between the first page and the last.
+// If something writes to the source meanwhile, the copy has some rows from before and some from after.
 export function readPage({ sql, kv }: Source, table?: string, after = 0): Page {
   if (table === undefined) {
     const all = sql
@@ -86,7 +98,7 @@ export async function copyFrom(
       for (const row of page.rows) {
         const columns = Object.keys(row).map((c) => quoted(c === "rowid " ? "rowid" : c));
         sql.exec(
-          `INSERT INTO ${quoted(table)} (${columns.join()}) VALUES (${columns.map(() => "?").join()})`,
+          `INSERT OR REPLACE INTO ${quoted(table)} (${columns.join()}) VALUES (${columns.map(() => "?").join()})`,
           ...Object.values(row),
         );
       }

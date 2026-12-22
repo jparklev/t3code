@@ -398,7 +398,7 @@ export class Environment extends DurableObject<Env> {
     );
   }
 
-  // For move.ts. Only a Worker bound to this namespace can call these; no route reaches them.
+  // For move.ts. Only a Worker bound to this namespace can call these three.
   copyPage(table?: string, after?: number) {
     return readPage(this.storage, table, after);
   }

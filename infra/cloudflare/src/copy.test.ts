@@ -1,7 +1,7 @@
 import * as NodeSqlite from "node:sqlite";
 import { expect, it } from "vite-plus/test";
 import ddl from "../schema.json" with { type: "json" };
-import { copyFrom, readPage } from "./copy.ts";
+import { copyFrom, decodePage, encodePage, readPage } from "./copy.ts";
 
 // Durable Object storage over Node's SQLite.
 const storage = () => {
@@ -61,7 +61,7 @@ it("copies every row, setting and search index, and keeps row numbers", async ()
   let pages = 0;
   const counts = await copyFrom(
     to,
-    async (table, after) => (pages++, readPage(from, table, after)),
+    async (table, after) => (pages++, decodePage(encodePage(readPage(from, table, after)))),
   );
   expect(counts.orchestration_v2_projection_messages).toBe(39);
   expect(pages).toBeGreaterThan(Object.keys(counts).length + 3);
@@ -75,4 +75,23 @@ it("copies every row, setting and search index, and keeps row numbers", async ()
   const found = `SELECT m.message_id FROM orchestration_v2_message_search s JOIN orchestration_v2_projection_messages m ON m.rowid = s.rowid WHERE orchestration_v2_message_search MATCH 'needle39'`;
   expect(all(to, found)).toEqual([{ message_id: "m39" }]);
   expect(all(from, found)).toEqual([{ message_id: "m39" }]);
+});
+
+it("keeps the newer copy of a row that moves while it is being read", async () => {
+  const from = storage();
+  from.sql.exec("CREATE TABLE t (id TEXT PRIMARY KEY, body TEXT)");
+  const put = (id: string, body: string) =>
+    from.sql.exec("INSERT OR REPLACE INTO t VALUES (?, ?)", id, body);
+  for (const id of ["a", "b", "c"]) put(id, "x".repeat(3_000_000));
+  const to = storage();
+  await copyFrom(to, async (table, after) => {
+    const page = readPage(from, table, after);
+    if (table === "t" && !after) put("a", "new");
+    return page;
+  });
+  expect([...to.sql.exec("SELECT id, length(body) AS n FROM t ORDER BY id")]).toEqual([
+    { id: "a", n: 3 },
+    { id: "b", n: 3_000_000 },
+    { id: "c", n: 3_000_000 },
+  ]);
 });
