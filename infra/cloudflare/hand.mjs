@@ -160,10 +160,12 @@ const about = {
   cpu: `${NodeOS.cpus()[0]?.model.trim()}, ${NodeOS.platform()} ${NodeOS.arch()}`,
   tools: NodeChildProcess.execFileSync("bash", [
     "-c",
-    `for tool in forge cargo bazel lake uv node pnpm swift xcodebuild ffmpeg agent-browser ardia google-chrome nvidia-smi; do
+    `for tool in forge cargo bazel lake uv node pnpm ffmpeg agent-browser ardia google-chrome nvidia-smi; do
        command -v $tool >/dev/null && echo $tool
      done
      [ -w /var/run/docker.sock ] && echo docker
+     # macOS has an xcodebuild command even without Xcode.
+     xcode-select -p 2>/dev/null | grep -q Xcode && echo xcode
      [ -d "/Applications/Google Chrome.app" ] && echo google-chrome
      true`,
   ])
