@@ -363,18 +363,31 @@ export async function runAgent(input: {
     const batch = pendingMarks.splice(0, pendingMarks.length);
     input.onProgress(batch);
   };
-  const flushCommittedSteers = async () => {
-    if (!input.ackSteer || !readySteerIds.size) return;
+  let steerFlush: Promise<void> = Promise.resolve();
+  const flushCommittedSteers = () => {
+    if (!input.ackSteer || !readySteerIds.size) return steerFlush;
     const ids = [...readySteerIds];
     readySteerIds.clear();
-    for (const id of ids) await input.ackSteer(id).catch(() => {});
+    steerFlush = steerFlush.then(async () => {
+      for (const id of ids) await input.ackSteer!(id).catch(() => {});
+    });
+    return steerFlush;
   };
   const triggerYield = () => {
     if (yielded || cancelled || stop.signal.aborted) return;
+    // Freeze journal writes and UI timeline before aborting in-flight calls so
+    // cooperative slice handoffs never persist abort errors as turn or subagent failures.
     yielded = true;
+    flushProgress();
+    void flushCommittedSteers();
     stop.abort();
   };
+  const onLive = (events: Contracts.LoggedEvent[]) => {
+    if (yielded) return;
+    publish(events);
+  };
   const onPublished = (events: Contracts.LoggedEvent[]) => {
+    if (yielded) return;
     publish(events);
     let hitSafeBoundary = false;
     let completedTurn = false;
@@ -455,6 +468,7 @@ export async function runAgent(input: {
   const trackedSql: Contracts.SqlHost = {
     ...input.sql,
     transaction(kind, operation, statements, access) {
+      if (yielded && access !== "read") throw new Error("runner yielded");
       const res = input.sql.transaction(kind, operation, statements, access);
       const isLogWrite = kind === "log" && access !== "read" && access !== "schema";
       if (res instanceof Promise) {
@@ -474,7 +488,7 @@ export async function runAgent(input: {
     },
   };
   const runtime = await AgentRuntime.instantiate(nanocode, trackedSql, {
-    live: publish,
+    live: onLive,
     published: onPublished,
   });
   let controlTimer: ReturnType<typeof setInterval> | undefined;
@@ -681,7 +695,16 @@ export async function runAgent(input: {
           return null;
         }
       }
-      const result = await runtime.drive(input.requestId);
+      let result: Awaited<ReturnType<typeof runtime.drive>>;
+      try {
+        result = await runtime.drive(input.requestId);
+      } catch (err) {
+        if (yielded && !cancelled) {
+          input.onYield?.();
+          return null;
+        }
+        throw err;
+      }
       if (cancelled) return null;
       if (result.finished?.report.request_id === input.requestId) {
         finishedReport = result.finished.report;
@@ -749,6 +772,7 @@ export async function runAgent(input: {
     await runtime.dispose().catch(() => {});
     // A cell can outlive the turn. The project must not finish while its children run.
     if (!cancelled) {
+      await steerFlush;
       await queue?.settled();
       await flush();
     }

@@ -1319,6 +1319,210 @@ export class ProdProjectDO extends Project {
     const hr1 = await runHandSlice(true);
     const hr2 = await runHandSlice(false);
 
+    // Part H: Hard yieldTimer firing mid-model-fetch with an active subagent must NOT persist
+    // "The operation was aborted" failure events into SQLite or emit failed rows to the UI timeline;
+    // Slice 2 must resume both the subagent and parent cleanly.
+    const sidHard = Contracts.sessionUuid();
+    const reqHard = "req-hard-yield-clean";
+    const hardSqlAborts = [];
+    const hardUiAborts = [];
+    const watchingSql = {
+      sole_writer: true,
+      value_limit: Sql.valueLimitBytes,
+      transaction: async (kind, op, stmts, access) => {
+        if (access !== "read") {
+          const dec = new TextDecoder();
+          const dumped = stmts
+            .map((s) =>
+              s
+                .map((v) =>
+                  v instanceof ArrayBuffer
+                    ? dec.decode(new Uint8Array(v))
+                    : ArrayBuffer.isView(v)
+                      ? dec.decode(new Uint8Array(v.buffer, v.byteOffset, v.byteLength))
+                      : typeof v === "string"
+                        ? v
+                        : String(v),
+                )
+                .join(" "),
+            )
+            .join(" | ");
+          if (/operation was aborted|model\\.call\\.failed|subagent\\.failed|run\\.failed|"failed"/i.test(dumped)) {
+            hardSqlAborts.push(kind + ":" + op + ":" + dumped.slice(0, 300));
+          }
+        }
+        return realSql.transaction(kind, op, stmts, access);
+      },
+    };
+    const sse = (events) =>
+      new Response(events.map((e) => "data: " + JSON.stringify(e) + "\\n\\n").join(""), {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    let hardCalls = 0;
+    let parentSlice1Calls = 0;
+    let childStartedInSlice1 = false;
+    let childCompletedInSlice2 = false;
+    const runHardSlice = async (hangSubagent) => {
+      let sawYield = false;
+      const origF = globalThis.fetch;
+      globalThis.fetch = async (_u, init) => {
+        hardCalls++;
+        const body = JSON.parse(
+          typeof init?.body === "string" ? init.body : new TextDecoder().decode(init?.body),
+        );
+        const inputText = JSON.stringify(body.input ?? []);
+        const isChild = inputText.includes("SETTLEMENT_CHILD_TASK") && !inputText.includes('"work"');
+        if (hangSubagent && isChild) childStartedInSlice1 = true;
+        if (!hangSubagent && isChild) childCompletedInSlice2 = true;
+        if (hangSubagent && !isChild) {
+          parentSlice1Calls++;
+          if (parentSlice1Calls === 1) {
+            const fc = {
+              type: "function_call",
+              id: "fc_hy_spawn",
+              call_id: "call_hy_spawn",
+              name: "spawn_agent",
+              arguments: JSON.stringify({
+                role: "settlement contract researcher",
+                task: "SETTLEMENT_CHILD_TASK",
+                harness: null,
+                model: null,
+                thinking: null,
+                reasoning_mode: null,
+                output_contract: null,
+              }),
+              status: "completed",
+            };
+            return sse([
+              { type: "response.created", response: { id: "resp_hy_spawn" } },
+              { type: "response.output_item.done", output_index: 0, item: fc },
+              {
+                type: "response.completed",
+                response: {
+                  id: "resp_hy_spawn",
+                  status: "completed",
+                  output: [fc],
+                  usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+                },
+              },
+            ]);
+          }
+          if (parentSlice1Calls === 2) {
+            // Execute one external tool so Nanocode flushes the spawn fact durably to SQLite before both hang.
+            const fc = {
+              type: "function_call",
+              id: "fc_hy_ping",
+              call_id: "call_hy_ping",
+              name: "ping",
+              arguments: "{}",
+              status: "completed",
+            };
+            return sse([
+              { type: "response.created", response: { id: "resp_hy_ping" } },
+              { type: "response.output_item.done", output_index: 0, item: fc },
+              {
+                type: "response.completed",
+                response: {
+                  id: "resp_hy_ping",
+                  status: "completed",
+                  output: [fc],
+                  usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+                },
+              },
+            ]);
+          }
+        }
+        if (hangSubagent) {
+          // Both the subagent's model call AND the parent's follow-up hang until yieldTimer aborts!
+          return new Promise((_, reject) => {
+            const abort = () =>
+              reject(new DOMException("The operation was aborted", "AbortError"));
+            if (init?.signal?.aborted) abort();
+            else init?.signal?.addEventListener("abort", abort, { once: true });
+          });
+        }
+        if (!isChild && !childCompletedInSlice2) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        const msg = {
+          type: "message",
+          id: "msg_hy_" + hardCalls,
+          role: "assistant",
+          status: "completed",
+          content: [
+            {
+              type: "output_text",
+              text: isChild ? "CHILD_OK" : "SURVIVED_HARD_YIELD",
+              annotations: [],
+            },
+          ],
+        };
+        return sse([
+          { type: "response.created", response: { id: "resp_hy_" + hardCalls } },
+          { type: "response.output_item.done", output_index: 0, item: msg },
+          {
+            type: "response.completed",
+            response: {
+              id: "resp_hy_" + hardCalls,
+              status: "completed",
+              output: [msg],
+              usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+            },
+          },
+        ]);
+      };
+      try {
+        const text = await runAgent({
+          sql: watchingSql,
+          workspace: {
+            read: async () => null,
+            readBytes: async () => null,
+            write: async () => {},
+            writeBytes: async () => {},
+            remove: async () => {},
+            run: async () => ({ exit_code: 0, stdout: "", stderr: "" }),
+          },
+          session: sidHard,
+          requestId: reqHard,
+          prompt: "work",
+          inference: { key: "test-key" },
+          selection: { instanceId: "codex", model: "gpt-5.4" },
+          delegation: {
+            tools: [
+              {
+                name: "ping",
+                description: "ping",
+                parameters: { type: "object", properties: {} },
+              },
+            ],
+            host: {
+              async call() {
+                return { output: "pong" };
+              },
+            },
+          },
+          progress: async (p) => {
+            if (p.type === "rows") {
+              const s = JSON.stringify(p.rows);
+              if (/operation was aborted|failed/i.test(s)) hardUiAborts.push(s.slice(0, 300));
+            }
+          },
+          workspaceTools: "none",
+          subagents: true,
+          maxSliceMs: hangSubagent ? 250 : 60_000,
+          onYield: () => {
+            sawYield = true;
+          },
+        });
+        return { text, sawYield };
+      } finally {
+        globalThis.fetch = origF;
+      }
+    };
+    const hy1 = await runHardSlice(true);
+    const hy2 = await runHardSlice(false);
+
     return {
       partA: { slicesRun, finalReply, maxFailure: partAMaxFailure },
       partB: { marksDuring401, failuresAfter401 },
@@ -1345,6 +1549,15 @@ export class ProdProjectDO extends Project {
         hr1Marks: hr1.marks.length,
         hr1SliceCalls: hr1.sliceCalls,
         hr2Text: hr2.text,
+      },
+      partH: {
+        hy1Yielded: hy1.sawYield,
+        hy1Text: hy1.text,
+        childStartedInSlice1,
+        childCompletedInSlice2,
+        hardSqlAborts,
+        hardUiAborts,
+        hy2Text: hy2.text,
       },
     };
   }
@@ -2269,6 +2482,15 @@ export default {
                   hr1SliceCalls: number;
                   hr2Text: string | null;
                 };
+                partH: {
+                  hy1Yielded: boolean;
+                  hy1Text: string | null;
+                  childStartedInSlice1: boolean;
+                  childCompletedInSlice2: boolean;
+                  hardSqlAborts: string[];
+                  hardUiAborts: string[];
+                  hy2Text: string | null;
+                };
               };
               stalled6: {
                 attempts: number;
@@ -2396,6 +2618,15 @@ export default {
             expect(recRes.wasm.partG.hr1Marks).toBeGreaterThan(0);
             expect(recRes.wasm.partG.hr1SliceCalls).toBe(1);
             expect(recRes.wasm.partG.hr2Text).toBe("HAND_RECOVERED");
+
+            // Regression: Hard yieldTimer mid-fetch never writes abort failures to SQLite or UI timeline
+            expect(recRes.wasm.partH.childStartedInSlice1).toBe(true);
+            expect(recRes.wasm.partH.hy1Yielded).toBe(true);
+            expect(recRes.wasm.partH.hy1Text).toBeNull();
+            expect(recRes.wasm.partH.hardSqlAborts).toEqual([]);
+            expect(recRes.wasm.partH.hardUiAborts).toEqual([]);
+            expect(recRes.wasm.partH.childCompletedInSlice2).toBe(true);
+            expect(recRes.wasm.partH.hy2Text).toBe("SURVIVED_HARD_YIELD");
 
             // Regression 2: Stalled yield with zero progress stops at 6 failures (never retries forever)
             expect(recRes.stalled6.attempts).toBe(6);
