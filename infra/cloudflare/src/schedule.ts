@@ -166,7 +166,9 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
   const settle = async () => {
     try {
       const board = await openBoard();
-      for (const [key, { claim, outcome }] of [...kv.list<Settled>({ prefix: settledPrefix })]) {
+      for (const [key, { claim, outcome }] of Array.from(
+        kv.list<Settled>({ prefix: settledPrefix }),
+      )) {
         await board.finish(key.slice(settledPrefix.length), claim, outcome);
         kv.delete(key);
       }
