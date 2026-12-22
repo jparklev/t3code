@@ -95,3 +95,15 @@ it("keeps the newer copy of a row that moves while it is being read", async () =
     { id: "c", n: 3_000_000 },
   ]);
 });
+
+it("copies integers that are too large for a JavaScript number", async () => {
+  const from = storage();
+  from.sql.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, body TEXT)");
+  for (const id of ["7929881740205783041", "7929881740205783042", "-9223372036854775808"])
+    from.sql.exec(`INSERT INTO t VALUES (${id}, ${id}, ?)`, "x".repeat(5_000_000));
+  const to = storage();
+  await copyFrom(to, async (table, after) => decodePage(encodePage(readPage(from, table, after))));
+  const exact = "SELECT CAST(rowid AS TEXT) AS id, CAST(n AS TEXT) AS n, typeof(n) AS t FROM t";
+  expect([...to.sql.exec(exact)]).toEqual([...from.sql.exec(exact)]);
+  expect([...to.sql.exec(exact)]).toHaveLength(3);
+});

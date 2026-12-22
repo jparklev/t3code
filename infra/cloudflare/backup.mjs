@@ -24,7 +24,7 @@ const counts = await copyFrom(
     },
   },
   async (table, after) => {
-    const query = new URLSearchParams(table === undefined ? {} : { table, after: after ?? 0 });
+    const query = new URLSearchParams(table === undefined ? {} : { table, after: after ?? "" });
     const response = await fetch("https://t3-cloud.jparklev.workers.dev/admin/copy?" + query, {
       headers: { authorization: "Bearer " + T3_ADMIN },
     });

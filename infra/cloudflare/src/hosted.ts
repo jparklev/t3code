@@ -137,7 +137,7 @@ export async function hosted(
         readPage(
           storage,
           url.searchParams.get("table") ?? undefined,
-          Number(url.searchParams.get("after")),
+          url.searchParams.get("after") ?? "",
         ),
       ),
       { headers: { "Cache-Control": "no-store" } },

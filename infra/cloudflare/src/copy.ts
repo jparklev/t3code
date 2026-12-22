@@ -5,7 +5,7 @@ type Source = Pick<DurableObjectStorage, "sql" | "kv">;
 export type Page =
   | { kind: "schema"; statements: { type: string; name: string; sql: string }[] }
   | { kind: "kv"; entries: [string, unknown][] }
-  | { kind: "rows"; table: string; rows: Row[]; next: number | null };
+  | { kind: "rows"; table: string; rows: Row[]; next: string | null };
 
 // JSON for a page, with its binary values.
 export const encodePage = (page: Page) =>
@@ -26,7 +26,7 @@ const isTable = ({ type, sql }: { type: string; sql: string }) =>
 
 // Reads one Durable Object's whole storage in pages, so a new object elsewhere can become its copy.
 // If something writes to the source meanwhile, the copy has some rows from before and some from after.
-export function readPage({ sql, kv }: Source, table?: string, after = 0): Page {
+export function readPage({ sql, kv }: Source, table?: string, after = ""): Page {
   if (table === undefined) {
     const all = sql
       .exec<{ type: string; name: string; sql: string }>(
@@ -47,13 +47,21 @@ export function readPage({ sql, kv }: Source, table?: string, after = 0): Page {
   );
   const rows: Row[] = [];
   let bytes = 0;
+  // Integers beyond a JavaScript number's precision travel as text. Their columns turn them back.
+  const exact = (column: string) =>
+    `CASE WHEN typeof(${column}) = 'integer' AND ${column} NOT BETWEEN ${Number.MIN_SAFE_INTEGER} AND ${Number.MAX_SAFE_INTEGER} THEN CAST(${column} AS TEXT) ELSE ${column} END`;
+  const columns = sql
+    .exec<{ name: string }>("SELECT name FROM pragma_table_info(?)", table)
+    .toArray()
+    .map((c) => `${exact(quoted(c.name))} AS ${quoted(c.name)}`)
+    .join();
   // Row numbers must survive: the search indexes point at them.
   const cursor = keyed
     ? sql.exec<Row>(
-        `SELECT rowid AS "rowid ", * FROM ${name} WHERE rowid > ? ORDER BY rowid`,
-        after,
+        `SELECT ${exact("rowid")} AS "rowid ", ${columns} FROM ${name} ${after && "WHERE rowid > CAST(? AS INTEGER)"} ORDER BY rowid`,
+        ...(after ? [after] : []),
       )
-    : sql.exec<Row>(`SELECT * FROM ${name} LIMIT -1 OFFSET ?`, after);
+    : sql.exec<Row>(`SELECT ${columns} FROM ${name} LIMIT -1 OFFSET ?`, Number(after));
   for (const row of cursor) {
     rows.push(row);
     for (const value of Object.values(row))
@@ -68,7 +76,7 @@ export function readPage({ sql, kv }: Source, table?: string, after = 0): Page {
         kind: "rows",
         table,
         rows,
-        next: keyed ? Number(row["rowid "]) : after + rows.length,
+        next: String(keyed ? row["rowid "] : Number(after) + rows.length),
       };
   }
   return { kind: "rows", table, rows, next: null };
@@ -77,7 +85,7 @@ export function readPage({ sql, kv }: Source, table?: string, after = 0): Page {
 // Fills an empty object from `read`, which returns the source's pages. Returns each table's row count.
 export async function copyFrom(
   { sql, kv }: Source,
-  read: (table?: string, after?: number) => Promise<Page>,
+  read: (table?: string, after?: string) => Promise<Page>,
 ) {
   const schema = await read();
   if (schema.kind !== "schema") throw new Error("Expected the schema first.");
@@ -92,7 +100,7 @@ export async function copyFrom(
   // Those triggers look at the message's thread, so messages come last.
   for (const table of tables.toSorted((a, b) => Number(a === messages) - Number(b === messages))) {
     counts[table] = 0;
-    for (let after: number | null = 0; after !== null;) {
+    for (let after: string | null = ""; after !== null;) {
       const page = await read(table, after);
       if (page.kind !== "rows") throw new Error("Expected rows.");
       for (const row of page.rows) {

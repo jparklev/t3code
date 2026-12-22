@@ -399,7 +399,7 @@ export class Environment extends DurableObject<Env> {
   }
 
   // For move.ts. Only a Worker bound to this namespace can call these three.
-  copyPage(table?: string, after?: number) {
+  copyPage(table?: string, after?: string) {
     return readPage(this.storage, table, after);
   }
   async freeze(on: boolean) {
