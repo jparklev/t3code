@@ -640,8 +640,11 @@ export async function connectHands(
         };
         if (op === "remote_recover") {
           const recover = () => relays.getByName(connection!).recover(session_id!, call_id!);
-          // Asks again once, since a deploy restarts the relay.
-          return { frame: await Promise.race([recover().catch(recover), left.promise]) };
+          // Asks again once, since a deploy restarts the relay. An old relay cannot answer.
+          const reply = recover()
+            .catch(recover)
+            .catch(() => null);
+          return { frame: await Promise.race([reply, left.promise]) };
         }
         if (op === "remote_record") return null;
         const executor = connection ? executors.get(connection) : undefined;
