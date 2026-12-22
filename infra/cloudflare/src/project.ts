@@ -1059,6 +1059,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const thread = threadObject(this.env, job.threadId, job.object);
     const project = this.env.PROJECT.getByName(projectId);
     let lastSqlError = "";
+    let retry: string | undefined;
     const sql: Contracts.SqlHost = {
       sole_writer: true,
       value_limit: Sql.valueLimitBytes,
@@ -1463,14 +1464,19 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
           onRetry: (reason) => {
             const detail = reason === "runtime retry" && lastSqlError ? lastSqlError : reason;
             lastSqlError = "";
+            retry = detail;
             if (gen !== undefined)
-              void thread.noteFailure(job.requestId, gen, detail).catch(() => {});
+              progressChain = progressChain
+                .then(() => thread.noteFailure(job.requestId, gen, detail))
+                .catch(() => {});
           },
         });
         await progressChain;
         reached("done");
         // oxlint-disable-next-line effecttsgo/global-console -- Read with wrangler tail.
-        console.log(JSON.stringify({ turn: job.requestId, model: job.selection.model, stages }));
+        console.log(
+          JSON.stringify({ turn: job.requestId, model: job.selection.model, stages, retry }),
+        );
         if (yielded) return { continue: true };
         if (text === null) return null;
         await thread.saveCompletedReply(job.requestId, gen, text);
