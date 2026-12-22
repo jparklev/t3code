@@ -1183,7 +1183,7 @@ export class TurnRunner extends WorkerEntrypoint<Env> {
     const extraHands: Record<string, HandExecutor> = cloudHand ? { cloudflare: cloudHand } : {};
     const handsPromise =
       onlineHands.length || Object.keys(extraHands).length
-        ? connectHands(this.env.HANDS, onlineHands, extraHands)
+        ? connectHands(this.env.HANDS, onlineHands, extraHands, { session: job.threadId })
         : Promise.resolve(undefined);
     baseRevision = base.revision;
     reached("project");

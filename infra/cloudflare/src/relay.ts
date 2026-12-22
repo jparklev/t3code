@@ -11,6 +11,8 @@ import { FrameMux } from "./frameMux.ts";
 
 declare const WebSocketPair: typeof import("@cloudflare/workers-types").WebSocketPair;
 
+// How long a thread that went quiet stays with the Hand it used.
+const boundMs = 600_000;
 const handReplaced = "another hand attached under this name";
 const maxRelayFrameBytes = 4 * 1024 * 1024;
 const maxZstdBlockBytes = 128 * 1024;
@@ -34,7 +36,9 @@ export type Load = {
 
 type SocketMeta = {
   cataloged?: boolean;
-  runtime?: string | null;
+  runtime?: string | null | undefined;
+  started?: number; // Hands only.
+  session?: string | undefined; // Brains only.
   windowDescriptor?: number;
   routes?: [number, number][];
 };
@@ -173,6 +177,7 @@ export class HandRelay extends DurableObject<unknown> {
     super(ctx, env);
     ctx.storage.sql.exec(
       `CREATE TABLE IF NOT EXISTS frames (seq INTEGER PRIMARY KEY, at INTEGER, runtime TEXT, id INTEGER, type TEXT, session TEXT, call TEXT, frame TEXT);
+       CREATE TABLE IF NOT EXISTS bound (session TEXT PRIMARY KEY, runtime TEXT, at INTEGER);
        CREATE INDEX IF NOT EXISTS frames_id ON frames (runtime, id);
        CREATE INDEX IF NOT EXISTS frames_call ON frames (session, call) WHERE call IS NOT NULL`,
     );
@@ -214,16 +219,85 @@ export class HandRelay extends DurableObject<unknown> {
     }
   }
 
-  private offer(brain: PeerSocket, catalog: string) {
-    if (this.sendEncoded(brain, [catalog])) {
-      this.saveAttachment(brain, { ...this.attachment(brain), cataloged: true });
-    }
+  private catalogOf(hand: PeerSocket | undefined) {
+    return hand && this.ctx.storage.kv.get<string>(this.catalogKey(this.attachment(hand)?.runtime));
   }
 
-  private hand() {
+  private catalogKey(runtime: string | null | undefined) {
+    return runtime ? "catalog:" + runtime : "catalog";
+  }
+
+  private offer(brain: PeerSocket, hand: PeerSocket | undefined) {
+    const catalog = this.catalogOf(hand);
+    if (!hand || !catalog || !this.sendEncoded(brain, [catalog])) return;
+    const meta = { ...this.attachment(brain), runtime: this.attachment(hand)?.runtime };
+    this.saveAttachment(brain, { ...meta, cataloged: true });
+    this.bind(meta);
+  }
+
+  // Newest first. An older one is only finishing what its threads started.
+  private hands() {
+    const started = (socket: PeerSocket) => this.attachment(socket)?.started ?? 0;
     return this.ctx
       .getWebSockets("hand")
-      .find((socket) => socket.readyState === 1 && this.isCataloged(socket));
+      .filter((socket) => socket.readyState === 1)
+      .toSorted((a, b) => started(b) - started(a));
+  }
+
+  private hand(runtime?: string | null) {
+    return this.hands().find(
+      (socket) =>
+        this.isCataloged(socket) && (!runtime || this.attachment(socket)?.runtime === runtime),
+    );
+  }
+
+  // A thread's commands and background cells live in one Hand, so its next slice returns there.
+  private handFor(session: string | null | undefined) {
+    const [bound] = this.ctx.storage.sql
+      .exec<{ runtime: string }>(
+        "SELECT runtime FROM bound WHERE session = ? AND at > ?",
+        session ?? "",
+        this.nowMs() - boundMs,
+      )
+      .toArray();
+    return (bound && this.hand(bound.runtime)) ?? this.hand();
+  }
+
+  private bind({ session, runtime }: SocketMeta) {
+    if (!session || !runtime) return;
+    const now = this.nowMs();
+    const { sql } = this.ctx.storage;
+    sql.exec("DELETE FROM bound WHERE at < ?", now - boundMs);
+    sql.exec("INSERT OR REPLACE INTO bound VALUES (?, ?, ?)", session, runtime, now);
+  }
+
+  private bound(runtime: string | null | undefined) {
+    return this.openBrains().filter(
+      (brain) => this.isCataloged(brain) && this.attachment(brain)?.runtime === runtime,
+    );
+  }
+
+  // Close every older Hand no thread has used for a while. Returns how many it closed.
+  async retire(idleMs = boundMs) {
+    const old = this.hands().slice(1);
+    const idle = old.filter((hand) => {
+      const runtime = this.attachment(hand)?.runtime;
+      const [used] = this.ctx.storage.sql
+        .exec(
+          "SELECT 1 FROM bound WHERE runtime = ? AND at > ?",
+          runtime ?? "",
+          this.nowMs() - idleMs,
+        )
+        .toArray();
+      return !used && !this.bound(runtime).length;
+    });
+    for (const hand of idle) this.closeHand(hand, handReplaced);
+    if (idle.length < old.length) await this.ctx.storage.setAlarm(this.nowMs() + 60_000);
+    return idle.length;
+  }
+
+  override async alarm() {
+    await this.retire();
   }
 
   // Keep calls, updates and replies for an hour, so the next runner can collect their results.
@@ -299,10 +373,9 @@ export class HandRelay extends DurableObject<unknown> {
     for (const end = seen + waitMs; ;) {
       const reply = this.reply(sent.runtime, sent.id);
       if (reply !== undefined) return reply;
-      const hand = this.hand();
       const now = this.nowMs();
-      if (hand) seen = now;
-      if (hand && this.attachment(hand)?.runtime !== sent.runtime) return null;
+      if (this.hand(sent.runtime)) seen = now;
+      else if (this.hand()) return null;
       if (now > end || now - seen > graceMs) return null;
       // oxlint-disable-next-line effecttsgo/global-timers -- Wait for the Hand's reply.
       await new Promise((resolve) => setTimeout(resolve, 200));
@@ -323,7 +396,7 @@ export class HandRelay extends DurableObject<unknown> {
   async status() {
     await this.returning();
     const hand = this.hand();
-    const catalog = hand ? await this.ctx.storage.get<string>("catalog") : undefined;
+    const catalog = this.catalogOf(hand);
     const name = catalogField(catalog, "name");
     const runtimeId = catalogField(catalog, "runtime_id");
     const brains = this.openBrains().length;
@@ -337,15 +410,16 @@ export class HandRelay extends DurableObject<unknown> {
     };
   }
 
-  async catalog() {
+  async catalog(session?: string) {
     await this.returning();
-    if (!this.hand()) return null;
-    return (await this.ctx.storage.get<string>("catalog")) ?? null;
+    const hand = this.handFor(session);
+    if (hand) this.bind({ session, runtime: this.attachment(hand)?.runtime });
+    return this.catalogOf(hand) ?? null;
   }
 
   // Non-blocking liveness + busy check after initial verification; stale hands refresh in the background.
   async peek(maxAgeMs = 30_000, timeoutMs = 4000): Promise<{ alive: boolean; busy: boolean }> {
-    const hand = this.ctx.getWebSockets("hand").find((socket) => socket.readyState === 1);
+    const [hand] = this.hands();
     if (!hand) return { alive: false, busy: false };
     const busy = this.openBrains().length > 0;
     const probeable = await this.ctx.storage.get<boolean>("probeable");
@@ -361,7 +435,7 @@ export class HandRelay extends DurableObject<unknown> {
   }
 
   async probe(timeoutMs = 4000, maxAgeMs = 30_000): Promise<boolean> {
-    const hand = this.ctx.getWebSockets("hand").find((socket) => socket.readyState === 1);
+    const [hand] = this.hands();
     if (!hand) return false;
     if (maxAgeMs > 0 && this.nowMs() - this.lastAliveAt < maxAgeMs) return true;
     if (!(await this.ctx.storage.get<boolean>("probeable"))) return true;
@@ -397,7 +471,7 @@ export class HandRelay extends DurableObject<unknown> {
       return true;
     }
     // A replacement may have attached while this probe waited. Close only the old socket.
-    if (this.ctx.getWebSockets("hand").some((s) => s !== hand && s.readyState === 1)) {
+    if (this.hands().some((other) => other !== hand)) {
       this.closeHand(hand, "replaced by a newer connection");
       return this.probe(timeoutMs, 0);
     }
@@ -502,8 +576,8 @@ export class HandRelay extends DurableObject<unknown> {
     for (const socket of this.ctx.getWebSockets("hand")) {
       if (socket.readyState === 1) closed = true;
       this.closeHand(socket, text);
+      this.forgetHand(socket, text);
     }
-    await this.forgetHand(text);
     return closed;
   }
 
@@ -514,22 +588,29 @@ export class HandRelay extends DurableObject<unknown> {
     } catch {}
   }
 
-  private async forgetHand(reason: string) {
-    await this.ctx.storage.delete("catalog");
-    this.markSilent();
-    this.lastAliveAt = 0;
-    this.lastLoad = null;
-    this.mux.clear();
-    for (const finish of Array.from(this.fileReads.values()))
-      finish({ error: "Hand disconnected." });
-    for (const finish of Array.from(this.gateRuns.values()))
-      finish({ ok: false, exitCode: 1, output: "Hand disconnected." });
-    for (const brain of this.openBrains()) {
+  // Its threads dial again, and learn whether their Hand is back or was replaced.
+  private release(runtime: string | null | undefined, reason: string) {
+    for (const brain of this.bound(runtime)) {
       this.decoders.delete(brain);
+      this.mux.removeBrain(brain);
       try {
         brain.close(Remote.handLeft, reason);
       } catch {}
     }
+  }
+
+  private forgetHand(hand: PeerSocket, reason: string) {
+    const runtime = this.attachment(hand)?.runtime;
+    this.ctx.storage.kv.delete(this.catalogKey(runtime));
+    this.release(runtime, reason);
+    if (this.hand()) return;
+    this.markSilent();
+    this.lastAliveAt = 0;
+    this.lastLoad = null;
+    for (const finish of Array.from(this.fileReads.values()))
+      finish({ error: "Hand disconnected." });
+    for (const finish of Array.from(this.gateRuns.values()))
+      finish({ ok: false, exitCode: 1, output: "Hand disconnected." });
   }
 
   override fetch(request: CfRequest): Promise<CfResponse> {
@@ -556,12 +637,14 @@ export class HandRelay extends DurableObject<unknown> {
     this.ctx.acceptWebSocket(server, [side]);
     this.decoders.set(server, new Remote.WireDecoder(maxRelayFrameBytes));
     if (side === "hand") {
+      this.saveAttachment(server, { started: Number(query.get("started")) || this.nowMs() });
       this.sendEncoded(server, [Remote.handAccepted]);
     } else if (!query.has("wait") && !this.hand()) {
       server.close(Remote.handLeft, "no hand is attached");
     } else {
-      const catalog = await this.ctx.storage.get<string>("catalog");
-      if (catalog !== undefined && this.hand()) this.offer(server, catalog);
+      const session = query.get("session") ?? "";
+      this.saveAttachment(server, { session });
+      this.offer(server, this.handFor(session));
     }
     const upgrade = {
       status: 101,
@@ -681,28 +764,17 @@ export class HandRelay extends DurableObject<unknown> {
       if (!this.isCataloged(ws)) {
         const catalog = decoded[0]!;
         const runtime = catalogField(catalog, "runtime_id");
-        const previous = catalogField(await this.ctx.storage.get<string>("catalog"), "runtime_id");
-        const same = previous !== null && previous === runtime;
-        for (const other of this.ctx.getWebSockets("hand")) {
-          if (other !== ws) {
-            try {
-              other.close(same ? 1000 : 1008, same ? "the hand reconnected" : handReplaced);
-            } catch {}
-          }
-        }
+        for (const other of this.hands())
+          if (other !== ws && this.attachment(other)?.runtime === runtime)
+            this.closeHand(other, "the hand reconnected");
         this.saveAttachment(ws, { ...this.attachment(ws), cataloged: true, runtime });
-        await this.ctx.storage.put("catalog", catalog);
+        this.ctx.storage.kv.put(this.catalogKey(runtime), catalog);
         this.ctx.storage.kv.delete("silentSince");
-        this.mux.clear();
+        this.release(runtime, "the hand reconnected");
         if (runtime) this.resume(ws, runtime);
-        for (const brain of this.openBrains()) {
-          if (!this.isCataloged(brain)) this.offer(brain, catalog);
-          else {
-            try {
-              brain.close(Remote.handLeft, "the hand reconnected");
-            } catch {}
-          }
-        }
+        for (const brain of this.openBrains())
+          if (!this.isCataloged(brain)) this.offer(brain, this.hand());
+        await this.retire();
         start = 1;
       }
       if (start < decoded.length) {
@@ -745,7 +817,7 @@ export class HandRelay extends DurableObject<unknown> {
     }
 
     if (!this.isCataloged(ws)) return;
-    const hand = this.hand();
+    const hand = this.hand(meta?.runtime);
     if (!hand) return;
     const before = this.mux.currentNextId;
     const runtime = this.attachment(hand)?.runtime;
@@ -790,13 +862,16 @@ export class HandRelay extends DurableObject<unknown> {
     const side = this.ctx.getTags(socket)[0];
     if (side === "brain") {
       this.mux.removeBrain(socket);
+      this.bind(this.attachment(socket) ?? {});
       return;
     }
     if (side !== "hand" || !this.isCataloged(socket)) return;
-    const hasOther = this.ctx
-      .getWebSockets("hand")
-      .some((other) => other !== socket && other.readyState === 1 && this.isCataloged(other));
-    if (hasOther) return;
-    await this.forgetHand("the hand disconnected");
+    if (
+      this.hands().some(
+        (other) => this.attachment(other)?.runtime === this.attachment(socket)?.runtime,
+      )
+    )
+      return;
+    this.forgetHand(socket, "the hand disconnected");
   }
 }

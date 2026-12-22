@@ -10,6 +10,28 @@ import * as NodeUtil from "node:util";
 import { Hand, Remote } from "nanocode-ts";
 import WebSocket from "ws";
 
+// The Hand runs as a child, so SIGHUP (`systemctl --user reload`) can start the code now on disk
+// beside it. The relay lets threads finish on the old Hand before it closes that one.
+if (!process.env.T3CODE_HAND_CHILD) {
+  const hands = new Set();
+  const start = () => {
+    const child = NodeChildProcess.spawn(process.execPath, process.argv.slice(1), {
+      env: { ...process.env, T3CODE_HAND_CHILD: "1" },
+      stdio: "inherit",
+    });
+    hands.add(child);
+    child.on("exit", (code) => {
+      hands.delete(child);
+      if (!hands.size) process.exit(code ?? 1);
+    });
+  };
+  process.on("SIGHUP", start);
+  for (const sig of ["SIGINT", "SIGTERM"])
+    process.on(sig, () => hands.forEach((child) => child.kill(sig)));
+  start();
+  await new Promise(() => {});
+}
+
 const maxFrameBytes = 4 * 1024 * 1024;
 const home = NodeOS.homedir();
 const tokenFile = NodePath.join(home, ".config/t3-cloudflare/machine");
@@ -418,6 +440,7 @@ const url = new URL("/machine", base);
 url.protocol = base.protocol === "https:" ? "wss:" : "ws:";
 url.searchParams.set("name", name);
 url.searchParams.set("probe", "1");
+url.searchParams.set("started", String(Date.now()));
 
 const wasm = new URL(import.meta.resolve("nanocode-ts/nanocode_wasm.wasm"));
 const hand = await Hand.connect(await WebAssembly.compile(NodeFS.readFileSync(wasm)), {

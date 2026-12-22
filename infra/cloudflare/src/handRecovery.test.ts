@@ -1,6 +1,6 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { it } from "@effect/vitest";
+import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -61,7 +61,7 @@ const setup = Effect.fn("test.setup")(function* () {
     ),
     (running) => Effect.promise(() => running.stop()),
   );
-  yield* ChildProcess.make(
+  const hand = yield* ChildProcess.make(
     process.execPath,
     [path.join(root, "hand.mjs"), `http://127.0.0.1:${worker.port}`, "test"],
     {
@@ -77,15 +77,24 @@ const setup = Effect.fn("test.setup")(function* () {
   return {
     // The Hand reconnects by itself.
     drop: get("/drop"),
+    // A second Hand starts from the code on disk, as on `systemctl reload`.
+    update: Effect.promise(async () => {
+      const runtime = async () =>
+        ((await (await worker.fetch("/status")).json()) as { runtime_id: string }).runtime_id;
+      const old = await runtime();
+      process.kill(hand.pid, "SIGHUP");
+      await expect.poll(runtime, { timeout: 15_000 }).not.toBe(old);
+    }),
+    retire: get("/retire"),
     started: fs.watch(dir).pipe(
       Stream.filter((event) => event.path.endsWith("log")),
       Stream.runHead,
     ),
     log: fs.readFileString(path.join(dir, "log")),
     // A slice whose call is still running lasts twice maxSliceMs.
-    slice: (calls: object[], maxSliceMs: number) =>
+    slice: (calls: object[], maxSliceMs: number, agent = "agent") =>
       Effect.map(
-        get("/agent", { calls, maxSliceMs }),
+        get("/" + agent, { calls, maxSliceMs }),
         (result) => result as { text: string | null; yielded: boolean; bodies: string[] },
       ),
   };
@@ -99,19 +108,25 @@ const exec = (pragma = "") => ({
 const wait = { name: "wait", arguments: JSON.stringify({ cell_id: "1", yield_time_ms: 20_000 }) };
 
 it.live.each([
-  { name: "a running command", calls: [exec()], drops: false },
-  { name: "a command whose Hand reconnects", calls: [exec()], drops: true },
+  { name: "a running command", calls: [exec()] },
+  { name: "a command whose Hand reconnects", calls: [exec()], between: "drop" },
+  { name: "a command whose Hand is updated", calls: [exec()], between: "update" },
   {
     name: "a command in the background",
     calls: [exec('// @exec: {"yield_time_ms": 500}\n'), wait],
-    drops: false,
   },
-])("hands $name to the next slice without stopping or repeating it", ({ calls, drops }) =>
+  {
+    name: "a command in the background whose Hand is updated",
+    calls: [exec('// @exec: {"yield_time_ms": 500}\n'), wait],
+    between: "update",
+  },
+] as const)("hands $name to the next slice without stopping or repeating it", (test) =>
   Effect.gen(function* () {
-    const { slice, log, drop } = yield* setup();
+    const { slice, log, ...hand } = yield* setup();
+    const calls = [...test.calls];
     NodeAssert.partialDeepStrictEqual(yield* slice(calls, 1000), { text: null, yielded: true });
     NodeAssert.equal(yield* log, "ran\n");
-    if (drops) yield* drop;
+    if ("between" in test) yield* hand[test.between];
     const { text, bodies } = yield* slice(calls, 60_000);
     NodeAssert.match(bodies.at(-1)!, /finished-42/);
     NodeAssert.equal(text, "DONE");
@@ -119,15 +134,30 @@ it.live.each([
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live("keeps a command's result when its Hand reconnects within a slice", () =>
+it.live.each(["drop", "update"] as const)("keeps a command's result after a Hand %s", (event) =>
   Effect.gen(function* () {
-    const { slice, log, drop, started } = yield* setup();
+    const { slice, log, started, retire, ...hand } = yield* setup();
     const [{ text, bodies }] = yield* Effect.all(
-      [slice([exec()], 60_000), Effect.andThen(started, drop)],
+      [slice([exec()], 60_000), Effect.andThen(started, Effect.andThen(hand[event], retire))],
       { concurrency: "unbounded" },
     );
     NodeAssert.match(bodies.at(-1)!, /finished-42/);
     NodeAssert.equal(text, "DONE");
     NodeAssert.equal(yield* log, "ran\ndone\n");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("closes the old Hand once its threads are done", () =>
+  Effect.gen(function* () {
+    const { slice, update, retire } = yield* setup();
+    const finishes = (agent: string) =>
+      Effect.map(slice([exec()], 60_000, agent), ({ bodies }) =>
+        NodeAssert.match(bodies.at(-1)!, /finished-42/),
+      );
+    yield* finishes("one");
+    yield* update;
+    NodeAssert.equal(yield* retire, 1);
+    NodeAssert.equal(yield* retire, 0);
+    yield* finishes("two");
   }).pipe(Effect.provide(NodeServices.layer)),
 );

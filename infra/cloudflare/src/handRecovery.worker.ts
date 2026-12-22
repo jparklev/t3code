@@ -20,7 +20,7 @@ export class Agent extends DurableObject<Env> {
 
   // One runner slice against a model that makes each call in turn, then answers DONE.
   async slice(calls: Call[], maxSliceMs: number) {
-    const hands = await connectHands(this.env.HANDS, ["test"]);
+    const hands = await connectHands(this.env.HANDS, ["test"], {}, { session: this.session });
     this.ctx.storage.kv.put("session", this.session);
     const bodies: string[] = [];
     let yielded = false;
@@ -99,7 +99,9 @@ export class Agent extends DurableObject<Env> {
 export default {
   async fetch(request: Request, env: Env) {
     const url = new URL(request.url);
-    if (url.pathname === "/machine") return attachHand(env.HANDS, "test", true);
+    if (url.pathname === "/machine") return attachHand(env.HANDS, "test", url.searchParams);
+    if (url.pathname === "/retire")
+      return Response.json(await env.HANDS.getByName("test").retire(0));
     if (url.pathname === "/drop")
       return Response.json(await env.HANDS.getByName("test").disconnectHand());
     if (url.pathname === "/status")

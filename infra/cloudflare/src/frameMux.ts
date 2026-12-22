@@ -38,11 +38,6 @@ export class FrameMux<B> {
     this.byBrain.delete(brain);
   }
 
-  clear() {
-    this.byWire.clear();
-    this.byBrain.clear();
-  }
-
   private allocWireId(): number {
     do {
       this.nextId++;

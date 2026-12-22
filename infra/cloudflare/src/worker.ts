@@ -813,7 +813,7 @@ export default {
       const query = new URL(request.url).searchParams;
       const name = query.get("name") ?? "";
       if (!(await environmentOf(env).addMachine(name))) return new Response(null, { status: 400 });
-      return attachHand(env.HANDS, name, query.get("probe") === "1");
+      return attachHand(env.HANDS, name, query);
     }
     if (path === "/machine/frontend" && env.T3_ADMIN) return handleFrontendBundle(request, env);
     if (env.T3_ADMIN || path === "/api/observability/v1/traces") return front(request, env);

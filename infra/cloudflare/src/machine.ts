@@ -31,8 +31,8 @@ function catalogRuntimeId(frame: string): string | null {
 
 const maxFrameBytes = 4 * 1024 * 1024;
 const wire = { upgrade: "websocket", [Remote.wireHeader]: Remote.wireProtocol };
-const relayUrl = (role: "hand" | "brain", probe = false) =>
-  `https://relay.internal/?role=${role}${probe ? "&probe=1" : ""}`;
+const relayUrl = (role: "hand" | "brain", query: Record<string, string>) =>
+  `https://relay.internal/?${new URLSearchParams({ ...query, role })}`;
 const NO_SQL: Contracts.SqlHost = {
   transaction() {
     throw new Error("a hand runs no SQL");
@@ -42,8 +42,8 @@ const NO_SQL: Contracts.SqlHost = {
 export const attachHand = (
   relays: DurableObjectNamespace<HandRelay>,
   name: string,
-  probe: boolean,
-) => relays.getByName(name).fetch(relayUrl("hand", probe), { headers: wire });
+  query: URLSearchParams,
+) => relays.getByName(name).fetch(relayUrl("hand", Object.fromEntries(query)), { headers: wire });
 
 // Registry of named Nanocode Hands backed by per-machine HandRelay Durable Objects.
 export class Machines {
@@ -293,6 +293,7 @@ const DEFAULT_RECONNECT_DELAYS_MS = [300, 600, 1000, 1500, 2000, 2000, 2000, 200
 
 async function dialBrain(
   relay: ReturnType<DurableObjectNamespace<HandRelay>["getByName"]>,
+  session: string,
   timeoutMs: number,
 ): Promise<{
   socket: Contracts.MessageSocket;
@@ -317,7 +318,7 @@ async function dialBrain(
       // oxlint-disable-next-line effecttsgo/global-timers -- Bound startup/reconnect Hand handshake; keep 300s per-command execution deadline.
       timer = setTimeout(() => fail("hand handshake timed out"), timeoutMs);
       void relay
-        .fetch(relayUrl("brain"), { headers: wire })
+        .fetch(relayUrl("brain", { session }), { headers: wire })
         .then(({ webSocket }) => {
           if (done) {
             try {
@@ -372,9 +373,10 @@ export async function connectHands(
   relays: DurableObjectNamespace<HandRelay>,
   names: readonly string[],
   extras: Readonly<Record<string, HandExecutor>> = {},
-  options?: { retryDelaysMs?: readonly number[] },
+  options?: { retryDelaysMs?: readonly number[]; session?: string },
 ): Promise<AttachedHands> {
   const executors = new Map<string, HandExecutor>(Object.entries(extras));
+  const session = options?.session ?? "";
   const retryDelays = options?.retryDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS;
   let replaced = false;
   const left = Promise.withResolvers<null>();
@@ -417,7 +419,7 @@ export async function connectHands(
                   if (delayMs > 0) await Effect.runPromise(Effect.sleep(`${delayMs} millis`));
                   if (disposed || base.failure !== undefined) return;
                   try {
-                    const next = await dialBrain(relay, 1500);
+                    const next = await dialBrain(relay, session, 1500);
                     if (disposed || base.failure !== undefined) {
                       try {
                         next.socket.close(1000, "disposed");
@@ -476,7 +478,7 @@ export async function connectHands(
       // Lazy path: read cached catalog over RPC without opening a brain WebSocket until first send,
       // so parallel threads that never touch this Hand cannot evict an active brain on HandRelay.
       if (typeof relay.catalog === "function") {
-        const catalog = await relay.catalog().catch(() => null);
+        const catalog = await relay.catalog(session).catch(() => null);
         if (!catalog || Remote.toolsOnly(catalog)) return;
         const cachedRuntimeId = catalogRuntimeId(catalog);
         let disposed = false;
@@ -501,7 +503,7 @@ export async function connectHands(
         const ensureLive = () =>
           (live ??= (async () => {
             if (disposed) throw new Contracts.RemoteRefusalError("hand disposed");
-            const first = await dialBrain(relay, 2500);
+            const first = await dialBrain(relay, session, 2500);
             if (disposed) {
               try {
                 first.socket.close(1000, "hand disposed");
@@ -604,7 +606,7 @@ export async function connectHands(
 
       let first: Awaited<ReturnType<typeof dialBrain>>;
       try {
-        first = await dialBrain(relay, 2500);
+        first = await dialBrain(relay, session, 2500);
       } catch (error) {
         if (error instanceof Error && error.message === "hand handshake timed out") {
           void relay.probe(4000, 0).catch(() => {});

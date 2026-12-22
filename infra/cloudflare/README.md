@@ -266,7 +266,9 @@ git ls-files -z | node /path/to/infra/cloudflare/seed.mjs HTTPS_ORIGIN PROJECT_U
 ### Keep a Hand and frontend sync running
 
 `lab-1` runs its Hand from this directory in the `t3-cloudflare-hand` systemd user
-service. After changing `hand.mjs` or `nanocode-ts`, restart it once no run uses it.
+service. After changing `hand.mjs` or `nanocode-ts`, run
+`systemctl --user reload t3-cloudflare-hand` at any time. The new Hand takes new work, and the
+old one closes once its threads have been quiet for ten minutes. A restart stops running commands.
 
 To start the Cloudflare Hand and custom frontend auto-sync at login under
 launchd, enroll each role from `~/.local/share/t3-cloudflare-hand` (or this
@@ -282,7 +284,7 @@ Logs go to `~/Library/Logs/t3-cloudflare-hand.log` and
 
 ```sh
 launchctl print gui/$(id -u)/com.jparklev.t3-cloudflare-hand
-launchctl kickstart -k gui/$(id -u)/com.jparklev.t3-cloudflare-hand
+launchctl kill HUP gui/$(id -u)/com.jparklev.t3-cloudflare-hand # start the new hand.mjs beside it
 node launch-agent.mjs uninstall hand
 ```
 
