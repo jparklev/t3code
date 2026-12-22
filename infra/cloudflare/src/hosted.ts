@@ -15,8 +15,10 @@ import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { Egress } from "nanocode-ts/plans/cloudflare";
 import { relay } from "nanocode-ts/plans/cloudflare/container";
+import type { PlanDispatch } from "./agent.ts";
 import { auth, permissions as basePermissions } from "./browser.ts";
 import { discoverHomeSkills, parseHomeBundle, readHome, writeHome } from "./instructions.ts";
+import { account, planRequest } from "./planRequest.ts";
 const permissions = authScopeResponse([
   ...basePermissions.permissions,
   AuthEnvironmentMaintainScope,
@@ -31,7 +33,6 @@ export interface Hosted extends LoaderEnv {
 
 const plans = Egress.durable<Hosted>((env) => env.PLANS);
 const gateway = Egress.binding<Hosted>({ plans, relay: (env) => relay(env.RELAY) });
-const account = "owner";
 
 // Only this fixed vault and the Codex socket are accessible to the runtime.
 export function codexSocket(env: Hosted) {
@@ -52,28 +53,9 @@ export function codexSocket(env: Hosted) {
     );
 }
 
-export function planModel(env: Hosted, provider: "antigravity" | "claude" | "codex") {
+export function planModel(env: Hosted, provider: Parameters<typeof planRequest>[0]): PlanDispatch {
   const binding = gateway(env);
-  return (
-    request: { endpoint: string; headers: [string, string][]; body: Uint8Array },
-    signal: AbortSignal,
-  ) =>
-    binding.fetch(
-      new Request("https://egress.internal/model", {
-        method: "POST",
-        headers: {
-          "x-nanocode-model": JSON.stringify({
-            provider,
-            authority: { account_id: account },
-            endpoint: request.endpoint,
-            headers: request.headers,
-            subscription: true,
-          }),
-        },
-        body: new Blob([request.body.slice().buffer]),
-        signal,
-      }),
-    );
+  return async (request, signal) => binding.fetch(await planRequest(provider, request, signal));
 }
 
 const digest = async (s: string) => {

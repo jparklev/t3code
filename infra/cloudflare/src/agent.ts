@@ -17,7 +17,11 @@ const geminiApi = "https://generativelanguage.googleapis.com";
 const antigravityApi = "https://daily-cloudcode-pa.googleapis.com";
 
 export type PlanDispatch = (
-  request: { endpoint: string; headers: [string, string][]; body: Uint8Array },
+  request: {
+    endpoint: string;
+    headers: [string, string][];
+    body: Uint8Array | ReadableStream<Uint8Array>;
+  },
   signal: AbortSignal,
 ) => Promise<Response>;
 
@@ -89,7 +93,7 @@ function transport(
           {
             endpoint: request.endpoint,
             headers: request.headers,
-            body: request.body as Uint8Array,
+            body: request.body,
           },
           merged,
         );
@@ -169,7 +173,7 @@ function transport(
           {
             endpoint: request.endpoint,
             headers: request.headers,
-            body: request.body as Uint8Array,
+            body: request.body,
           },
           merged,
         );
