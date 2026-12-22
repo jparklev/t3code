@@ -397,8 +397,13 @@ export async function runAgent(input: {
   let cancelled = false;
   let yielded = false;
   let handReplaced = Boolean(input.hands?.runtimeReplaced?.());
+  let replacedTimer: ReturnType<typeof setTimeout> | undefined;
   const unsubHandReplaced = input.hands?.onRuntimeReplaced?.(() => {
     handReplaced = true;
+    // A root waiting on subagents reaches no boundary while their calls to this Hand all fail.
+    if (input.maxSliceMs && input.onYield)
+      // oxlint-disable-next-line effecttsgo/global-timers -- Bound how long a slice keeps a dead Hand.
+      replacedTimer ??= setTimeout(triggerYield, input.maxSliceMs / 20);
   });
   const onExternalAbort = () => {
     cancelled = true;
@@ -829,6 +834,7 @@ export async function runAgent(input: {
   } finally {
     clearInterval(controlTimer);
     clearTimeout(yieldTimer);
+    clearTimeout(replacedTimer);
     unsubHandReplaced?.();
     input.signal?.removeEventListener("abort", onExternalAbort);
     await runtime.dispose().catch(() => {});

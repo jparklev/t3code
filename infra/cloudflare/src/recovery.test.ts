@@ -1199,10 +1199,10 @@ export class ProdProjectDO extends Project {
 
     // Part G: Hand runtime replacement mid-turn triggers a clean cooperative yield after the
     // committed tool boundary so the next slice opens a fresh AgentRuntime bound to the new Hand.
-    const sidHand = Contracts.sessionUuid();
+    let sidHand = Contracts.sessionUuid();
     const reqHand = "req-hand-replaced";
     let handModelCalls = 0;
-    const runHandSlice = async (replaceOnFirstTool) => {
+    const runHandSlice = async (replaceOnFirstTool, waiting) => {
       let sawYield = false;
       const marks = [];
       let replaced = false;
@@ -1214,9 +1214,18 @@ export class ProdProjectDO extends Project {
           headers: { "content-type": "text/event-stream" },
         });
       const origF = globalThis.fetch;
-      globalThis.fetch = async () => {
+      globalThis.fetch = async (_u, init) => {
         handModelCalls++;
         sliceCalls++;
+        if (waiting) {
+          // The Hand restarts while the root is waiting, so no root tool result follows.
+          for (const fn of listeners) fn("lab-1");
+          return new Promise((_, reject) => {
+            const abort = () => reject(new DOMException("The operation was aborted", "AbortError"));
+            if (init?.signal?.aborted) abort();
+            else init?.signal?.addEventListener("abort", abort, { once: true });
+          });
+        }
         if (handModelCalls === 1) {
           const fc = {
             type: "function_call",
@@ -1280,6 +1289,7 @@ export class ProdProjectDO extends Project {
           progress: async () => {},
           workspaceTools: "none",
           subagents: false,
+          maxSliceMs: waiting ? 40_000 : undefined, // Its own ceiling, 80 s, would time the test out.
           hands: {
             attached: [],
             runtimeReplaced: () => replaced,
@@ -1319,6 +1329,9 @@ export class ProdProjectDO extends Project {
     };
     const hr1 = await runHandSlice(true);
     const hr2 = await runHandSlice(false);
+    sidHand = Contracts.sessionUuid();
+    const hr3 = await runHandSlice(false, true);
+    const hr4 = await runHandSlice(false);
 
     // Part H: Hard yieldTimer firing mid-model-fetch with an active subagent must NOT persist
     // "The operation was aborted" failure events into SQLite or emit failed rows to the UI timeline;
@@ -1603,6 +1616,8 @@ export class ProdProjectDO extends Project {
         hr1Marks: hr1.marks.length,
         hr1SliceCalls: hr1.sliceCalls,
         hr2Text: hr2.text,
+        hr3Yielded: hr3.sawYield,
+        hr4Text: hr4.text,
       },
       partH: {
         hy1Yielded: hy1.sawYield,
@@ -2542,6 +2557,8 @@ export default {
                   hr1Marks: number;
                   hr1SliceCalls: number;
                   hr2Text: string | null;
+                  hr3Yielded: boolean;
+                  hr4Text: string | null;
                 };
                 partH: {
                   hy1Yielded: boolean;
@@ -2692,6 +2709,8 @@ export default {
             expect(recRes.wasm.partG.hr1Marks).toBeGreaterThan(0);
             expect(recRes.wasm.partG.hr1SliceCalls).toBe(1);
             expect(recRes.wasm.partG.hr2Text).toBe("HAND_RECOVERED");
+            expect(recRes.wasm.partG.hr3Yielded).toBe(true);
+            expect(recRes.wasm.partG.hr4Text).toBe("HAND_RECOVERED");
 
             // Regression: Hard yieldTimer mid-fetch never writes abort failures to SQLite or UI timeline
             expect(recRes.wasm.partH.childStartedInSlice1).toBe(true);

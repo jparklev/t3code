@@ -9,7 +9,7 @@ const limited = /^(Error: )?Dynamic worker concurrency limit exceeded/;
 export function queueCells(
   loader: Env["LOADER"],
   stopped: () => boolean,
-  waitMs = 60_000,
+  waitMs = 600_000,
 ): Env["LOADER"] {
   const run = async (
     id: string | null,

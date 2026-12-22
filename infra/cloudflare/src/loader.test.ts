@@ -23,6 +23,16 @@ it("waits for a dynamic worker slot instead of failing the cell", async () => {
   await vi.runAllTimersAsync();
   expect(await result).toEqual({ ok: true });
   expect(run).toHaveBeenCalledTimes(3);
+
+  // Sibling subagents can hold every slot for minutes: 80 refusals take about 5.
+  let refusals = 80;
+  const late = cell(async () => {
+    if (refusals-- > 0) throw new Error(refusal);
+    return "late";
+  });
+  const settled = expect(late).resolves.toBe("late");
+  await vi.runAllTimersAsync();
+  await settled;
 });
 
 it("never repeats a cell that ran", async () => {
