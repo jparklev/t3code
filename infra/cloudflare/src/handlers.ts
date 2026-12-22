@@ -50,6 +50,8 @@ import {
   ProjectReadFileError,
   ProjectWriteFileError,
   OrchestrationDispatchCommandError,
+  type ProjectMutation,
+  ProjectMutationError,
   OrchestrationV2DispatchCommandError,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2GetShellSnapshotError,
@@ -400,6 +402,45 @@ export const handlers = (
         });
         yield* changed;
         return { projectId, workspaceRoot };
+      });
+      // Rename, pin, archive and set the default model. The other settings describe local checkouts.
+      const update = Effect.fn("CloudProject.update")(function* (mutation: ProjectMutation) {
+        const { type, commandId, projectId } = mutation;
+        if (type !== "project.update") return yield* Effect.fail(`${type} isn't supported here.`);
+        const { title, pinned, archived, defaultModelSelection, ...rest } = mutation;
+        const [unsupported] = Object.keys(rest).filter(
+          (key) => !["type", "commandId", "projectId"].includes(key),
+        );
+        if (unsupported) return yield* Effect.fail(`${unsupported} isn't supported here.`);
+        const now = yield* DateTime.now;
+        const planned = planProjectCommand({
+          command: {
+            type: "project.meta.update",
+            commandId,
+            projectId,
+            ...(title === undefined ? {} : { title }),
+            ...(pinned === undefined ? {} : { pinned }),
+            ...(archived === undefined ? {} : { archived }),
+            ...(defaultModelSelection === undefined ? {} : { defaultModelSelection }),
+          },
+          state: {
+            project: Option.getOrUndefined(yield* projects.get(projectId)),
+            workspaceOwner: undefined,
+          },
+          now,
+          eventId: EventId.make(SecureRandom.uuidV4Unsafe()),
+        });
+        if (Result.isFailure(planned)) return yield* planned.failure;
+        yield* sink.commitProjectCommand({
+          commandId,
+          projectId,
+          commandType: type,
+          acceptedAt: now,
+          event: planned.success,
+        });
+        yield* changed;
+        const { projectId: id, ...row } = Option.getOrThrow(yield* projects.get(projectId));
+        return { id, ...row };
       });
       const dispatch = Effect.fn("CloudThread.dispatch")(function* (cmd: OrchestrationV2Command) {
         if (cmd.type === "subagent.stop") {
@@ -1477,6 +1518,17 @@ export const handlers = (
             serial,
             Effect.mapError(
               (e) => new OrchestrationDispatchCommandError({ cause: e, message: e.message }),
+            ),
+          ),
+        "projects.mutate": (mutation) =>
+          update(mutation).pipe(
+            serial,
+            Effect.mapError(
+              (e) =>
+                new ProjectMutationError({
+                  commandId: mutation.commandId,
+                  message: typeof e === "string" ? e : e.message,
+                }),
             ),
           ),
         "orchestration.dispatchCommand": (cmd) =>

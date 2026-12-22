@@ -285,6 +285,17 @@ it.live(
           yield* client["vcs.switchRef"]({ cwd, refName: "main" });
           NodeAssert.equal((yield* client["projects.readFile"](file)).contents, "first");
           const other = yield* client["projects.createNew"]({ name: "Other" });
+          const change = (fields: { title?: string; archived?: boolean; autoPull?: boolean }) =>
+            client["projects.mutate"]({
+              type: "project.update",
+              commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+              projectId: other.projectId,
+              ...fields,
+            });
+          NodeAssert.equal((yield* change({ title: "Renamed" })).title, "Renamed");
+          NodeAssert.ok((yield* change({ archived: true })).archivedAt);
+          NodeAssert.equal((yield* change({ archived: false })).archivedAt, null);
+          NodeAssert.ok(yield* Effect.isFailure(change({ autoPull: true })));
           NodeAssert.equal(
             (yield* client["projects.readFile"]({
               ...file,
