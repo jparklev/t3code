@@ -2,6 +2,7 @@ import * as NodeBuffer from "node:buffer";
 import type { ModelSelection } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import type { Progress } from "./project.ts";
+import { queueCells } from "./loader.ts";
 import { timeline } from "./timeline.ts";
 import { claudeMaxTokens, modelName, reasoning } from "./models.ts";
 import type { AttachedHands } from "./machine.ts";
@@ -313,9 +314,10 @@ export async function runAgent(input: {
     (!claude && !neon && !("key" in input.inference));
   const loader = "loader" in input.inference ? input.inference.loader : undefined;
   const orchestration = loader && !neon ? "code_mode" : "direct";
+  const stop = new AbortController();
   const cells = loader
     ? HostCells.create({
-        evaluate: LoaderCells.create({ loader }),
+        evaluate: LoaderCells.create({ loader: queueCells(loader, () => stop.signal.aborted) }),
         workspace: { host: input.workspace, root: "/workspace" },
         async fetch() {
           throw new Error("Network access is disabled for code cells.");
@@ -330,7 +332,6 @@ export async function runAgent(input: {
       rows: subscription ? rows : rows.filter((row) => row.type !== "reasoning"),
     }),
   );
-  const stop = new AbortController();
   let cancelled = false;
   let yielded = false;
   let handReplaced = Boolean(input.hands?.runtimeReplaced?.());
