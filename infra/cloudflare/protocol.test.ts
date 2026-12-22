@@ -1833,6 +1833,98 @@ it.live("accepts POST /machine/feedback with T3_MACHINE in hosted mode", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("continues a failed turn by itself, at most twice, then reports it", () =>
+  Effect.gen(function* () {
+    let working = false;
+    const relay = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocketServer>((resolve) => {
+            const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+            server.once("listening", () => resolve(server));
+            server.on("connection", (socket) =>
+              socket.on("message", () => {
+                const item = {
+                  type: "message",
+                  id: "msg",
+                  role: "assistant",
+                  status: "completed",
+                  content: [{ type: "output_text", text: "Finished", annotations: [] }],
+                };
+                const error = {
+                  type: "invalid_request_error",
+                  code: "invalid_prompt",
+                  message: "Rejected by the test.",
+                };
+                const events = working
+                  ? [
+                      { type: "response.output_item.done", output_index: 0, item },
+                      { type: "response.completed", response: { id: "resp", output: [] } },
+                    ]
+                  : [{ type: "error", status: 400, error }];
+                for (const event of [
+                  { type: "response.created", response: { id: "resp" } },
+                  ...events,
+                ])
+                  socket.send(JSON.stringify(event));
+              }),
+            );
+          }),
+      ),
+      (server) =>
+        Effect.sync(() => {
+          for (const client of server.clients) client.terminate();
+          server.close();
+        }),
+    );
+    const address = relay.address();
+    NodeAssert.ok(address && typeof address === "object");
+    const { start, token } = yield* prepare({
+      CODEX_RELAY_PORT: String(address.port),
+      CODEX_RELAY_TOKEN: "test",
+    });
+    const worker = yield* start;
+    const client = yield* connect(worker.port, token);
+    const { projectId } = yield* client["projects.ensureScratch"]({});
+    const { threadId } = yield* client["orchestration.launchThread"]({
+      projectId,
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      title: "Long work",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+    });
+    const pull = yield* Stream.toPull(client["orchestration.subscribeThread"]({ threadId }));
+    const settled = Effect.fn("test.settled")(function* (count: number) {
+      for (;;) {
+        const update = (yield* pull)[0];
+        if (update.kind !== "snapshot") continue;
+        const { runs, messages } = update.projection;
+        if (runs.length < count || runs.some((run) => run.status === "running")) continue;
+        return { statuses: runs.map((run) => run.status), messages };
+      }
+    });
+
+    yield* client["orchestration.dispatchCommand"](send(threadId, "Do the long work"));
+    const { statuses, messages } = yield* settled(3);
+    NodeAssert.deepEqual(statuses, ["failed", "failed", "failed"]);
+    const asked = messages.filter((m) => m.role === "user");
+    NodeAssert.deepEqual(
+      asked.map((m) => m.createdBy),
+      ["user", "agent", "agent"],
+    );
+    NodeAssert.match(asked[1]!.text, /Rejected by the test/);
+    // After the third failure nothing more is scheduled.
+    yield* tasksWhen(client, (tasks) => tasks.length === 0);
+
+    working = true;
+    yield* client["orchestration.dispatchCommand"](send(threadId, "Try again"));
+    const recovered = yield* settled(4);
+    NodeAssert.equal(recovered.statuses[3], "completed");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("supports thread groups, swarm auto-grouping, stop, queue, and steer", () =>
   Effect.gen(function* () {
     const requests = yield* Queue.unbounded<{ socket: WebSocket; frame: string }>();

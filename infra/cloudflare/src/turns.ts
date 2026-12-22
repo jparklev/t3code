@@ -25,6 +25,7 @@ import {
   ThreadId,
   TurnItemId,
   isListedThreadLineage,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Command,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2Run,
@@ -724,6 +725,7 @@ const make = Effect.fn("Turns.make")(function* (
     if (!thread) return yield* Effect.fail("Unknown thread.");
     if (thread.lineage.relationshipToParent === "subagent")
       return yield* Effect.fail("Send follow-ups to the parent thread.");
+    if (!internal) yield* forgetRestart(threadId);
     const selection = cmd.modelSelection ?? thread.modelSelection;
     if (!supported(instances, { ...thread, modelSelection: selection }))
       return yield* Effect.fail("Select an available model in full-access, default mode.");
@@ -868,6 +870,7 @@ const make = Effect.fn("Turns.make")(function* (
     const { threadId, commandId } = cmd;
     const thread = yield* projections.findThread(threadId);
     if (!thread) return yield* Effect.fail("Unknown thread.");
+    yield* forgetRestart(threadId);
     const now = yield* DateTime.now;
     const { runs, turnItems, subagents } = yield* projections.getThreadRecords(threadId, [
       "runs",
@@ -1282,6 +1285,38 @@ const make = Effect.fn("Turns.make")(function* (
         yield* SubscriptionRef.set(details, { threadId });
       }),
     );
+  // A turn that failed continues by itself, at most twice in a row, as a scheduled message.
+  const restarts = env.T3_ADMIN ? [60, 600] : [1, 1]; // seconds
+  const restartId = (threadId: ThreadId) => ScheduledTaskId.make("restart:" + threadId);
+  const forgetRestart = (threadId: ThreadId): Effect.Effect<unknown> =>
+    Effect.suspend(() =>
+      schedule.find(restartId(threadId))
+        ? schedule.remove(restartId(threadId), true).pipe(Effect.ignore)
+        : Effect.void,
+    );
+  const restart = Effect.fn("Turns.restart")(function* (
+    thread: Pick<OrchestrationV2AppThread, "id" | "projectId" | "title" | "modelSelection">,
+    reason: string,
+    delay: number,
+    now: DateTime.Utc,
+  ) {
+    yield* schedule.upsert({
+      id: restartId(thread.id),
+      projectId: thread.projectId,
+      threadId: thread.id,
+      threadMode: "continue",
+      title: `Continue ${thread.title}`.slice(0, 120),
+      prompt: `The last turn failed before it finished: ${reason}\n\nCheck what already finished before you repeat a step, avoid what failed, and continue the work.`,
+      enabled: true,
+      schedule: { type: "once", runAt: DateTime.formatIso(DateTime.add(now, { seconds: delay })) },
+      workspaceStrategy: { type: "root" },
+      modelSelection: thread.modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdBy: "agent",
+      creationSource: "server",
+    });
+  });
   const finish = (
     id: string,
     requestId: string,
@@ -1305,17 +1340,26 @@ const make = Effect.fn("Turns.make")(function* (
           .toSorted((a, b) => b.ordinal - a.ordinal)[0];
         const streamed = answer.ok && last && answer.text.startsWith(last.text) ? last : undefined;
         const messageId = streamed?.messageId ?? MessageId.make("answer:" + runId);
+        const thread = yield* projections.findThread(threadId);
+        const restarting = schedule.find(restartId(threadId))?.runCount ?? 0;
+        const failed =
+          !answer.ok && !answer.conflict && thread?.lineage.relationshipToParent !== "subagent"
+            ? thread
+            : undefined;
+        const delay = failed && restarts[restarting];
         const nextQueued = answer.ok
           ? yield* promoteQueuedEvents(threadId, now, { ignoreRunId: runId })
-          : (yield* projections.getThreadRecords(threadId, ["runs"])).runs
-              .filter((r) => r.status === "queued" && !r.queueHeld)
-              .map((q): OrchestrationV2DomainEvent => ({
-                id: EventId.make(uuid()),
-                threadId,
-                occurredAt: now,
-                type: "run.updated",
-                payload: { ...q, queueHeld: true },
-              }));
+          : delay
+            ? []
+            : (yield* projections.getThreadRecords(threadId, ["runs"])).runs
+                .filter((r) => r.status === "queued" && !r.queueHeld)
+                .map((q): OrchestrationV2DomainEvent => ({
+                  id: EventId.make(uuid()),
+                  threadId,
+                  occurredAt: now,
+                  type: "run.updated",
+                  payload: { ...q, queueHeld: true },
+                }));
         yield* sink
           .write({
             moveTurnItemToEnd: TurnItemId.make("item:" + messageId),
@@ -1361,10 +1405,30 @@ const make = Effect.fn("Turns.make")(function* (
               }),
             ),
             db.withTransaction,
+            Effect.andThen(
+              delay
+                ? restart(failed, answer.text, delay, now).pipe(Effect.ignore)
+                : forgetRestart(threadId),
+            ),
             Effect.andThen(schedule.arm),
             Effect.andThen(changed),
             Effect.andThen(
               Effect.sync(() => {
+                if (failed && !delay)
+                  void feedback
+                    ?.submit({
+                      title: `A turn failed ${restarts.length + 1} times: ${failed.title}`,
+                      intent: "Continue a failed turn automatically.",
+                      details: answer.text,
+                      workaround: null,
+                      kind: "bug",
+                      host: "t3-nanocode",
+                      provider: run.providerInstanceId,
+                      model: run.modelSelection.model,
+                      project: failed.projectId,
+                      thread_id: threadId,
+                    })
+                    .catch(() => {});
                 if (
                   nextQueued.some((e) => e.type === "run.updated" && e.payload.status === "running")
                 )

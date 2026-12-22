@@ -775,7 +775,7 @@ export class Project extends DurableObject<Env> {
   }
   private async resume(job: Job) {
     const { storage } = this.ctx;
-    await storage.setAlarm(now() + (this.env.T3_ADMIN ? 30_000 : 5_000));
+    await storage.setAlarm(now() + (this.env.T3_ADMIN ? 30_000 : 1_000));
     if (this.drivingId === job.requestId) {
       const t = now();
       const stalled = t - this.lastActivity > STALL_TIMEOUT_MS;

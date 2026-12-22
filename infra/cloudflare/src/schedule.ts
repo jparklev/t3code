@@ -628,5 +628,5 @@ export const makeSchedule = Effect.fn("Schedule.make")(function* <E extends { me
     else put({ ...task, lastRunStatus: error ? "failed" : "succeeded", lastRunError: error });
   };
 
-  return { list, upsert, setEnabled, remove, runNow, handleWebhook, tick, arm, finish };
+  return { find, list, upsert, setEnabled, remove, runNow, handleWebhook, tick, arm, finish };
 });
