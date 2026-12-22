@@ -71,6 +71,7 @@ import { Turns, turnsLayer } from "./turns.ts";
 import { hosted, type Hosted } from "./hosted.ts";
 import { getAssetSigningSecret, handleAttachmentUpload, serveArtifactAsset } from "./artifacts.ts";
 import { browser } from "./browser.ts";
+import { readPage } from "./copy.ts";
 import { environment } from "./environment.ts";
 import { Fleet } from "./fleet.ts";
 import { front } from "./front.ts";
@@ -394,6 +395,10 @@ export class Environment extends DurableObject<Env> {
     );
   }
 
+  // Only a Worker bound to this namespace can call this; no route reaches it.
+  copyPage(table?: string, after?: number) {
+    return readPage(this.storage, table, after);
+  }
   addMachine(name: string) {
     return this.machine.add(name);
   }
