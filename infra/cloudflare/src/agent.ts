@@ -447,6 +447,8 @@ export async function runAgent(input: {
     yielded = true;
     flushProgress();
     void flushCommittedSteers();
+    // Leave the Hands without cancelling: the next slice collects what is still running.
+    void input.hands?.remote.dispose?.();
     stop.abort();
   };
   const onLive = (events: Contracts.LoggedEvent[]) => {

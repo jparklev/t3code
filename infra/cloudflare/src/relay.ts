@@ -34,6 +34,7 @@ export type Load = {
 
 type SocketMeta = {
   cataloged?: boolean;
+  runtime?: string | null;
   windowDescriptor?: number;
   routes?: [number, number][];
 };
@@ -46,6 +47,35 @@ function catalogField(catalog: string | undefined, field: string) {
   } catch {
     return null;
   }
+}
+
+function parseFrame(frame: string) {
+  try {
+    return JSON.parse(frame) as {
+      type?: string;
+      id?: number;
+      pending?: number[];
+      operation?: Record<string, { context?: { session_id: string; call_id: string } }>;
+    };
+  } catch {
+    return {};
+  }
+}
+
+// A cell's reply names the nested results its updates already delivered; put them back.
+export function completeReply(reply: string, ...updates: string[]) {
+  const parsed = JSON.parse(reply);
+  const calls = parsed.result?.Ok?.nested_calls;
+  if (!Array.isArray(calls)) return reply;
+  const known = new Map<string, object>();
+  for (const { update } of updates.map((frame) => JSON.parse(frame))) {
+    const { completed, call_id = completed?.call_id, input } = update;
+    known.set(call_id, { ...known.get(call_id), ...(completed ?? { input }) });
+  }
+  parsed.result.Ok.nested_calls = calls.map((nested: { call_id: string; delivered?: boolean }) =>
+    nested.delivered ? (known.get(nested.call_id) ?? nested) : nested,
+  );
+  return JSON.stringify(parsed);
 }
 
 function isToolsOnly(catalog: string | undefined) {
@@ -141,6 +171,11 @@ export class HandRelay extends DurableObject<unknown> {
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
+    ctx.storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS frames (seq INTEGER PRIMARY KEY, at INTEGER, runtime TEXT, id INTEGER, type TEXT, session TEXT, call TEXT, frame TEXT);
+       CREATE INDEX IF NOT EXISTS frames_id ON frames (runtime, id);
+       CREATE INDEX IF NOT EXISTS frames_call ON frames (session, call) WHERE call IS NOT NULL`,
+    );
     this.mux = new FrameMux<PeerSocket>(ctx.storage.kv.get<number>("nextWireId") ?? 0);
     for (const brain of ctx.getWebSockets("brain")) {
       const meta = this.attachment(brain);
@@ -191,11 +226,102 @@ export class HandRelay extends DurableObject<unknown> {
       .find((socket) => socket.readyState === 1 && this.isCataloged(socket));
   }
 
+  // Keep calls, updates and replies for an hour, so the next runner can collect their results.
+  private record(runtime: string, frame: string): number | undefined {
+    const { sql } = this.ctx.storage;
+    const { type, id, operation } = parseFrame(frame);
+    const context = Object.values(operation ?? {})[0]?.context;
+    if (!context && type !== "update" && type !== "reply") return undefined;
+    const now = this.nowMs();
+    const insert = (kept: string | null) =>
+      sql.exec(
+        "INSERT INTO frames (at, runtime, id, type, session, call, frame) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        now,
+        runtime,
+        id,
+        type,
+        context?.session_id ?? null,
+        context?.call_id ?? null,
+        kept,
+      );
+    try {
+      insert(context ? null : frame);
+      if (type === "reply") return id;
+    } catch {
+      insert(null); // Too large to store: its outcome will be unknown.
+    }
+    if (context)
+      sql.exec(
+        "DELETE FROM frames WHERE at < ? AND seq IN (SELECT seq FROM frames ORDER BY seq LIMIT 200)",
+        now - 3_600_000,
+      );
+    return undefined;
+  }
+
+  // Undefined while the call runs. Null when its result was too large to keep.
+  private reply(runtime: string, id: number) {
+    const frames = this.ctx.storage.sql
+      .exec<{ type: string; frame: string | null }>(
+        "SELECT type, frame FROM frames WHERE runtime = ? AND id = ? AND type != 'request' ORDER BY type, seq",
+        runtime,
+        id,
+      )
+      .toArray();
+    if (frames[0]?.type !== "reply") return undefined;
+    const kept = frames.flatMap(({ frame }) => frame ?? []);
+    return kept.length < frames.length ? null : completeReply(kept[0]!, ...kept.slice(1));
+  }
+
+  // Ask a reconnected Hand for every reply it still owes. It forgets calls left off this list.
+  private resume(hand: PeerSocket, runtime: string, waiting: readonly number[] = []) {
+    const running = this.ctx.storage.sql
+      .exec<{ id: number }>(
+        "SELECT id FROM frames WHERE runtime = ? GROUP BY id HAVING max(type = 'request') AND NOT max(type = 'reply')",
+        runtime,
+      )
+      .toArray()
+      .map(({ id }) => id);
+    const pending = [...new Set([...running, ...waiting])];
+    if (pending.length) this.sendEncoded(hand, [JSON.stringify({ type: "resume", pending })]);
+  }
+
+  // The reply to a call an earlier runner sent, waiting while it still runs. Null: outcome unknown.
+  async recover(session: string, call: string, waitMs = 300_000, graceMs = 30_000) {
+    const [sent] = this.ctx.storage.sql
+      .exec<{ runtime: string; id: number }>(
+        "SELECT runtime, id FROM frames WHERE session = ? AND call = ? ORDER BY seq DESC LIMIT 1",
+        session,
+        call,
+      )
+      .toArray();
+    if (!sent) return null;
+    let seen = this.nowMs();
+    for (const end = seen + waitMs; ;) {
+      const reply = this.reply(sent.runtime, sent.id);
+      if (reply !== undefined) return reply;
+      const hand = this.hand();
+      const now = this.nowMs();
+      if (hand) seen = now;
+      if (hand && this.attachment(hand)?.runtime !== sent.runtime) return null;
+      if (now > end || now - seen > graceMs) return null;
+      // oxlint-disable-next-line effecttsgo/global-timers -- Wait for the Hand's reply.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+
   private openBrains() {
     return this.ctx.getWebSockets("brain").filter((socket) => socket.readyState === 1);
   }
 
+  // A Hand that has just dropped, as on every deploy, is usually back within seconds.
+  private async returning() {
+    while (!this.hand() && this.nowMs() - this.markSilent() < 5000)
+      // oxlint-disable-next-line effecttsgo/global-timers -- Wait for the Hand to reconnect.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
   async status() {
+    await this.returning();
     const hand = this.hand();
     const catalog = hand ? await this.ctx.storage.get<string>("catalog") : undefined;
     const name = catalogField(catalog, "name");
@@ -212,6 +338,7 @@ export class HandRelay extends DurableObject<unknown> {
   }
 
   async catalog() {
+    await this.returning();
     if (!this.hand()) return null;
     return (await this.ctx.storage.get<string>("catalog")) ?? null;
   }
@@ -553,8 +680,9 @@ export class HandRelay extends DurableObject<unknown> {
       let start = 0;
       if (!this.isCataloged(ws)) {
         const catalog = decoded[0]!;
+        const runtime = catalogField(catalog, "runtime_id");
         const previous = catalogField(await this.ctx.storage.get<string>("catalog"), "runtime_id");
-        const same = previous !== null && previous === catalogField(catalog, "runtime_id");
+        const same = previous !== null && previous === runtime;
         for (const other of this.ctx.getWebSockets("hand")) {
           if (other !== ws) {
             try {
@@ -562,10 +690,11 @@ export class HandRelay extends DurableObject<unknown> {
             } catch {}
           }
         }
-        this.saveAttachment(ws, { ...this.attachment(ws), cataloged: true });
+        this.saveAttachment(ws, { ...this.attachment(ws), cataloged: true, runtime });
         await this.ctx.storage.put("catalog", catalog);
         this.ctx.storage.kv.delete("silentSince");
         this.mux.clear();
+        if (runtime) this.resume(ws, runtime);
         for (const brain of this.openBrains()) {
           if (!this.isCataloged(brain)) this.offer(brain, catalog);
           else {
@@ -605,6 +734,12 @@ export class HandRelay extends DurableObject<unknown> {
             if (this.isCataloged(brain)) this.sendEncoded(brain, broadcast);
           }
         }
+        // After sending: storage writes hold back later messages.
+        const runtime = this.attachment(ws)?.runtime;
+        const ids = decoded
+          .slice(start)
+          .flatMap((frame) => (runtime && this.record(runtime, frame)) || []);
+        if (ids.length) this.sendEncoded(ws, [JSON.stringify({ type: "ack", ids })]);
       }
       return;
     }
@@ -613,16 +748,30 @@ export class HandRelay extends DurableObject<unknown> {
     const hand = this.hand();
     if (!hand) return;
     const before = this.mux.currentNextId;
+    const runtime = this.attachment(hand)?.runtime;
     const outbound: string[] = [];
     for (const frame of decoded) {
       const mapped = this.mux.fromBrain(ws, frame);
-      if (mapped !== null) outbound.push(mapped);
+      const { type, pending } = parseFrame(frame);
+      if (type === "resume" && pending && runtime) {
+        const replies = pending.map((id) => this.reply(runtime, id));
+        this.sendEncoded(
+          ws,
+          replies.filter((reply) => typeof reply === "string"),
+        );
+        this.resume(
+          hand,
+          runtime,
+          pending.filter((_, i) => typeof replies[i] !== "string"),
+        );
+      } else if (mapped !== null) outbound.push(mapped);
     }
     if (this.mux.currentNextId !== before) {
       this.ctx.storage.kv.put("nextWireId", this.mux.currentNextId);
     }
     this.saveAttachment(ws, { ...this.attachment(ws), routes: this.mux.snapshot(ws) });
     if (outbound.length) this.sendEncoded(hand, outbound);
+    if (runtime) for (const frame of outbound) this.record(runtime, frame);
   }
 
   override async webSocketClose(socket: PeerSocket, code: number, reason: string) {

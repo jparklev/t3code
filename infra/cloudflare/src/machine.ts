@@ -377,6 +377,7 @@ export async function connectHands(
   const executors = new Map<string, HandExecutor>(Object.entries(extras));
   const retryDelays = options?.retryDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS;
   let replaced = false;
+  const left = Promise.withResolvers<null>();
   const replacedListeners = new Set<(name: string) => void>();
   const markReplaced = (handName: string) => {
     replaced = true;
@@ -548,7 +549,12 @@ export async function connectHands(
             }
             switch (request.op) {
               case "remote_catalog":
-                return { frame: catalog, max_frame_bytes: maxFrameBytes, timeout_ms: 300_000 };
+                return {
+                  frame: catalog,
+                  max_frame_bytes: maxFrameBytes,
+                  timeout_ms: 300_000,
+                  resumes: true, // Without this the Hand stops its commands on every reconnect.
+                };
               case "remote_send": {
                 if (failure !== undefined) throw new Contracts.RemoteRefusalError(failure);
                 const frames = (request as { frames?: readonly string[] }).frames ?? [];
@@ -629,8 +635,14 @@ export async function connectHands(
     remote: {
       failed: () => Array.from(executors.values()).every((e) => Boolean(e.failure)),
       async execute(request, id) {
-        const { op, connection } = request as { op?: string; connection?: string };
-        if (op === "remote_recover") return { status: "missing" };
+        const { op, connection, session_id, call_id } = request as { [key: string]: unknown } as {
+          [key: string]: string;
+        };
+        if (op === "remote_recover") {
+          const recover = () => relays.getByName(connection!).recover(session_id!, call_id!);
+          // Asks again once, since a deploy restarts the relay.
+          return { frame: await Promise.race([recover().catch(recover), left.promise]) };
+        }
         if (op === "remote_record") return null;
         const executor = connection ? executors.get(connection) : undefined;
         if (!executor) throw new Contracts.RemoteRefusalError("hand is not connected");
@@ -640,6 +652,7 @@ export async function connectHands(
         for (const executor of executors.values()) executor.cancel(id);
       },
       async dispose() {
+        left.resolve(null);
         await Promise.all(Array.from(executors.values(), (e) => e.dispose().catch(() => {})));
         executors.clear();
       },

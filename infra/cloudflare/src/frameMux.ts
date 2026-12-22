@@ -76,6 +76,14 @@ export class FrameMux<B> {
       if (!mapped.length) return null;
       return changed ? JSON.stringify({ ...parsed, ids: mapped }) : frame;
     }
+    // A brain back on a new connection still waits for these calls.
+    if (parsed.type === "resume" && Array.isArray(parsed.pending)) {
+      this.restore(
+        brain,
+        parsed.pending.map((id: number) => [id, id]),
+      );
+      return frame;
+    }
     if (typeof parsed.id === "number") {
       let map = this.byBrain.get(brain);
       if (!map) {

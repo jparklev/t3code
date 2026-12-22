@@ -308,7 +308,7 @@ describe("connectHands mid-turn reconnect", () => {
     await workerC.remote.dispose();
   });
 
-  it("reports uncertain external command outcome as missing across runner replacement and executes subsequent calls", async () => {
+  it("collects an external command's reply across runner replacement and executes subsequent calls", async () => {
     const catalog = JSON.stringify({
       type: "catalog",
       name: "lab-1",
@@ -322,6 +322,7 @@ describe("connectHands mid-turn reconnect", () => {
         async catalog() {
           return catalog;
         },
+        recover: async (session: string, call: string) => `${session}/${call}`,
         async fetch() {
           const enc = new Remote.WireEncoder();
           const sock = new MockWebSocket(() => sock.emitBinary(enc.encodeOne(catalog)));
@@ -347,13 +348,18 @@ describe("connectHands mid-turn reconnect", () => {
     );
     await runner1.remote.dispose();
 
-    // Replacement Runner 2 probes recovery -> honest "missing" outcome, then runs a new command cleanly.
+    // Replacement Runner 2 collects the reply from the relay, then runs a new command cleanly.
     const runner2 = await connectHands(relays, ["lab-1"], {}, { retryDelaysMs: [1] });
     const recovered = await runner2.remote.execute(
-      { op: "remote_recover", connection: "lab-1", call_id: "in-flight-1" } as never,
+      {
+        op: "remote_recover",
+        connection: "lab-1",
+        session_id: "s",
+        call_id: "in-flight-1",
+      } as never,
       1,
     );
-    expect(recovered).toEqual({ status: "missing" });
+    expect(recovered).toEqual({ frame: "s/in-flight-1" });
 
     const nextCall = JSON.stringify({ type: "call", id: "after-replace-2" });
     await runner2.remote.execute(
