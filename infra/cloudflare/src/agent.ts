@@ -4,7 +4,7 @@ import * as DateTime from "effect/DateTime";
 import type { Progress } from "./project.ts";
 import { queueCells } from "./loader.ts";
 import { timeline } from "./timeline.ts";
-import { claudeMaxTokens, modelName, reasoning } from "./models.ts";
+import { modelName, reasoning } from "./models.ts";
 import type { AttachedHands } from "./machine.ts";
 import * as Effect from "effect/Effect";
 import * as LoaderCells from "nanocode-ts/cloudflare/loader-cells";
@@ -613,7 +613,6 @@ export async function runAgent(input: {
           : api;
     const attachedHands = input.hands?.attached.length ? input.hands : undefined;
     const subagents = input.subagents ?? (!neon && !("signal" in input.inference) && !input.signal);
-    const maxTokens = claude ? claudeMaxTokens(input.selection.model) : undefined;
     await runtime.open(
       {
         provider,
@@ -622,7 +621,6 @@ export async function runAgent(input: {
         thinking,
         subscription,
         endpoint,
-        ...(maxTokens ? { max_tokens: maxTokens } : {}),
         ...(neon && subscription ? { google: { auth: "antigravity" as const } } : {}),
         session_id: input.session,
         scope: input.session,
