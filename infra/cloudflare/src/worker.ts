@@ -776,8 +776,14 @@ export default {
       // Straight to its relay, so a restart of the environment leaves Hands and commands alone.
       const query = new URL(request.url).searchParams;
       const name = query.get("name") ?? "";
-      if (!(await env.ENVIRONMENT.getByName("default").addMachine(name)))
-        return new Response(null, { status: 400 });
+      const host = env.ENVIRONMENT.getByName("default");
+      const known = await host.addMachine(name).catch((error: Error) => {
+        // After a deploy the environment can run older code for a day; code from before addMachine attaches Hands itself.
+        if (error.message.includes("does not implement")) return null;
+        throw error;
+      });
+      if (known === null) return host.fetch(request);
+      if (!known) return new Response(null, { status: 400 });
       return attachHand(env.HANDS, name, query.get("probe") === "1");
     }
     if (path === "/machine/frontend" && env.T3_ADMIN) return handleFrontendBundle(request, env);
