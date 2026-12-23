@@ -3292,6 +3292,10 @@ it.live("supports attachments, thread organization, regular forks, and /clear", 
         ],
       },
     });
+    // Composer cleanup may release the draft after the message has been accepted.
+    yield* client["attachments.delete"]({ attachmentId: imgUpload.attachmentId });
+    const retained = yield* rawFetch(imgAsset.relativeUrl);
+    NodeAssert.equal(retained.status, 200);
     const req1 = yield* Queue.take(turnRequests);
     NodeAssert.ok(
       req1.frame.includes("data:image/png;base64,"),

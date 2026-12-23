@@ -1137,16 +1137,24 @@ export const handlers = (
         "peerLinks.threadItem": () => Effect.fail(noPeer()),
         "attachments.createUploadUrl": Effect.fn("CloudProject.attachmentsCreateUploadUrl")(
           function* (input) {
-            return yield* Effect.tryPromise({
+            const upload = yield* Effect.tryPromise({
               try: () => signAttachmentUploadUrl(getAssetSigningSecret(storage), input),
               catch: (cause) => new AttachmentUploadSigningKeyError({ cause }),
             });
+            storage.kv.put("pending-upload:" + upload.attachmentId, true);
+            return upload;
           },
         ),
         "attachments.delete": Effect.fn("CloudProject.attachmentsDelete")(function* ({
           attachmentId,
         }) {
-          if (!isChatAttachmentId(attachmentId)) return;
+          // Draft cleanup owns only uploads that no accepted message has claimed.
+          if (
+            !isChatAttachmentId(attachmentId) ||
+            !storage.kv.get("pending-upload:" + attachmentId)
+          )
+            return;
+          storage.kv.delete("pending-upload:" + attachmentId);
           yield* Effect.promise(() => env.REVISIONS.delete(chatAttachmentKey(attachmentId))).pipe(
             Effect.ignore,
           );

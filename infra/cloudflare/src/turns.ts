@@ -609,6 +609,9 @@ const make = Effect.fn("Turns.make")(function* (
   fleet?: Fleet,
 ) {
   const sink = yield* EventSinkV2;
+  const claimAttachments = (attachments: Dispatch["attachments"]) => {
+    for (const file of attachments) storage.kv.delete("pending-upload:" + file.id);
+  };
   const projections = yield* ProjectionStoreV2;
   const db = yield* SqlClient.SqlClient;
   const revision = yield* SubscriptionRef.make(0);
@@ -766,6 +769,7 @@ const make = Effect.fn("Turns.make")(function* (
         effects: [],
         events: messageEvents(activeRun, cmd.text, now, cmd, { inputIntent: "steer" }),
       });
+      claimAttachments(cmd.attachments);
       const steerText = yield* Effect.promise(() => expandMessagePrompt(cmd.text, cmd.context));
       yield* Effect.promise(() =>
         objectOf(threadId).steer(activeRun.id, cmd.messageId, steerText),
@@ -854,6 +858,7 @@ const make = Effect.fn("Turns.make")(function* (
         }),
       ],
     });
+    claimAttachments(cmd.attachments);
     if (cmd.freshContext) storage.kv.put("fresh:" + runId, true);
     yield* changed;
     if (
@@ -1055,6 +1060,7 @@ const make = Effect.fn("Turns.make")(function* (
       effects: [],
       events,
     });
+    if (cmd.type === "queued-run.edit" && cmd.attachments) claimAttachments(cmd.attachments);
     if (steerTarget)
       yield* Effect.promise(() =>
         objectOf(threadId).steer(steerTarget.runId, steerTarget.messageId, steerTarget.text),
