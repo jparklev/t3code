@@ -809,10 +809,6 @@ export async function runAgent(input: {
         }
         continue;
       }
-      if (result.finished?.report.request_id === input.requestId) {
-        finishedReport = result.finished.report;
-        break;
-      }
       if (result.waiting) await Effect.runPromise(Effect.sleep("500 millis"));
     }
     if (cancelled) return null;
