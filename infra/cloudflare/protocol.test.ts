@@ -1835,6 +1835,7 @@ it.live("accepts POST /machine/feedback with T3_MACHINE in hosted mode", () =>
 
 it.live("continues a failed turn by itself, at most twice, then reports it", () =>
   Effect.gen(function* () {
+    let billing = false;
     let firstFrame = "";
     let working = false;
     const relay = yield* Effect.acquireRelease(
@@ -1856,7 +1857,9 @@ it.live("continues a failed turn by itself, at most twice, then reports it", () 
                 const error = {
                   type: "invalid_request_error",
                   code: "invalid_prompt",
-                  message: "Rejected by the test.",
+                  message: billing
+                    ? "Your credit balance is too low to access the Anthropic API."
+                    : "Rejected by the test.",
                 };
                 const events = working
                   ? [
@@ -1911,6 +1914,7 @@ it.live("continues a failed turn by itself, at most twice, then reports it", () 
     yield* client["orchestration.dispatchCommand"](send(threadId, "Do the long work"));
     const [pending] = yield* tasksWhen(client, (tasks) => tasks.length === 1);
     const { task } = yield* client["scheduledTasks.upsert"]({
+      id: ScheduledTaskId.make(`scheduled-task:watch:${threadId}:early`),
       projectId,
       threadId,
       title: "Watch",
@@ -1944,6 +1948,22 @@ it.live("continues a failed turn by itself, at most twice, then reports it", () 
     yield* client["orchestration.dispatchCommand"](send(threadId, "Try again"));
     const recovered = yield* settled(5);
     NodeAssert.equal(recovered.statuses[4], "completed");
+
+    working = false;
+    billing = true;
+    yield* client["scheduledTasks.upsert"]({ ...task, enabled: true });
+    yield* client["scheduledTasks.runNow"]({ id: task.id });
+    yield* settled(6);
+    const scheduled = Option.getOrThrow(
+      yield* Stream.runHead(client["scheduledTasks.subscribe"]({})),
+    );
+    NodeAssert.deepEqual(
+      scheduled.tasks.map((t) => [t.id, t.enabled]),
+      [[task.id, false]],
+    );
+    const shell = (yield* threads(client)).find((t) => t.id === threadId);
+    NodeAssert.equal(shell?.lastErrorCode, "billing_required");
+    NodeAssert.equal(shell?.lastErrorClass, "usage_limit");
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

@@ -1348,7 +1348,56 @@ const make = Effect.fn("Turns.make")(function* (
           !answer.ok && !answer.conflict && thread?.lineage.relationshipToParent !== "subagent"
             ? thread
             : undefined;
-        const delay = failed && restarts[restarting];
+        const billing =
+          failed &&
+          /credit balance is too low|insufficient_quota|billing_hard_limit_reached|insufficient credits/i.test(
+            answer.text,
+          );
+        const delay = failed && !billing && restarts[restarting];
+        const alerts: OrchestrationV2DomainEvent[] = [];
+        if (billing) {
+          const watches = schedule
+            .list()
+            .filter(
+              (t) =>
+                t.enabled &&
+                t.threadId === threadId &&
+                t.id.startsWith(`scheduled-task:watch:${threadId}:`),
+            );
+          for (const watch of watches) yield* schedule.setEnabled(watch.id, false);
+          const notice =
+            "Provider billing blocked this turn. Restore credit or switch models." +
+            (watches.length ? " Re-enable paused watches after recovery." : "");
+          alerts.push({
+            id: EventId.make(uuid()),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("billing:" + runId),
+              threadId,
+              runId,
+              nodeId: run.rootNodeId,
+              providerThreadId: ProviderThreadId.make(threadId),
+              providerTurnId: ProviderTurnId.make(runId),
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 0,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "error",
+              status: "failed",
+              title: "Billing action required",
+              failure: {
+                class: "usage_limit",
+                code: "billing_required",
+                retryable: false,
+                message: notice,
+              },
+            },
+          });
+        }
         const nextQueued = answer.ok
           ? yield* promoteQueuedEvents(threadId, now, { ignoreRunId: runId })
           : delay
@@ -1380,6 +1429,7 @@ const make = Effect.fn("Turns.make")(function* (
               ...providerEvents(run, now, answer.ok ? "completed" : "failed"),
               // A retried model call or a lost runner can leave rows open.
               ...closeOpenItems(turnItems, run, now, streamed?.id),
+              ...alerts,
               ...messageEvents(run, answer.text, now, undefined, {
                 messageId,
                 ...(streamed ? { startedAt: streamed.startedAt } : {}),
@@ -1419,7 +1469,9 @@ const make = Effect.fn("Turns.make")(function* (
                 if (failed && !delay)
                   void feedback
                     ?.submit({
-                      title: `A turn failed ${restarts.length + 1} times: ${failed.title}`,
+                      title: billing
+                        ? `Billing action required: ${failed.title}`
+                        : `A turn failed ${restarts.length + 1} times: ${failed.title}`,
                       intent: "Continue a failed turn automatically.",
                       details: answer.text,
                       workaround: null,
