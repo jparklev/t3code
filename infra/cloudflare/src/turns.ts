@@ -1300,6 +1300,8 @@ const make = Effect.fn("Turns.make")(function* (
     delay: number,
     now: DateTime.Utc,
   ) {
+    // A watch can fail before the pending retry fires. Keep its original deadline.
+    if (schedule.find(restartId(thread.id))?.nextRunAt) return;
     yield* schedule.upsert({
       id: restartId(thread.id),
       projectId: thread.projectId,

@@ -1835,6 +1835,7 @@ it.live("accepts POST /machine/feedback with T3_MACHINE in hosted mode", () =>
 
 it.live("continues a failed turn by itself, at most twice, then reports it", () =>
   Effect.gen(function* () {
+    let firstFrame = "";
     let working = false;
     const relay = yield* Effect.acquireRelease(
       Effect.promise(
@@ -1843,7 +1844,8 @@ it.live("continues a failed turn by itself, at most twice, then reports it", () 
             const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
             server.once("listening", () => resolve(server));
             server.on("connection", (socket) =>
-              socket.on("message", () => {
+              socket.on("message", (data) => {
+                firstFrame ||= data.toString();
                 const item = {
                   type: "message",
                   id: "msg",
@@ -1907,21 +1909,41 @@ it.live("continues a failed turn by itself, at most twice, then reports it", () 
     });
 
     yield* client["orchestration.dispatchCommand"](send(threadId, "Do the long work"));
-    const { statuses, messages } = yield* settled(3);
-    NodeAssert.deepEqual(statuses, ["failed", "failed", "failed"]);
+    const [pending] = yield* tasksWhen(client, (tasks) => tasks.length === 1);
+    const { task } = yield* client["scheduledTasks.upsert"]({
+      projectId,
+      threadId,
+      title: "Watch",
+      prompt: "Watch woke early",
+      enabled: true,
+      commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
+      schedule: { type: "interval", everyMs: 300_000 },
+      workspaceStrategy: { type: "root" },
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+    });
+    yield* client["scheduledTasks.runNow"]({ id: task.id });
+    yield* settled(2);
+    yield* client["scheduledTasks.delete"]({ id: task.id });
+    const [after] = yield* tasksWhen(client, (tasks) => tasks.length === 1);
+    NodeAssert.equal(after?.nextRunAt, pending?.nextRunAt);
+    NodeAssert.ok(firstFrame.includes("eval") && firstFrame.includes("copy()"));
+    const { statuses, messages } = yield* settled(4);
+    NodeAssert.deepEqual(statuses, ["failed", "failed", "failed", "failed"]);
     const asked = messages.filter((m) => m.role === "user");
     NodeAssert.deepEqual(
       asked.map((m) => m.createdBy),
-      ["user", "agent", "agent"],
+      ["user", "user", "agent", "agent"],
     );
-    NodeAssert.match(asked[1]!.text, /Rejected by the test/);
-    // After the third failure nothing more is scheduled.
+    NodeAssert.match(asked[2]!.text, /Rejected by the test/);
+    // After both retries fail, nothing more is scheduled.
     yield* tasksWhen(client, (tasks) => tasks.length === 0);
 
     working = true;
     yield* client["orchestration.dispatchCommand"](send(threadId, "Try again"));
-    const recovered = yield* settled(4);
-    NodeAssert.equal(recovered.statuses[3], "completed");
+    const recovered = yield* settled(5);
+    NodeAssert.equal(recovered.statuses[4], "completed");
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
