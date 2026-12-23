@@ -216,6 +216,17 @@ export class FeedbackStore {
     return (await b.ready()).length;
   }
 
+  async retest(id?: string) {
+    const board = await this.board();
+    const eligible = (t: Board.Task) =>
+      t.stage === "blocked" &&
+      (t.blocked?.kind === "upstream" || t.blocked?.kind === "awaiting-deploy");
+    if (id === undefined) return { tasks: (await board.tasks()).filter(eligible).map(toSummary) };
+    const task = await board.task(id);
+    if (!task || !eligible(task)) return { error: "Not awaiting a fix or deploy." };
+    return this.boardAction({ action: "unblock", id });
+  }
+
   async boardAction(rawInput: unknown, threadId?: string): Promise<unknown> {
     const input = (rawInput ?? {}) as Record<string, unknown>;
     const action = typeof input.action === "string" ? input.action : "";

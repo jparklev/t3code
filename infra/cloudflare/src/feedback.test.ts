@@ -192,7 +192,8 @@ describe("FeedbackStore backed by Nanocode Board", () => {
       blocked: { kind: "upstream", reason: "Waiting on upstream nanocode-ts release." },
     });
 
-    const unblocked = (await store.boardAction({ action: "unblock", id: item.id })) as {
+    expect(await store.retest()).toMatchObject({ tasks: [{ id: item.id }] });
+    const unblocked = (await store.retest(item.id)) as {
       ok: boolean;
       unblocked: boolean;
     };

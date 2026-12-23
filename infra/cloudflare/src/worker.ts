@@ -512,6 +512,15 @@ export class Environment extends DurableObject<Env> {
         return Response.json(result, { headers: { "Cache-Control": "no-store" } });
       }
       try {
+        if (raw.action !== undefined) {
+          if (!isAdmin) return new Response(null, { status: 403 });
+          if (raw.action !== "list" && !(raw.action === "unblock" && typeof raw.id === "string"))
+            return new Response(null, { status: 400 });
+          return Response.json(
+            await this.feedback.retest(raw.action === "list" ? undefined : String(raw.id)),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
         const parsed = parseFeedbackInput(raw);
         const report = await this.feedback.submit({
           ...parsed,

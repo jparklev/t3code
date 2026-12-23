@@ -1830,6 +1830,24 @@ it.live("accepts POST /machine/feedback with T3_MACHINE in hosted mode", () =>
     NodeAssert.equal(posted.status, 200);
     NodeAssert.equal(posted.body.ok, true);
     NodeAssert.ok(posted.body.id);
+    const board = (token: string, action: string) =>
+      Effect.promise(() =>
+        worker.fetch("/machine/feedback", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+          body: JSON.stringify({ action, id: posted.body.id }),
+        }),
+      );
+    NodeAssert.equal((yield* board(machine, "list")).status, 403);
+    NodeAssert.equal((yield* board(admin, "finish")).status, 400);
+    const blocked = yield* board(admin, "list");
+    NodeAssert.equal(blocked.status, 200);
+    NodeAssert.deepEqual(
+      ((yield* Effect.promise(() => blocked.json())) as { tasks: unknown[] }).tasks,
+      [],
+    );
+    const rejected = yield* board(admin, "unblock");
+    NodeAssert.ok(((yield* Effect.promise(() => rejected.json())) as { error?: string }).error);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
