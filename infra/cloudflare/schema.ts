@@ -20,8 +20,16 @@ export const generate = Effect.gen(function* () {
       )
       ORDER BY rowid
   `;
+  const writeIfChanged = Effect.fn("schema.writeIfChanged")(function* (
+    file: string,
+    content: string,
+  ) {
+    const current = yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => null));
+    if (current === content) return;
+    yield* fs.writeFileString(file, content);
+  });
   const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
-  yield* fs.writeFileString(
+  yield* writeIfChanged(
     import.meta.dirname + "/schema.json",
     yield* encode(rows.map((row) => row.sql)),
   );
@@ -30,7 +38,7 @@ export const generate = Effect.gen(function* () {
   const escapeScript = (code: string) => code.replace(/<\/script/gi, "<\\/script");
   const d3 = escapeScript(yield* fs.readFileString(d3Path));
   const plot = escapeScript(yield* fs.readFileString(plotPath));
-  yield* fs.writeFileString(
+  yield* writeIfChanged(
     import.meta.dirname + "/plot-bundle.txt",
     `<script>${d3}</script><script>${plot}</script>`,
   );
