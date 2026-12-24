@@ -22,28 +22,32 @@ import {
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
-  ChatAttachmentId,
+} from "@t3tools/contracts/auth";
+import {
   CommandId,
-  ORCHESTRATION_PROTOCOL_VERSION,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  ComposerContextId,
   EnvironmentId,
   MessageId,
-  ProviderInstanceId,
-  resolveReportedProviderEnabled,
   ScheduledTaskId,
   ThreadId,
   RunId,
-  type OrchestrationV2Command,
-  type ScheduledTask,
-  type ScheduledTaskUpsertInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  ChatAttachmentId,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+} from "@t3tools/contracts/chatAttachment";
+import { ComposerContextId } from "@t3tools/contracts/composerContext";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
+import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
+import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as DateTime from "effect/DateTime";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";

@@ -1,5 +1,7 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import type { AgentToolsSkill, ProviderInstanceId, ServerProviderSkill } from "@t3tools/contracts";
+import type { AgentToolsSkill } from "@t3tools/contracts/agentTools";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderSkill } from "@t3tools/contracts/server";
 import { MemoryFileSystem, Mount, type FileSystem } from "nanocode-ts/bash";
 
 export const HOME_ROOT = "/home/user/.agents";

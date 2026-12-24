@@ -1,5 +1,5 @@
 import * as NodeBuffer from "node:buffer";
-import type { ModelSelection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as DateTime from "effect/DateTime";
 import type { Progress } from "./project.ts";
 import { queueCells } from "./loader.ts";

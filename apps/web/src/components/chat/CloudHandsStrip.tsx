@@ -1,4 +1,5 @@
-import type { CloudProjectTarget, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { CloudProjectTarget } from "@t3tools/contracts/cloudProject";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useAtom } from "@effect/atom-react";
 import { T, part, plural, useGT } from "gt-react";

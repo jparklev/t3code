@@ -1,10 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  ProjectId,
-  type CloudProjectArtifact,
-  type EnvironmentId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { ProjectId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { CloudProjectArtifact } from "@t3tools/contracts/cloudProject";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   HTML_RENDER_FULLSCREEN_PARAM,

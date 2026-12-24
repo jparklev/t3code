@@ -5,7 +5,7 @@ import * as Schema from "effect/Schema";
 import * as McpClient from "effect/ai/McpClient";
 import * as McpProtocol from "effect/ai/McpProtocol";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import { McpServerName } from "@t3tools/contracts";
+import { McpServerName } from "@t3tools/contracts/agentTools";
 import type { Contracts } from "nanocode-ts";
 import { parseCredentialDestination } from "../../../apps/server/src/mcp/mcpUpstreamDestination.ts";
 import type { ToolInfo, ToolOutput } from "./targets.ts";

@@ -1,15 +1,14 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { AuthFilesystemWriteScope, AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
-  AuthFilesystemWriteScope,
-  AuthOrchestrationOperateScope,
   CLOUD_PROJECT_TIMEOUT,
   type CloudProjectChange,
   type CloudProjectConnector,
   type CloudProjectResources,
   type CloudProjectTarget,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/cloudProject";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import { msg, part, plural, T, useGT, useMessages, type Msg } from "gt-react";
 import { useState } from "react";

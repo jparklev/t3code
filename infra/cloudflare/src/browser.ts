@@ -1,10 +1,7 @@
 import type { DurableObjectStorage, Request } from "@cloudflare/workers-types";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ServerSettings,
-  authScopeResponse,
-  type ServerConfig,
-} from "@t3tools/contracts";
+import { authScopeResponse } from "@t3tools/contracts/auth";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, ServerSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";

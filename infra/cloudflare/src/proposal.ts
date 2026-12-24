@@ -3,9 +3,11 @@ import {
   RuntimeRequestId,
   ProviderSessionId,
   TurnItemId,
-  type OrchestrationV2DomainEvent as Event,
-  type OrchestrationV2Subagent,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2DomainEvent as Event,
+  OrchestrationV2Subagent,
+} from "@t3tools/contracts/orchestrationV2";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type { FileSystem } from "nanocode-ts/bash";
 import type { Files } from "./targets.ts";

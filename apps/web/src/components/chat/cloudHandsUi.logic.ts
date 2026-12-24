@@ -1,6 +1,7 @@
-import type { CloudProjectResources, OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type { CloudProjectResources } from "@t3tools/contracts/cloudProject";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 const HAND_PREFIX = /^([a-zA-Z0-9][a-zA-Z0-9._-]{0,31}) · (.+)$/;
 const CODE_CHILD = /^(.+)\/code-\d+$/;

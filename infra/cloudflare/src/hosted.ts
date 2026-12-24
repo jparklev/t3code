@@ -10,7 +10,7 @@ import {
   AuthEnvironmentMaintainScope,
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { Egress } from "nanocode-ts/plans/cloudflare";

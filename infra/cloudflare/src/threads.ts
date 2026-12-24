@@ -1,12 +1,11 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import * as Effect from "effect/Effect";
 import { formatThreadLink } from "../../../packages/shared/src/threadLinks.ts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
-  ThreadId,
   OrchestratorMcpThreadReadInput,
   OrchestratorMcpThreadSendInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
 import type { Contracts } from "nanocode-ts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

@@ -1,6 +1,6 @@
-import { CLOUD_PROJECT_WS_METHODS } from "@t3tools/contracts";
+import { CLOUD_PROJECT_WS_METHODS } from "@t3tools/contracts/cloudProject";
 import * as Effect from "effect/Effect";
-import type { Atom } from "effect/reactivity";
+import type * as Atom from "effect/reactivity/Atom";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createEnvironmentRpcCommand, createEnvironmentRpcQueryAtomFamily } from "./runtime.ts";

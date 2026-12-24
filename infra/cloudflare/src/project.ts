@@ -31,8 +31,8 @@ import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import {
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   type ChatAttachment,
-  type ModelSelection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as DateTime from "effect/DateTime";
 import { Bash, SqlFileSystem } from "nanocode-ts/bash";
 import { Cas, Sql } from "nanocode-ts/cloudflare";

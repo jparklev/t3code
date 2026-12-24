@@ -1,4 +1,5 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
+import { type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   CLOUD_PROJECT_SHARES_MAX,
   CLOUD_PROJECT_TIMEOUT,
@@ -7,9 +8,7 @@ import {
   type CloudProjectExecution,
   type CloudProjectResources,
   type CloudProjectTarget,
-  type ProjectId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/cloudProject";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ProjectStoreV2 } from "../../../apps/server/src/orchestration-v2/ProjectStore.ts";

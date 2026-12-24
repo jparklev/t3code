@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
-import { Rpc, RpcGroup } from "effect/rpc";
+import * as Rpc from "effect/rpc/Rpc";
+import * as RpcGroup from "effect/rpc/RpcGroup";
 
 import { EnvironmentId, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { AuthMcpClientAccess, EnvironmentAuthorizationError } from "./auth.ts";

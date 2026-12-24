@@ -2,9 +2,9 @@ import * as NodeBuffer from "node:buffer";
 import type { DurableObjectStorage, R2Bucket } from "@cloudflare/workers-types";
 import {
   ATTACHMENT_UPLOAD_URL_TTL_MS,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type AttachmentCreateUploadUrlInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/assets";
+import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import type { Contracts } from "nanocode-ts";

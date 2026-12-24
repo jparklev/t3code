@@ -1,6 +1,7 @@
 import { models as nanocode } from "nanocode-ts/models";
 import { Plans } from "nanocode-ts/client";
-import type { ModelSelection, ServerProviderModel } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { cloud } from "./targets.ts";
 
 const catalog = (harness: string) => nanocode.harnesses.find((h) => h.id === harness)!.models;

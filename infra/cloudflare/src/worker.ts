@@ -37,8 +37,10 @@ import * as NetAddress from "effect/net/NetAddress";
 import * as Digest from "effect/crypto/Digest";
 import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import { RpcSerialization, RpcServer } from "effect/rpc";
-import { Socket, SocketServer } from "effect/socket";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as RpcServer from "effect/rpc/RpcServer";
+import * as Socket from "effect/socket/Socket";
+import * as SocketServer from "effect/socket/SocketServer";
 import * as EventSink from "../../../apps/server/src/orchestration-v2/EventSink.ts";
 import * as EventStore from "../../../apps/server/src/orchestration-v2/EventStore.ts";
 import * as ProjectStore from "../../../apps/server/src/orchestration-v2/ProjectStore.ts";
@@ -58,14 +60,14 @@ import {
 import { dedupeHistoryPageBodies } from "../../../packages/shared/src/orchestrationV2DedupedBodies.ts";
 import ddl from "../schema.json" with { type: "json" };
 import * as Schema from "effect/Schema";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CloudflareWsRpcGroup as group,
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadBoundedSnapshot,
   OrchestrationV2ThreadDetailSnapshot,
   OrchestrationV2ThreadHistoryPage,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { CloudflareWsRpcGroup as group } from "@t3tools/contracts/rpc";
 import { Turns, turnsLayer } from "./turns.ts";
 
 import { hosted, type Hosted } from "./hosted.ts";

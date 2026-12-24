@@ -1,5 +1,5 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import type { ModelSelection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { Contracts } from "nanocode-ts";
 import { SqlFileSystem } from "nanocode-ts/bash";
 import { Sql } from "nanocode-ts/cloudflare";

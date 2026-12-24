@@ -1,4 +1,5 @@
-import type { EnvironmentId, ServerConfig } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import type { Env } from "./worker.ts";
 
 // Without the contracts at run time, so the front Worker stays small. The protocol test checks these two values.

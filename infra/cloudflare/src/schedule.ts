@@ -1,11 +1,10 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
+import { ScheduledTaskId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  ScheduledTaskId,
   scheduledTaskThreadMode,
   type ScheduledTask,
   type ScheduledTaskUpsertInput,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/scheduledTask";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
