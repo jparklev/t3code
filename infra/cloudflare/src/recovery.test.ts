@@ -2487,7 +2487,10 @@ export default {
               },
             });
 
-            const rpcRes = (await (await worker.fetch("/prod-rpc-34m")).json()) as {
+            const response = await worker.fetch("/prod-rpc-34m");
+            const body = await response.text();
+            expect(response.status, body.slice(0, 2000)).toBe(200);
+            const rpcRes = JSON.parse(body) as {
               countAfterWrite: number;
               readBytes: number;
               allArrayBuffers: boolean;

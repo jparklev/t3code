@@ -2292,7 +2292,7 @@ it.live("supports thread groups, swarm auto-grouping, stop, queue, and steer", (
       title: "Stopped check",
       prompt: "Scheduled work",
       enabled: true,
-      projectId,
+      projectId: (yield* client["projects.createNew"]({ name: "Stop test" })).projectId,
       schedule: { type: "interval", everyMs: 3_600_000 },
       modelSelection,
       runtimeMode: "full-access",
@@ -2308,7 +2308,17 @@ it.live("supports thread groups, swarm auto-grouping, stop, queue, and steer", (
       commandId: CommandId.make(SecureRandom.uuidV4Unsafe()),
       threadId: scheduled.id,
     });
-    const [settled] = yield* tasksWhen(client, () => true);
+    yield* client["scheduledTasks.upsert"](
+      yield* taskInput(client, {
+        title: "Newer task",
+        prompt: "Unrelated",
+        schedule: { type: "interval", everyMs: 3600000 },
+      }),
+    );
+    const tasks = yield* tasksWhen(client, (items) =>
+      items.some((item) => item.id === task.id && item.lastRunStatus === "failed"),
+    );
+    const settled = tasks.find((item) => item.id === task.id);
     NodeAssert.equal(settled?.lastRunStatus, "failed");
     NodeAssert.equal(settled.lastRunError, "Stopped.");
   }).pipe(Effect.provide(NodeServices.layer)),
