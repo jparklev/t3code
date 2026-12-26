@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ProvidersEnvironment } from "./providersMatrix.ts";
 import {
   buildUsageSourceRows,
+  changeUsageSourceKind,
   saveUsageSource,
   usageSourceForm,
   usageSourceId,
@@ -90,5 +91,108 @@ describe("editing a usage limit source", () => {
       { "a-hub": { ...saved, managementKey: keys[0], enabled: false } },
       { "b-hub": { ...saved, managementKey: keys[1], enabled: true } },
     ]);
+  });
+
+  it("saves OpenRouter preset as kind http and reopens it as openrouter", () => {
+    const emptyEnv = {
+      environmentId: EnvironmentId.make("env-1"),
+      label: "env-1",
+      machine: "laptop",
+      online: true,
+      canManage: true,
+      canWriteSettings: true,
+      providers: [],
+      config: { settings: DEFAULT_SERVER_SETTINGS },
+    } as unknown as ProvidersEnvironment;
+    const opened = {
+      ...usageSourceForm([emptyEnv], null),
+      kind: "openrouter" as const,
+      key: { sourceId: null, text: "sk-or-v1-test" },
+    };
+    const view = usageSourceView(opened, [emptyEnv]);
+    expect(view.problems.size).toBe(0);
+    expect(view.source).toEqual({
+      kind: "http",
+      label: "OpenRouter",
+      url: "https://openrouter.ai/api/v1/credits",
+      managementKey: "sk-or-v1-test",
+      enabled: true,
+    });
+
+    const savedEnv = {
+      ...emptyEnv,
+      config: {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          usageLimitSources: { "http-openrouter.ai": view.source! },
+        },
+      },
+    } as unknown as ProvidersEnvironment;
+    const [savedRow] = buildUsageSourceRows([savedEnv]);
+    expect(savedRow?.kind).toBe("openrouter");
+    expect(usageSourceForm([savedEnv], savedRow!).kind).toBe("openrouter");
+  });
+
+  it("clears the typed key when switching source type while preserving the typed URL", () => {
+    const emptyEnv = {
+      environmentId: EnvironmentId.make("env-1"),
+      label: "env-1",
+      machine: "laptop",
+      online: true,
+      canManage: true,
+      canWriteSettings: true,
+      providers: [],
+      config: { settings: DEFAULT_SERVER_SETTINGS },
+    } as unknown as ProvidersEnvironment;
+    const withHubSecret = {
+      ...usageSourceForm([emptyEnv], null),
+      url: "https://hub.example.ts.net:8318",
+      key: { sourceId: null, text: "hub-secret-key" },
+    };
+    const switched = changeUsageSourceKind(withHubSecret, "openrouter");
+    expect(switched.kind).toBe("openrouter");
+    expect(switched.key).toEqual({ sourceId: null, text: "" });
+    expect(switched.url).toBe("https://hub.example.ts.net:8318");
+  });
+
+  it("preserves a legacy openrouter.ai URL on edit and blocks duplicate OpenRouter sources", () => {
+    const envWithLegacyKeyUrl = {
+      environmentId: EnvironmentId.make("env-1"),
+      label: "env-1",
+      machine: "laptop",
+      online: true,
+      canManage: true,
+      canWriteSettings: true,
+      providers: [],
+      config: {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          usageLimitSources: {
+            "http-openrouter": {
+              kind: "http" as const,
+              label: "OpenRouter",
+              url: "https://openrouter.ai/api/v1/key",
+              managementKey: "stored-marker",
+              enabled: true,
+            },
+          },
+        },
+      },
+    } as unknown as ProvidersEnvironment;
+
+    const [row] = buildUsageSourceRows([envWithLegacyKeyUrl]);
+    expect(row?.kind).toBe("openrouter");
+    const editForm = { ...usageSourceForm([envWithLegacyKeyUrl], row!), label: "Team OpenRouter" };
+    const editView = usageSourceView(editForm, [envWithLegacyKeyUrl]);
+    expect(editView.problems.size).toBe(0);
+    expect(editView.source?.url).toBe("https://openrouter.ai/api/v1/key");
+
+    const addAnother = {
+      ...usageSourceForm([envWithLegacyKeyUrl], null),
+      kind: "openrouter" as const,
+      key: { sourceId: null, text: "sk-or-v1-second" },
+    };
+    const addView = usageSourceView(addAnother, [envWithLegacyKeyUrl]);
+    expect(addView.problems.get("url")).toBe("OpenRouter is already added on this environment.");
   });
 });

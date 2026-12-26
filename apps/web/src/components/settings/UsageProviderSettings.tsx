@@ -1,13 +1,14 @@
 import {
   type UsageSourceKind,
   usageSourceKindLabel,
+  usageSourceKindOf,
   usageSourceName,
 } from "@t3tools/client-runtime/usage-sources";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { LinkIcon, NetworkIcon, PlusIcon } from "lucide-react";
+import { CoinsIcon, LinkIcon, NetworkIcon, PlusIcon } from "lucide-react";
 import { useState } from "react";
 
 import { useUpdateEnvironmentSettings } from "../../hooks/useSettings";
@@ -23,7 +24,11 @@ import {
 import { useSearchableSetting } from "./settingsSearch";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 
-const KIND_ICONS = { cliproxy: NetworkIcon, http: LinkIcon };
+const KIND_ICONS: Record<UsageSourceKind, typeof NetworkIcon> = {
+  cliproxy: NetworkIcon,
+  openrouter: CoinsIcon,
+  http: LinkIcon,
+};
 
 /** Rows that list, add, edit, and remove the places one environment reads usage limits from. */
 export function UsageProviderSettings({
@@ -50,6 +55,7 @@ export function UsageProviderSettings({
   } | null>(null);
   const kinds: ReadonlyArray<{ readonly kind: UsageSourceKind; readonly description: string }> = [
     { kind: "cliproxy", description: gt`Limits of every account a hub pools` },
+    { kind: "openrouter", description: gt`Credit balance and key limit from OpenRouter` },
     { kind: "http", description: gt`Limits your own endpoint reports as JSON` },
   ];
 
@@ -88,8 +94,9 @@ export function UsageProviderSettings({
         ) : null}
         {Object.entries(sources).map(([key, source]) => {
           const id = UsageLimitSourceId.make(key);
+          const kind = usageSourceKindOf(source);
           const name = usageSourceName(source);
-          const Icon = KIND_ICONS[source.kind];
+          const Icon = KIND_ICONS[kind];
           return (
             <SettingsItemRow
               key={id}
@@ -98,9 +105,13 @@ export function UsageProviderSettings({
               icon={<Icon aria-hidden />}
               name={name}
               detail={
-                <>
-                  {usageSourceKindLabel(source.kind, m)} · <bdi dir="ltr">{source.url}</bdi>
-                </>
+                kind === "openrouter" ? (
+                  usageSourceKindLabel(kind, m)
+                ) : (
+                  <>
+                    {usageSourceKindLabel(kind, m)} · <bdi dir="ltr">{source.url}</bdi>
+                  </>
+                )
               }
               problem={
                 source.enabled ? readings?.find((reading) => reading.id === id)?.error : undefined
@@ -110,7 +121,7 @@ export function UsageProviderSettings({
               onEnabledChange={(enabled) =>
                 updateSettings({ usageLimitSources: { [id]: { ...source, enabled } } })
               }
-              onEdit={() => setEditing({ kind: source.kind, saved: { id, source } })}
+              onEdit={() => setEditing({ kind, saved: { id, source } })}
               onRemove={() => setRemoving({ id, name })}
             />
           );

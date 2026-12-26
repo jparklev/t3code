@@ -32,10 +32,28 @@ import type { SwitchTarget } from "./scopedSwitch.ts";
 import type { AtomCommandResult } from "./state/runtime.ts";
 
 type UsageSources = ServerSettings["usageLimitSources"];
-export type UsageSourceKind = UsageLimitSourceConfig["kind"];
+export type UsageSourceKind = UsageLimitSourceConfig["kind"] | "openrouter";
+
+const OPENROUTER_USAGE_SOURCE_ORIGIN = "https://openrouter.ai";
+export const OPENROUTER_USAGE_SOURCE_URL = "https://openrouter.ai/api/v1/credits";
+
+export const usageSourceStoredKind = (kind: UsageSourceKind): UsageLimitSourceConfig["kind"] =>
+  kind === "openrouter" ? "http" : kind;
+
+export function usageSourceKindOf(
+  source: Pick<UsageLimitSourceConfig, "kind" | "url">,
+): UsageSourceKind {
+  return source.kind === "http" && parseUrl(source.url)?.origin === OPENROUTER_USAGE_SOURCE_ORIGIN
+    ? "openrouter"
+    : source.kind;
+}
 
 export const usageSourceKindLabel = (kind: UsageSourceKind, resolve: M = mSource): string =>
-  kind === "http" ? resolve(msg("HTTP quota source")) : resolve(msg("CLIProxyAPI hub"));
+  kind === "openrouter"
+    ? resolve(msg("OpenRouter"))
+    : kind === "http"
+      ? resolve(msg("HTTP quota source"))
+      : resolve(msg("CLIProxyAPI hub"));
 
 /** The name given to a source, or the host it is read from. */
 export const usageSourceName = ({
@@ -50,8 +68,9 @@ export function usageSourceId(
   sources: UsageSources,
   kind: UsageSourceKind = "cliproxy",
 ): UsageLimitSourceId {
+  const storedKind = usageSourceStoredKind(kind);
   const saved = Object.entries(sources).find(
-    ([, source]) => source.kind === kind && source.url === url,
+    ([, source]) => source.kind === storedKind && source.url === url,
   );
   if (saved) return UsageLimitSourceId.make(saved[0]);
   const slug = (parseUrl(url)?.host ?? url)
@@ -59,7 +78,7 @@ export function usageSourceId(
     .replace(/[^a-z0-9.-]+/g, "-")
     .replace(/^-+|-+$/g, "");
   // Settings merge by ID, so adding a different hub must not replace an existing entry.
-  const base = `${kind}-${slug || "source"}`;
+  const base = `${storedKind}-${slug || "source"}`;
   let id = base;
   for (let suffix = 2; id in sources; suffix += 1) {
     id = `${base}-${suffix}`;
@@ -82,18 +101,31 @@ export function usageSourceUrlProblem(url: string, resolve: M = mSource): string
 /** The other source an environment reads from this address, which can't be saved twice. */
 export const usageSourceWithUrl = (
   sources: UsageSources,
-  { kind, url }: Pick<UsageLimitSourceConfig, "kind" | "url">,
+  { kind, url }: { readonly kind: UsageSourceKind; readonly url: string },
   /** The one being edited. */
   except: UsageLimitSourceId | undefined,
-): UsageLimitSourceConfig | undefined =>
-  Object.entries(sources).find(
-    ([id, source]) => id !== except && source.kind === kind && source.url === url,
+): UsageLimitSourceConfig | undefined => {
+  if (kind === "openrouter") {
+    return Object.entries(sources).find(
+      ([id, source]) => id !== except && usageSourceKindOf(source) === "openrouter",
+    )?.[1];
+  }
+  const storedKind = usageSourceStoredKind(kind);
+  return Object.entries(sources).find(
+    ([id, source]) => id !== except && source.kind === storedKind && source.url === url,
   )?.[1];
+};
 
 export const usageSourceUrlTaken = (
-  source: Pick<UsageLimitSourceConfig, "label" | "url">,
+  source: Pick<UsageLimitSourceConfig, "label" | "url"> & {
+    readonly kind?: UsageLimitSourceConfig["kind"];
+  },
   resolve: M = mSource,
-): string => resolve(msg`${{ name: usageSourceName(source) }} already uses this URL.`);
+): string =>
+  source.kind !== undefined &&
+  usageSourceKindOf({ kind: source.kind, url: source.url }) === "openrouter"
+    ? resolve(msg("OpenRouter is already added on this environment."))
+    : resolve(msg`${{ name: usageSourceName(source) }} already uses this URL.`);
 
 /** Why a source can't be saved with this key, or null when it can. */
 export function usageSourceKeyProblem(
@@ -109,6 +141,9 @@ export function usageSourceKeyProblem(
     );
   }
   if (kind === "http" || key.value !== "") return null;
+  if (kind === "openrouter") {
+    return key.leftBehind ? usageSourceKeyNote(kind, resolve) : resolve(msg("Enter the API key."));
+  }
   return key.leftBehind
     ? usageSourceKeyNote(kind, resolve)
     : resolve(msg("Enter the management key."));
@@ -141,8 +176,8 @@ export const usageSourceError = ({ environment, id, source }: UsageSourceCell) =
     ? environment.config?.usageLimitSources?.find((reading) => reading.id === id)?.error
     : undefined;
 
-const usageSourceKey = ({ kind, url }: Pick<UsageLimitSourceConfig, "kind" | "url">) =>
-  `${kind}:${url}`;
+const usageSourceKey = (source: Pick<UsageLimitSourceConfig, "kind" | "url">) =>
+  `${usageSourceKindOf(source)}:${source.url}`;
 
 export function buildUsageSourceRows(
   environments: ReadonlyArray<ProvidersEnvironment>,
@@ -165,7 +200,8 @@ export function buildUsageSourceRows(
   );
   return sortMatrixRows(
     [...found].map(([key, cells]): UsageSourceRow => {
-      const { kind, url } = cells[0]!.source;
+      const { url } = cells[0]!.source;
+      const kind = usageSourceKindOf(cells[0]!.source);
       const label = cells.map(({ source }) => source.label?.trim()).find(Boolean);
       const name = usageSourceName({ label, url });
       return {
@@ -198,7 +234,13 @@ export function usageSourceRowNote(
 ): { readonly tone: "danger" | "muted"; readonly text: string } {
   const error = cells.map(usageSourceError).find((text) => text !== undefined);
   return error === undefined
-    ? { tone: "muted", text: `${usageSourceKindLabel(kind, resolve)} · ${url}` }
+    ? {
+        tone: "muted",
+        text:
+          kind === "openrouter"
+            ? usageSourceKindLabel(kind, resolve)
+            : `${usageSourceKindLabel(kind, resolve)} · ${url}`,
+      }
     : { tone: "danger", text: error };
 }
 
@@ -234,9 +276,12 @@ export function usageSourceForm(
 ): UsageSourceForm {
   const cells = editing?.cells ?? [];
   const [only, ...others] = cells;
+  const kind = editing
+    ? usageSourceKindOf({ kind: usageSourceStoredKind(editing.kind), url: editing.url })
+    : "cliproxy";
   return {
     editing,
-    kind: editing?.kind ?? "cliproxy",
+    kind,
     url: editing?.url ?? "",
     label: cells.map(({ source }) => source.label).find(Boolean) ?? "",
     // A reference names a secret of one environment.
@@ -254,6 +299,12 @@ export function usageSourceForm(
     ),
   };
 }
+
+/** Switching source type clears any typed key so a secret for one service cannot be sent to another. */
+export const changeUsageSourceKind = (
+  form: UsageSourceForm,
+  kind: UsageSourceKind,
+): UsageSourceForm => (form.kind === kind ? form : { ...form, kind, key: NO_KEY });
 
 /** A reference names a secret of one environment, so it goes once the environments change. */
 export const toggleUsageSourceEnvironment = (
@@ -321,8 +372,10 @@ export function usageSourceView(
     picked.length === 1
       ? settingSecretSources(picked[0]!.config, saved[0]?.managementKey, resolve)
       : [];
-  const url = form.url.trim();
-  const label = form.label.trim();
+  const storedKind = usageSourceStoredKind(form.kind);
+  const url =
+    form.kind === "openrouter" ? (editing?.url ?? OPENROUTER_USAGE_SOURCE_URL) : form.url.trim();
+  const label = form.label.trim() || (form.kind === "openrouter" ? "OpenRouter" : "");
   const key = secretSettingDraftValue(form.key, secretSources);
   const managementKey = typeof key === "string" ? key.trim() : key;
   const problems = new Map<UsageSourceProblem, string>();
@@ -370,7 +423,7 @@ export function usageSourceView(
       problems.size > 0 || managementKey === undefined
         ? null
         : ({
-            kind: form.kind,
+            kind: storedKind,
             ...(label === "" ? {} : { label }),
             url,
             managementKey,

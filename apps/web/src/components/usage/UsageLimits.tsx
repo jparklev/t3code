@@ -228,14 +228,15 @@ export function LimitWindows({
   now,
   compact = false,
 }: {
-  readonly driver: ServerProvider["driver"];
+  readonly driver?: ServerProvider["driver"] | undefined;
   readonly accentColor?: string | undefined;
   readonly windows: ReadonlyArray<ServerProviderUsageWindow>;
   readonly now: number;
   readonly compact?: boolean;
 }) {
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
-  const color = normalizeProviderAccentColor(accentColor) ?? barColor(driver);
+  const color =
+    normalizeProviderAccentColor(accentColor) ?? (driver ? barColor(driver) : "var(--foreground)");
   const gt = useGT();
   const m = useMessages();
   return (
