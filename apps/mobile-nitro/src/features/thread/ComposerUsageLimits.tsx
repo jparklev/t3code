@@ -1,6 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
+import {
+  accessExpiry,
+  balanceAccounts,
+  formatAccessExpiryText,
+  formatUsageBalances,
+} from "@t3tools/client-runtime/usage-balances";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   ServerProviderUsageWindow,
@@ -20,7 +26,7 @@ import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
 
 import { useThreadPicks } from "../modelPicker/ModelPicker.tsx";
 import { ProviderIcon } from "../modelPicker/ProviderIcon.tsx";
-import { useMessages } from "../../i18n/messages.ts";
+import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { preferencesAtom } from "../../state/preferences.ts";
 import { OpenLink } from "../../ui/OpenLink.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
@@ -51,13 +57,16 @@ export function ComposerUsageLimits(props: {
 }) {
   const theme = useTheme();
   const m = useMessages();
+  const locale = useFormattingLocale();
   const picks = useThreadPicks(props.threadRef);
+  const sources = picks.config?.usageLimitSources ?? [];
+  const balances = balanceAccounts(sources);
   const report =
     picks.selection && picks.config
       ? collectProviderUsageLimits(
           picks.selection.instanceId,
           picks.config.providers,
-          picks.config.usageLimitSources ?? [],
+          sources,
           props.openedAt,
           picks.selection.model,
         )
@@ -116,6 +125,55 @@ export function ComposerUsageLimits(props: {
               trailing={index === 0 ? close : null}
             />
           ))}
+          {balances.length > 0 ? (
+            <>
+              {accounts.length > 0 ? (
+                <View layout={{ height: 1 }} style={{ background: theme.border }} />
+              ) : null}
+              <View
+                layout={{
+                  gap: 4,
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                  paddingTop: 12,
+                  paddingBottom: 12,
+                }}
+              >
+                {balances.map((entry) => {
+                  const expiry = accessExpiry(entry.account, now);
+                  const expiryText = expiry ? formatAccessExpiryText(expiry, m, locale, now) : null;
+                  return (
+                    <View key={entry.key} layout={{ gap: 2 }}>
+                      <View
+                        layout={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}
+                      >
+                        <Text
+                          fontSize={12}
+                          color={theme.secondary}
+                          numberOfLines={1}
+                          layout={{ flexShrink: 1 }}
+                        >
+                          {entry.name}
+                        </Text>
+                        <Text fontSize={12} fontWeight="medium" color={theme.foreground}>
+                          {formatUsageBalances(entry.account.balances ?? [], locale)}
+                        </Text>
+                      </View>
+                      {entry.error ? (
+                        <Text fontSize={12} color="#fb2c36" numberOfLines={0}>
+                          {entry.error}
+                        </Text>
+                      ) : expiryText && (expiry?.expired || expiry?.soon) ? (
+                        <Text fontSize={12} color={expiry.expired ? "#fb2c36" : "#fe9a00"}>
+                          {expiryText}
+                        </Text>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            </>
+          ) : null}
           {report?.notices.map((notice) => (
             <Text
               key={notice}
@@ -218,7 +276,7 @@ function InstanceLabel(props: { readonly value: string }) {
   );
 }
 
-function WindowRow(props: {
+export function WindowRow(props: {
   readonly window: ServerProviderUsageWindow;
   readonly color: string;
   readonly now: number;

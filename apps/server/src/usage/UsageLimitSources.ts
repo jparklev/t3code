@@ -1,3 +1,5 @@
+import type { McpServerName, ResolvedMcpServer } from "@t3tools/contracts/agentTools";
+import { managedCapabilityDenial } from "@t3tools/contracts/managedPolicy";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   HttpQuotaResponse,
@@ -12,7 +14,7 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts/settings";
 import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
-import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { hubRoutes, windowLimitsModel } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
@@ -33,21 +35,33 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as McpClientOAuth from "../mcp/McpClientOAuth.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
 import { makeCliproxyApi } from "./cliproxyApi.ts";
+import {
+  MERCATOR_MCP_URL,
+  MERCATOR_STATUS_URL,
+  OPENROUTER_CREDITS_URL,
+  OPENROUTER_KEY_URL,
+  OPENROUTER_ORIGIN,
+  mapMercatorStatusResponse,
+  mapOpenRouterResponses,
+} from "./walletBalances.ts";
 
+const MAX_RESPONSE_BYTES = 1024 * 1024;
 const decodeHttpQuotaJson = Schema.decodeUnknownEffect(Schema.fromJsonString(HttpQuotaResponse));
-const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResponse")(function* (
+
+const readLimitedResponseText = Effect.fn("UsageLimitSources.readLimitedResponseText")(function* (
   response: HttpClientResponse.HttpClientResponse,
 ) {
   let bytes = 0;
-  const text = yield* response.stream.pipe(
+  return yield* response.stream.pipe(
     Stream.mapEffect((chunk) => {
       bytes += chunk.byteLength;
-      return bytes > 1024 * 1024
+      return bytes > MAX_RESPONSE_BYTES
         ? Effect.fail(
             new HttpClientError.DecodeError({
               request: response.request,
@@ -63,8 +77,53 @@ const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResp
       (text, chunk) => text + chunk,
     ),
   );
+});
+
+const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResponse")(function* (
+  response: HttpClientResponse.HttpClientResponse,
+) {
+  const text = yield* readLimitedResponseText(response);
   return yield* decodeHttpQuotaJson(text);
 });
+
+function isOpenRouterUrl(rawUrl: string): boolean {
+  const parsed = URL.parse(rawUrl);
+  return (
+    parsed !== null && parsed.origin === OPENROUTER_ORIGIN && !parsed.username && !parsed.password
+  );
+}
+
+const MERCATOR_ACCESS_ENDED = "Mercator access ended. Sign in again.";
+const MERCATOR_REFRESH_FAILED = "Could not refresh Mercator access right now.";
+
+function isMercatorMcpServer(server: ResolvedMcpServer): boolean {
+  return server.transport.type === "http" && server.transport.url.trim() === MERCATOR_MCP_URL;
+}
+
+function mercatorSnapshotId(name: string): UsageLimitSourceId {
+  return UsageLimitSourceId.make(`mcp:${name}`);
+}
+
+function mercatorLabel(name: string): string {
+  return name.toLowerCase() === "mercator" ? "Mercator" : name;
+}
+
+function mercatorServerEntries(
+  settings: Pick<ServerSettings, "mcpServers">,
+): ReadonlyArray<ResolvedMcpServer> {
+  return Object.entries(settings.mcpServers)
+    .filter(
+      ([, config]) =>
+        config.enabled &&
+        config.transport.type === "http" &&
+        config.transport.url.trim() === MERCATOR_MCP_URL,
+    )
+    .map(([name, config]): ResolvedMcpServer => ({
+      name: name as McpServerName,
+      transport: config.transport,
+    }))
+    .toSorted((left, right) => left.name.localeCompare(right.name));
+}
 
 export class UsageLimitSources extends Context.Service<
   UsageLimitSources,
@@ -102,8 +161,19 @@ function keepLastGoodReadings(
       (candidate) => candidate.id === source.id && candidate.endpoint === source.endpoint,
     );
     if (!before) return source;
+    const keepBalances =
+      source.kind === "http" &&
+      source.error !== undefined &&
+      (source.quotaAccounts?.length ?? 0) === 0 &&
+      before.quotaAccounts?.some((account) => (account.balances?.length ?? 0) > 0) === true;
+    const retainedQuotaAccounts = keepBalances
+      ? source.error === MERCATOR_ACCESS_ENDED
+        ? before.quotaAccounts?.map((account) => ({ ...account, windows: [] }))
+        : before.quotaAccounts
+      : source.quotaAccounts;
     return {
       ...source,
+      ...(retainedQuotaAccounts !== undefined ? { quotaAccounts: retainedQuotaAccounts } : {}),
       accounts: source.accounts.map((account) => {
         if (account.usageLimits.unavailable?.reason !== "probeFailed") return account;
         // Without a listed login, a reused auth file name cannot be told apart from the old one.
@@ -155,13 +225,15 @@ function samePlainValue(left: unknown, right: unknown): boolean {
 }
 
 function watchedUsageLimitSettings(
-  settings: Pick<ServerSettings, "usageLimitSources" | "secretProviders">,
+  settings: Pick<ServerSettings, "usageLimitSources" | "secretProviders" | "mcpServers">,
 ) {
   const hasEnabledSecretSource = Object.values(settings.usageLimitSources).some(
     (config) => config.enabled && typeof config.managementKey !== "string",
   );
+  const mercatorMcpServers = mercatorServerEntries(settings);
   return {
     usageLimitSources: settings.usageLimitSources,
+    mercatorMcpServers,
     ...(hasEnabledSecretSource ? { secretProviders: settings.secretProviders } : {}),
   };
 }
@@ -182,6 +254,7 @@ export const make = Effect.gen(function* () {
   const settingsService = yield* Settings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
+  const oauth = yield* McpClientOAuth.McpClientOAuth;
   const readManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
     config: UsageLimitSourceConfig,
   ) {
@@ -193,6 +266,141 @@ export const make = Effect.gen(function* () {
     PubSub.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>(),
     PubSub.shutdown,
   );
+
+  type JsonFetchResult =
+    | { readonly ok: true; readonly body: string }
+    | { readonly ok: false; readonly status: number | undefined };
+
+  const fetchJsonText = Effect.fn("UsageLimitSources.fetchJsonText")(function* (
+    targetUrl: string,
+    bearerToken: string,
+  ): Effect.fn.Return<JsonFetchResult> {
+    const request = HttpClientRequest.get(targetUrl).pipe(
+      HttpClientRequest.setHeader("Accept", "application/json"),
+      HttpClientRequest.setHeader("Authorization", `Bearer ${bearerToken}`),
+    );
+    const executed = yield* http.execute(request).pipe(
+      Effect.flatMap((response) =>
+        response.status >= 200 && response.status < 300
+          ? readLimitedResponseText(response).pipe(
+              Effect.map((body): JsonFetchResult => ({ ok: true, body })),
+            )
+          : Effect.succeed<JsonFetchResult>({ ok: false, status: response.status }),
+      ),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+      Effect.timeout("10 seconds"),
+      Effect.result,
+    );
+    return executed._tag === "Success" ? executed.success : { ok: false, status: undefined };
+  });
+
+  const readOpenRouterSource = Effect.fn("UsageLimitSources.readOpenRouterSource")(function* (
+    base: {
+      readonly id: UsageLimitSourceId;
+      readonly kind: "http";
+      readonly label: string;
+      readonly checkedAt: string;
+    },
+    config: UsageLimitSourceConfig,
+    apiKey: string,
+  ): Effect.fn.Return<UsageLimitSourceSnapshot> {
+    if (apiKey.length === 0) {
+      return {
+        ...base,
+        accounts: [],
+        error:
+          typeof config.managementKey === "string"
+            ? "No OpenRouter API key configured."
+            : "Could not resolve the OpenRouter API key.",
+      };
+    }
+    const [keyRes, creditsRes] = yield* Effect.all(
+      [fetchJsonText(OPENROUTER_KEY_URL, apiKey), fetchJsonText(OPENROUTER_CREDITS_URL, apiKey)],
+      { concurrency: "unbounded" },
+    );
+    if (!keyRes.ok && keyRes.status === 401) {
+      return { ...base, accounts: [], error: "OpenRouter refused the key." };
+    }
+    if (!creditsRes.ok && creditsRes.status === 401 && !keyRes.ok) {
+      return { ...base, accounts: [], error: "OpenRouter refused the key." };
+    }
+    const mapped = mapOpenRouterResponses({
+      keyBody: keyRes.ok ? keyRes.body : undefined,
+      creditsBody: creditsRes.ok ? creditsRes.body : undefined,
+      creditsForbidden: !creditsRes.ok && creditsRes.status === 403,
+      creditsFailed: !creditsRes.ok && creditsRes.status !== 403,
+    });
+    return {
+      ...base,
+      accounts: [],
+      ...(mapped.account ? { quotaAccounts: [mapped.account] } : {}),
+      ...(mapped.error ? { error: mapped.error } : {}),
+    };
+  });
+
+  const lapsedMercator = new Set<UsageLimitSourceId>();
+
+  const readMercatorSource = Effect.fn("UsageLimitSources.readMercatorSource")(function* (
+    server: ResolvedMcpServer,
+  ): Effect.fn.Return<UsageLimitSourceSnapshot> {
+    const checkedAt = DateTime.formatIso(yield* DateTime.now);
+    const id = mercatorSnapshotId(server.name);
+    const label = mercatorLabel(server.name);
+    const base = { id, kind: "http" as const, label, checkedAt };
+
+    const token = yield* oauth.accessToken(server);
+    if (!token) {
+      const stillHolds = yield* oauth.holdsToken(server);
+      if (!stillHolds) lapsedMercator.add(id);
+      return {
+        ...base,
+        accounts: [],
+        error: stillHolds ? MERCATOR_REFRESH_FAILED : MERCATOR_ACCESS_ENDED,
+      };
+    }
+
+    let result = yield* fetchJsonText(MERCATOR_STATUS_URL, token);
+    if (!result.ok && result.status === 401) {
+      const refreshed = yield* oauth.accessToken(server, token);
+      if (refreshed && refreshed !== token) {
+        result = yield* fetchJsonText(MERCATOR_STATUS_URL, refreshed);
+      } else if (!refreshed) {
+        const stillHolds = yield* oauth.holdsToken(server);
+        if (!stillHolds) lapsedMercator.add(id);
+        return {
+          ...base,
+          accounts: [],
+          error: stillHolds ? MERCATOR_REFRESH_FAILED : MERCATOR_ACCESS_ENDED,
+        };
+      }
+    }
+    if (!result.ok) {
+      if (result.status === 401) {
+        const stillHolds = yield* oauth.holdsToken(server);
+        if (!stillHolds) lapsedMercator.add(id);
+        return {
+          ...base,
+          accounts: [],
+          error: stillHolds ? MERCATOR_REFRESH_FAILED : MERCATOR_ACCESS_ENDED,
+        };
+      }
+      return {
+        ...base,
+        accounts: [],
+        error: "Could not read Mercator wallet status.",
+      };
+    }
+    lapsedMercator.delete(id);
+    const mapped = mapMercatorStatusResponse(result.body);
+    return {
+      ...base,
+      accounts: [],
+      ...(mapped.account ? { quotaAccounts: [mapped.account] } : {}),
+      ...(mapped.error ? { error: mapped.error } : {}),
+    };
+  });
 
   const readSource = Effect.fn("UsageLimitSources.readSource")(function* (
     id: UsageLimitSourceId,
@@ -215,6 +423,7 @@ export const make = Effect.gen(function* () {
       ...(config.kind === "http" &&
       url &&
       /^https?:$/.test(url.protocol) &&
+      url.origin !== OPENROUTER_ORIGIN &&
       !url.search &&
       config.managementKey === ""
         ? { endpoint: `${url.origin}${url.pathname}` }
@@ -225,6 +434,13 @@ export const make = Effect.gen(function* () {
     if (config.kind === "http") {
       if (!url || !/^https?:$/.test(url.protocol) || url.username || url.password) {
         return { ...base, accounts: [], error: "Invalid HTTP quota source URL." };
+      }
+      if (url.origin === OPENROUTER_ORIGIN) {
+        return yield* readOpenRouterSource(
+          { id, kind: "http", label: base.label, checkedAt },
+          config,
+          managementKey,
+        );
       }
       if (typeof config.managementKey !== "string" && !managementKey) {
         return { ...base, accounts: [], error: "Could not resolve the quota source token." };
@@ -242,6 +458,8 @@ export const make = Effect.gen(function* () {
           Effect.flatMap(HttpClientResponse.filterStatusOk),
           Effect.flatMap(decodeHttpQuotaResponse),
           Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+          Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+          Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
           Effect.timeout("10 seconds"),
           Effect.result,
         );
@@ -278,6 +496,16 @@ export const make = Effect.gen(function* () {
 
   // Serialize refreshes so slow old-settings reads cannot resurrect removed sources after newer refreshes.
   const refreshLock = yield* Semaphore.make(1);
+  const activeMercatorServers = Effect.fn("UsageLimitSources.activeMercatorServers")(function* () {
+    const settings = yield* settingsService.getSettings.pipe(
+      Effect.orElseSucceed((): ServerSettings | null => null),
+    );
+    return settings &&
+      managedCapabilityDenial(settingsService.managedPolicy, "mcpGateway") === undefined
+      ? mercatorServerEntries(settings)
+      : [];
+  });
+
   const refreshSources = Effect.fn("UsageLimitSources.refresh")(
     function* (automatic: boolean) {
       const settings = yield* settingsService.getSettings.pipe(
@@ -286,21 +514,76 @@ export const make = Effect.gen(function* () {
       const entries = Object.entries(settings?.usageLimitSources ?? {}).filter(
         ([, config]) => config.enabled,
       );
+      const mercatorServers =
+        settings &&
+        managedCapabilityDenial(settingsService.managedPolicy, "mcpGateway") === undefined
+          ? mercatorServerEntries(settings)
+          : [];
+      const activeMercatorIds = new Set(
+        mercatorServers.map((server) => mercatorSnapshotId(server.name)),
+      );
+      for (const id of lapsedMercator) {
+        if (!activeMercatorIds.has(id)) lapsedMercator.delete(id);
+      }
       const previous = yield* Ref.get(stateRef);
       const now = DateTime.toEpochMillis(yield* DateTime.now);
-      const snapshots = yield* Effect.forEach(
-        entries,
-        ([id, config]) => {
-          const last =
-            automatic && config.kind === "cliproxy"
-              ? previous.find((source) => source.id === id)
-              : undefined;
-          return last && now - Date.parse(last.checkedAt) < HUB_AUTOMATIC_READ_INTERVAL_MS
-            ? Effect.succeed(last)
-            : readSource(id as UsageLimitSourceId, config);
-        },
+      const checkedAt = DateTime.formatIso(DateTime.makeUnsafe(now));
+      const [configuredSnapshots, mercatorSnapshots] = yield* Effect.all(
+        [
+          Effect.forEach(
+            entries,
+            ([id, config]) => {
+              const last =
+                automatic && (config.kind === "cliproxy" || isOpenRouterUrl(config.url))
+                  ? previous.find((source) => source.id === id)
+                  : undefined;
+              const reusable =
+                last !== undefined &&
+                (config.kind === "cliproxy" || last.error === undefined) &&
+                now - Date.parse(last.checkedAt) < HUB_AUTOMATIC_READ_INTERVAL_MS;
+              return reusable ? Effect.succeed(last) : readSource(id as UsageLimitSourceId, config);
+            },
+            { concurrency: "unbounded" },
+          ),
+          Effect.forEach(
+            mercatorServers,
+            (server) =>
+              Effect.gen(function* () {
+                const id = mercatorSnapshotId(server.name);
+                const holds = yield* oauth.holdsToken(server);
+                if (!holds) {
+                  if (!lapsedMercator.has(id)) return null;
+                  return {
+                    id,
+                    kind: "http" as const,
+                    label: mercatorLabel(server.name),
+                    checkedAt,
+                    accounts: [],
+                    error: MERCATOR_ACCESS_ENDED,
+                  } satisfies UsageLimitSourceSnapshot;
+                }
+                lapsedMercator.delete(id);
+                const last = automatic ? previous.find((source) => source.id === id) : undefined;
+                if (
+                  last &&
+                  last.error === undefined &&
+                  now - Date.parse(last.checkedAt) < HUB_AUTOMATIC_READ_INTERVAL_MS
+                ) {
+                  return last;
+                }
+                return yield* readMercatorSource(server);
+              }),
+            { concurrency: "unbounded" },
+          ),
+        ],
         { concurrency: "unbounded" },
       );
+      const snapshots = [
+        ...configuredSnapshots,
+        ...mercatorSnapshots.filter(
+          (snapshot): snapshot is UsageLimitSourceSnapshot => snapshot !== null,
+        ),
+      ];
       yield* publish(keepLastGoodReadings(yield* Ref.get(stateRef), snapshots));
     },
     refreshLock.withPermits(1),
@@ -308,6 +591,53 @@ export const make = Effect.gen(function* () {
   );
   const refresh = refreshSources(false);
   const automaticRefresh = refreshSources(true);
+
+  const handleOAuthChange = Effect.fn("UsageLimitSources.handleOAuthChange")(
+    function* (change: McpClientOAuth.McpClientOAuthChange) {
+      if (!isMercatorMcpServer(change.server)) return;
+      const id = mercatorSnapshotId(change.server.name);
+      if (change.kind === "signedOut") {
+        lapsedMercator.delete(id);
+        const previous = yield* Ref.get(stateRef);
+        yield* publish(previous.filter((source) => source.id !== id));
+        return;
+      }
+      const servers = yield* activeMercatorServers();
+      const matching = servers.find((server) => server.name === change.server.name);
+      if (!matching) {
+        lapsedMercator.delete(id);
+        const previous = yield* Ref.get(stateRef);
+        yield* publish(previous.filter((source) => source.id !== id));
+        return;
+      }
+      const previous = yield* Ref.get(stateRef);
+      if (change.kind === "lapsed") {
+        lapsedMercator.add(id);
+        const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        const lapsedSnapshot: UsageLimitSourceSnapshot = {
+          id,
+          kind: "http",
+          label: mercatorLabel(matching.name),
+          checkedAt,
+          accounts: [],
+          error: MERCATOR_ACCESS_ENDED,
+        };
+        const merged = previous.some((source) => source.id === id)
+          ? previous.map((source) => (source.id === id ? lapsedSnapshot : source))
+          : [...previous, lapsedSnapshot];
+        yield* publish(keepLastGoodReadings(previous, merged));
+        return;
+      }
+      lapsedMercator.delete(id);
+      const snapshot = yield* readMercatorSource(matching);
+      const merged = previous.some((source) => source.id === id)
+        ? previous.map((source) => (source.id === id ? snapshot : source))
+        : [...previous, snapshot];
+      yield* publish(keepLastGoodReadings(previous, merged));
+    },
+    refreshLock.withPermits(1),
+    Effect.ignoreCause({ log: true }),
+  );
 
   // Shares the refresh lock so a stale in-flight read cannot overwrite a redemption.
   const consumeResetCredit = Effect.fn("UsageLimitSources.consumeResetCredit")(function* (
@@ -341,6 +671,7 @@ export const make = Effect.gen(function* () {
 
   const emptyWatchedSettings = {
     usageLimitSources: {} as ServerSettings["usageLimitSources"],
+    mercatorMcpServers: [] as ReadonlyArray<ResolvedMcpServer>,
   };
   const intervalOf = (settings: ServerSettings) =>
     Duration.toMillis(
@@ -373,6 +704,8 @@ export const make = Effect.gen(function* () {
     Stream.runForEach(() => refresh),
     Effect.forkScoped,
   );
+
+  yield* oauth.changes.pipe(Stream.runForEach(handleOAuthChange), Effect.forkScoped);
 
   const interval = settingsService.getSettings.pipe(
     Effect.map(

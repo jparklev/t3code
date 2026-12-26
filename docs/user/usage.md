@@ -36,7 +36,7 @@ t3 usage tokens
 t3 usage cost --since 2026-09-01 --until 2026-09-26
 ```
 
-`limits` reads cached quotas, counts duplicate accounts once, and reports remaining percentages, reset times, and when each account was checked. HTTP quotas appear under `quotaSources`. Check `notices` for failed readings. The command never refreshes providers or spends reset credits.
+`limits` reads cached quotas, counts duplicate accounts once, and reports remaining percentages, reset times, and when each account was checked. HTTP quotas, OpenRouter credits, and signed-in Mercator wallets appear under `quotaSources` (with `balances`, `manageUrl`, and `expiresAt` when reported). Check `notices` for failed readings. The command never refreshes providers or spends reset credits.
 
 `tokens` and `cost` report daily totals by model. Each date defaults to today in UTC. Both dates are inclusive. Token totals count reasoning tokens once. Costs estimate what the same usage would cost at API rates. In `cost`, check `cacheSavingsStatus` before using `cacheSavingsUsd`. Check `unpricedRecords` for records with no known price and `accessRequests` for providers awaiting usage access in the app.
 
@@ -73,6 +73,16 @@ t3 usage cost --since 2026-09-01 --until 2026-09-26
 Open **Settings → Providers → Usage sources → Add source → CLIProxyAPI hub** (**Add usage source** on mobile), choose the environment, and enter the hub URL and management key. Pools Codex, Claude, and Grok accounts under **Usage → Limits** (including Codex **Use reset**). Configure the provider's endpoint to the same URL if you want threads to display that hub's limits.
 
 If Claude threads run through the hub, also [set it up to keep Claude's prompt cache](./providers-claude.md#openrouter-and-local-routers).
+
+## Connect OpenRouter credits
+
+Open **Settings → Providers → Usage sources → Add source → OpenRouter** (**Add usage source** on mobile), choose the environment, and enter your OpenRouter API key. T3 Code reads `/api/v1/credits` and `/api/v1/key` to display your USD credit balance and key limit in **Usage → Limits**, and shows your balance in the web/desktop thread details card and alongside subscription limits in `/usage-limits`.
+
+> Non-admin inference keys and workspace-scoped management keys cannot read `/api/v1/credits` (HTTP 403); when a key still carries a spending cap, T3 Code shows the cap in **Usage → Limits**.
+
+## Automatic Mercator wallet
+
+When an enabled environment-level MCP server points to `https://mercator.sh/mcp/auth` and you are signed in through T3 Code, **Usage → Limits** automatically shows your Mercator wallet balances (such as `MACH`, `USDC.e`, and `OUSD`), per-token access-key caps, and access-key expiry. Signing out drops the wallet immediately without waiting for other usage sources.
 
 ## Connect an HTTP quota source
 

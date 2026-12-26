@@ -1,3 +1,9 @@
+import {
+  accessExpiry,
+  formatAccessExpiryText,
+  formatUsageBalances,
+  type UsageBalanceAccountEntry,
+} from "@t3tools/client-runtime/usage-balances";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { UsageLimitsReport } from "@t3tools/contracts/providerUsageLimits";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -5,6 +11,7 @@ import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { mSource, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { GaugeIcon } from "lucide-react";
 
+import { useFormattingLocale } from "../../i18n/I18nProvider";
 import type { MessageResolver } from "../../i18n/messages";
 import { ensureLocalApi } from "../../localApi";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
@@ -54,6 +61,7 @@ export function usageLimitsBannerItem(
   environmentId: EnvironmentId,
   onDismiss: () => void,
   resolve: MessageResolver = mSource,
+  balances: ReadonlyArray<UsageBalanceAccountEntry> = [],
 ): ComposerBannerStackItem {
   const [first] = report.accounts;
   const single = report.accounts.length === 1 && first ? first : null;
@@ -78,7 +86,9 @@ export function usageLimitsBannerItem(
     description: summary,
     dismissLabel: resolve(msg("Dismiss usage limits")),
     onDismiss,
-    children: <UsageLimitsBannerBody report={report} environmentId={environmentId} />,
+    children: (
+      <UsageLimitsBannerBody report={report} environmentId={environmentId} balances={balances} />
+    ),
   };
 }
 
@@ -133,11 +143,14 @@ export function modelFallbackBannerItem(
 function UsageLimitsBannerBody({
   report,
   environmentId,
+  balances,
 }: {
   readonly report: UsageLimitsReport;
   readonly environmentId: EnvironmentId;
+  readonly balances: ReadonlyArray<UsageBalanceAccountEntry>;
 }) {
   const messages = useMessages();
+  const locale = useFormattingLocale();
   const now = Date.parse(report.createdAt);
   return (
     <ComposerBanner.Scroll>
@@ -183,6 +196,29 @@ function UsageLimitsBannerBody({
                   credits={account.limits.resetCredits}
                   now={now}
                 />
+              ) : null}
+            </div>
+          );
+        })}
+        {balances.map((entry) => {
+          const expiry = accessExpiry(entry.account, now);
+          const expiryText = expiry ? formatAccessExpiryText(expiry, messages, locale, now) : null;
+          return (
+            <div key={entry.key} className="flex flex-col gap-0.5 text-xs">
+              <div className="flex items-baseline justify-between gap-3">
+                <span className="truncate text-muted-foreground">{entry.name}</span>
+                <span className="shrink-0 font-medium text-foreground tabular-nums">
+                  {formatUsageBalances(entry.account.balances ?? [], locale)}
+                </span>
+              </div>
+              {entry.error ? (
+                <span className="text-error-foreground">{entry.error}</span>
+              ) : expiryText && (expiry?.expired || expiry?.soon) ? (
+                <span
+                  className={expiry.expired ? "text-error-foreground" : "text-warning-foreground"}
+                >
+                  {expiryText}
+                </span>
               ) : null}
             </div>
           );

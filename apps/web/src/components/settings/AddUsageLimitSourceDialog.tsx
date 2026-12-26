@@ -1,10 +1,12 @@
 import { secretForUrl } from "@t3tools/client-runtime/secret-request";
 import {
+  OPENROUTER_USAGE_SOURCE_URL,
   type UsageSourceKind,
   usageSourceId,
   usageSourceKeyNote,
   usageSourceKeyProblem,
   usageSourceName,
+  usageSourceStoredKind,
   usageSourceUrlProblem,
   usageSourceUrlTaken,
   usageSourceWithUrl,
@@ -75,7 +77,9 @@ export function UsageLimitSourceDialog({
   const [saving, setSaving] = useState(false);
 
   const http = kind === "http";
-  const url = urlDraft.trim();
+  const openrouter = kind === "openrouter";
+  const storedKind = usageSourceStoredKind(kind);
+  const url = openrouter ? (saved?.source.url ?? OPENROUTER_USAGE_SOURCE_URL) : urlDraft.trim();
   // The live entry: another client can change or remove it while this is open.
   const current =
     saved !== null && Object.hasOwn(sources, saved.id) ? sources[saved.id] : undefined;
@@ -95,9 +99,10 @@ export function UsageLimitSourceDialog({
   const save = async () => {
     setAttempted(true);
     if (saving || removed || urlProblem !== null || keyProblem !== null) return;
+    const finalLabel = label.trim() || (openrouter ? "OpenRouter" : "");
     const source: UsageLimitSourceConfig = {
-      kind,
-      ...(label.trim() ? { label: label.trim() } : {}),
+      kind: storedKind,
+      ...(finalLabel ? { label: finalLabel } : {}),
       url,
       managementKey: key.value,
       enabled: current?.enabled ?? true,
@@ -117,7 +122,11 @@ export function UsageLimitSourceDialog({
     });
   };
 
-  const keyLabel = http ? gt`Bearer token (optional)` : gt`Management key`;
+  const keyLabel = openrouter
+    ? gt`API key`
+    : http
+      ? gt`Bearer token (optional)`
+      : gt`Management key`;
   return (
     <Dialog
       open
@@ -130,12 +139,19 @@ export function UsageLimitSourceDialog({
           <DialogTitle>
             {saved !== null
               ? gt`Edit ${{ name: usageSourceName(saved.source) }}`
-              : http
-                ? gt`Add an HTTP quota source`
-                : gt`Add a CLIProxyAPI hub`}
+              : openrouter
+                ? gt`Add OpenRouter`
+                : http
+                  ? gt`Add an HTTP quota source`
+                  : gt`Add a CLIProxyAPI hub`}
           </DialogTitle>
           <DialogDescription>
-            {http ? (
+            {openrouter ? (
+              <T>
+                Shows your OpenRouter credit balance and key limit. <Var>{environmentLabel}</Var>{" "}
+                reads it and stores the API key.
+              </T>
+            ) : http ? (
               <T>
                 Shows the limits an endpoint reports. <Var>{environmentLabel}</Var> reads it and
                 stores the token.
@@ -159,26 +175,30 @@ export function UsageLimitSourceDialog({
             }}
           >
             <fieldset disabled={saving} className="contents">
-              <div className="grid gap-1.5">
-                <Label htmlFor="usage-source-url">
-                  {http ? <T>Endpoint URL</T> : <T>Hub URL</T>}
-                </Label>
-                <Input
-                  id="usage-source-url"
-                  dir="ltr"
-                  inputMode="url"
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder={
-                    http ? "https://example.com/quota.json" : "https://hub.example.ts.net:8318"
-                  }
-                  value={urlDraft}
-                  aria-invalid={attempted && urlProblem !== null}
-                  onChange={(event) => setUrlDraft(event.target.value)}
-                  autoFocus
-                />
+              {openrouter ? (
                 <FieldProblem>{attempted ? urlProblem : null}</FieldProblem>
-              </div>
+              ) : (
+                <div className="grid gap-1.5">
+                  <Label htmlFor="usage-source-url">
+                    {http ? <T>Endpoint URL</T> : <T>Hub URL</T>}
+                  </Label>
+                  <Input
+                    id="usage-source-url"
+                    dir="ltr"
+                    inputMode="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={
+                      http ? "https://example.com/quota.json" : "https://hub.example.ts.net:8318"
+                    }
+                    value={urlDraft}
+                    aria-invalid={attempted && urlProblem !== null}
+                    onChange={(event) => setUrlDraft(event.target.value)}
+                    autoFocus
+                  />
+                  <FieldProblem>{attempted ? urlProblem : null}</FieldProblem>
+                </div>
+              )}
               <div className="grid gap-1.5">
                 <Label htmlFor="usage-source-key">{keyLabel}</Label>
                 <SecretSourceInput
@@ -206,9 +226,11 @@ export function UsageLimitSourceDialog({
                 <Input
                   id="usage-source-label"
                   placeholder={
-                    usageSourceUrlProblem(url) === null
-                      ? usageSourceName({ url })
-                      : gt`If empty, uses the host name`
+                    openrouter
+                      ? "OpenRouter"
+                      : usageSourceUrlProblem(url) === null
+                        ? usageSourceName({ url })
+                        : gt`If empty, uses the host name`
                   }
                   value={label}
                   onChange={(event) => setLabel(event.target.value)}
