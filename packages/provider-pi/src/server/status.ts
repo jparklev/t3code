@@ -654,7 +654,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     discovery.defaultModelCapabilities,
   );
   const message = !discovery.authenticated
-    ? "Pi has no usable models. Run `pi` in a terminal and use /login, or configure an API key in ~/.pi/agent."
+    ? "Pi has no usable models. Sign in with OpenRouter in Settings → Providers, or run `pi` and use /login."
     : discovery.unavailableActiveModel === undefined
       ? undefined
       : yield* describeUnavailablePiModel(

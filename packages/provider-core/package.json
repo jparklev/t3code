@@ -28,6 +28,7 @@
     "./server/ModelCatalog": "./src/server/ModelCatalog.ts",
     "./server/nativeProtocolLogging": "./src/server/nativeProtocolLogging.ts",
     "./server/notification": "./src/server/notification.ts",
+    "./server/openRouterPkce": "./src/server/openRouterPkce.ts",
     "./server/orchestrationInstructions": "./src/server/orchestrationInstructions.ts",
     "./server/pathExpansion": "./src/server/pathExpansion.ts",
     "./server/processGroup": "./src/server/processGroup.ts",
