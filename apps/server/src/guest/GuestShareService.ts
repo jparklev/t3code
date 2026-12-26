@@ -20,6 +20,7 @@ import type {
   OrchestrationV2CommandOutputFrame,
   OrchestrationV2DomainEvent,
   OrchestrationV2GetTurnItemResult,
+  OrchestrationV2ProviderTurn,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
@@ -631,6 +632,17 @@ const make = Effect.gen(function* () {
     if (initialView === null) return yield* inactive;
     observe?.("guestWindow", snapshot.projection.visibleTurnItems);
 
+    const guestProviderTurn = (turn: OrchestrationV2ProviderTurn): OrchestrationV2ProviderTurn => {
+      const { paymentReceipts: _receipts, turnTokenUsage, ...rest } = turn;
+      if (turnTokenUsage === undefined || turnTokenUsage.cost === undefined) {
+        return turn.paymentReceipts === undefined
+          ? turn
+          : { ...rest, ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }) };
+      }
+      const { cost: _cost, ...sanitizedUsage } = turnTokenUsage;
+      return { ...rest, turnTokenUsage: sanitizedUsage };
+    };
+
     const ended: GuestStreamEvent = { type: "ended" };
     const endsShare = endsShareFor(share.id);
     const liveThreadItems: Stream.Stream<OrchestrationV2ThreadStreamItem> = orchestrator
@@ -646,10 +658,20 @@ const make = Effect.gen(function* () {
         ),
         Stream.map((item) => {
           if (endsShare(item.event)) return item;
-          if (item.event.type === "turn-item.updated") rememberSent(share.id, [item.event.payload]);
-          return item.event.type === "turn-item.updated"
-            ? { ...item, event: { ...item.event, payload: guestTurnItem(item.event.payload) } }
-            : item;
+          if (item.event.type === "turn-item.updated") {
+            rememberSent(share.id, [item.event.payload]);
+            return {
+              ...item,
+              event: { ...item.event, payload: guestTurnItem(item.event.payload) },
+            };
+          }
+          if (item.event.type === "provider-turn.updated") {
+            return {
+              ...item,
+              event: { ...item.event, payload: guestProviderTurn(item.event.payload) },
+            };
+          }
+          return item;
         }),
         // A failed read closes the response without `ended`: the browser reconnects, and
         // `authorize` decides whether the link still works.
@@ -662,6 +684,7 @@ const make = Effect.gen(function* () {
       snapshotSequence: snapshot.snapshotSequence,
       projection: projectThreadProjectionForWire({
         ...snapshot.projection,
+        providerTurns: snapshot.projection.providerTurns.map(guestProviderTurn),
         turnItems: snapshot.projection.turnItems.map(guestTurnItem),
         visibleTurnItems: snapshot.projection.visibleTurnItems.map(guestTurnItemRow),
       }),
@@ -813,7 +836,8 @@ const make = Effect.gen(function* () {
       page.items.map((row) => row.item),
     );
     observe?.("guestHistory", page.items);
-    const stripped = { ...page, items: page.items.map(guestTurnItemRow) };
+    const { attempts: _attempts, providerTurns: _providerTurns, ...guestPage } = page;
+    const stripped = { ...guestPage, items: guestPage.items.map(guestTurnItemRow) };
     return options?.compactItemBodies === true ? compactHistoryPageForWire(stripped) : stripped;
   });
 

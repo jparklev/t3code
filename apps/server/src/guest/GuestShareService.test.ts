@@ -5,7 +5,10 @@ import {
   CommandId,
   EventId,
   MessageId,
+  NodeId,
   ProjectId,
+  ProviderThreadId,
+  ProviderTurnId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -1537,5 +1540,91 @@ it.effect(
         (yield* Effect.flip(guestShares.media(session, olderShot))).reason,
         "unavailable",
       );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
+
+it.effect(
+  "strips turn cost and paymentReceipts from guest snapshots, live events, and history",
+  () =>
+    Effect.gen(function* () {
+      const { guestShares, session } = yield* joinedGuest;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const receipt = {
+        url: "https://mercator.sh/jobs/shared/a35c9d692fa454785b67420a127c0d4315fa50afba1308d6c0d9b3240aa2bc5f",
+        usd: 0.00188,
+        services: ["openrouter"],
+        transactionUrls: [
+          "https://explore.tempo.xyz/tx/0x90dcdf4a5f75a8faf9299d71911e285e49ab840af59dae3cbc35bdb29fe1faa9",
+        ],
+      };
+      const makePaidTurn = (id: string, ordinal: number) => ({
+        id: ProviderTurnId.make(id),
+        providerThreadId: ProviderThreadId.make("pthread:guest-cost"),
+        nodeId: NodeId.make("node:guest-cost"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: now,
+        turnTokenUsage: {
+          usageScope: "main_agent" as const,
+          usageStatus: "complete" as const,
+          inputTokens: 100,
+          outputTokens: 50,
+          hasSubagents: false,
+          cost: { usd: 0.0031, source: "billed" as const },
+        },
+        paymentReceipts: [receipt],
+      });
+
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:guest-cost:turn-1"),
+            type: "provider-turn.updated",
+            threadId,
+            occurredAt: now,
+            payload: makePaidTurn("pturn:guest-cost:1", 1),
+          },
+        ],
+      });
+
+      const liveStream = yield* guestShares.stream(session);
+      const fiber = yield* Effect.forkChild(Stream.runCollect(Stream.take(liveStream, 3)));
+      yield* Effect.yieldNow;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:guest-cost:turn-2"),
+            type: "provider-turn.updated",
+            threadId,
+            occurredAt: now,
+            payload: makePaidTurn("pturn:guest-cost:2", 2),
+          },
+        ],
+      });
+
+      const events = Array.from(yield* Fiber.join(fiber));
+      const opening = events[1];
+      if (opening?.type !== "thread" || opening.item.kind !== "snapshot") {
+        return assert.fail("Expected guest snapshot.");
+      }
+      for (const turn of opening.item.projection.providerTurns) {
+        assert.isUndefined(turn.paymentReceipts);
+        assert.isUndefined(turn.turnTokenUsage?.cost);
+      }
+
+      const live = events[2];
+      if (
+        live?.type !== "thread" ||
+        live.item.kind !== "event" ||
+        live.item.event.type !== "provider-turn.updated"
+      ) {
+        return assert.fail("Expected live provider-turn.updated event.");
+      }
+      assert.isUndefined(live.item.event.payload.paymentReceipts);
+      assert.isUndefined(live.item.event.payload.turnTokenUsage?.cost);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );

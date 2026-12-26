@@ -100,7 +100,15 @@ import {
   citeSelection,
   openQuoteAssistantMessageSheet,
 } from "./AssistantCitationSheet.tsx";
+import { resolveV2ItemSupport } from "@t3tools/client-runtime/state/item-support";
+import {
+  formatTurnSpendCost,
+  summarizeTurnSpend,
+  turnSpendCopy,
+} from "@t3tools/client-runtime/turn-spend";
+import { formatCostUsd } from "@t3tools/shared/usageFormat";
 import { ForkButton } from "./ForkButton.tsx";
+import { showAlert } from "../../ui/uikit.ts";
 import { GuestBubbleTint, GuestMessageName } from "./guestMessageStyle.tsx";
 import { MessageMarkdown, useThreadLinkPress } from "./MessageMarkdown.tsx";
 import { useLinkedThreadReach } from "./ThreadAgentsScreen.tsx";
@@ -1042,12 +1050,101 @@ const AssistantMessage = memo(function AssistantMessage(props: {
           {message.projectedItem ? (
             <ForkButton threadRef={threadRef} projectedItem={message.projectedItem} />
           ) : null}
+          {message.projectedItem ? (
+            <AssistantSpend threadRef={threadRef} projectedItem={message.projectedItem} />
+          ) : null}
           <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
             {formatMessageTime(message.updatedAt)}
           </Text>
         </View>
       ) : null}
     </View>
+  );
+});
+
+const RECEIPT_BUTTON_LAYOUT = {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 4,
+  height: 30,
+  paddingLeft: 4,
+  paddingRight: 4,
+} as const;
+
+const AssistantSpend = memo(function AssistantSpend(props: {
+  readonly threadRef: ScopedThreadRef;
+  readonly projectedItem: OrchestrationV2ProjectedTurnItem;
+}) {
+  const { projectedItem, threadRef } = props;
+  const theme = useTheme();
+  const m = useMessages();
+  const sourceRef = useMemo(
+    () =>
+      projectedItem.sourceThreadId === threadRef.threadId
+        ? threadRef
+        : { environmentId: threadRef.environmentId, threadId: projectedItem.sourceThreadId },
+    [threadRef, projectedItem.sourceThreadId],
+  );
+  const providerTurns = useAtomValue(
+    environmentThreadDetails.quietThreadAtom(sourceRef),
+    (scoped) =>
+      scoped?.projection
+        ? resolveV2ItemSupport(scoped.projection, projectedItem.sourceItemId).providerTurns
+        : null,
+  );
+  const spend = useMemo(
+    () => (providerTurns ? summarizeTurnSpend(providerTurns) : null),
+    [providerTurns],
+  );
+  if (spend === null || (spend.cost === null && spend.receipts.length === 0)) return null;
+
+  const openReceiptDetails = () => {
+    const firstReceipt = spend.receipts[0];
+    if (!firstReceipt) return;
+    const summary = spend.receipts
+      .map((receipt) => {
+        const label = receipt.services.length > 0 ? receipt.services.join(", ") : "Mercator";
+        return `${label}: ${formatCostUsd(receipt.usd)}`;
+      })
+      .join("\n");
+    const urls: Array<string> = [firstReceipt.url];
+    const actions: Array<{ readonly title: string; readonly style?: "default" | "cancel" }> = [
+      { title: m(turnSpendCopy.viewReceipt) },
+    ];
+    const firstTx = firstReceipt.transactionUrls[0];
+    if (firstTx) {
+      urls.push(firstTx);
+      actions.push({ title: m(turnSpendCopy.viewTransaction) });
+    }
+    actions.push({ title: m(msg("Close")), style: "cancel" });
+    void showAlert(m(turnSpendCopy.receiptsLabel), summary, actions).then((index) => {
+      const targetUrl = urls[index];
+      if (targetUrl) void openUrl(targetUrl);
+    });
+  };
+
+  const formattedReceiptsTotal = formatCostUsd(spend.receiptsUsd);
+
+  return (
+    <>
+      {spend.cost !== null ? (
+        <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
+          {formatTurnSpendCost(spend.cost)}
+        </Text>
+      ) : null}
+      {spend.receipts.length > 0 ? (
+        <Pressable
+          onPress={openReceiptDetails}
+          accessibilityTitle={`${m(turnSpendCopy.receiptsLabel)}, ${formattedReceiptsTotal}`}
+          layout={RECEIPT_BUTTON_LAYOUT}
+        >
+          <Icon name="doc.text" size={12} color={theme.iconSubtle} />
+          <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
+            {formattedReceiptsTotal}
+          </Text>
+        </Pressable>
+      ) : null}
+    </>
   );
 });
 

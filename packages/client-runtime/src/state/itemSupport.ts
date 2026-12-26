@@ -12,6 +12,7 @@ export interface V2ItemSupport {
   readonly providerSession: Projection["providerSessions"][number] | null;
   readonly providerThread: Projection["providerThreads"][number] | null;
   readonly providerTurn: Projection["providerTurns"][number] | null;
+  readonly providerTurns: ReadonlyArray<Projection["providerTurns"][number]>;
   readonly runtimeRequest: Projection["runtimeRequests"][number] | null;
   readonly checkpoint: Projection["checkpoints"][number] | null;
   readonly subagent: Projection["subagents"][number] | null;
@@ -27,6 +28,7 @@ export const EMPTY_V2_ITEM_SUPPORT: V2ItemSupport = Object.freeze({
   providerSession: null,
   providerThread: null,
   providerTurn: null,
+  providerTurns: Object.freeze([]),
   runtimeRequest: null,
   checkpoint: null,
   subagent: null,
@@ -69,6 +71,17 @@ export function resolveV2ItemSupport(projection: Projection, itemId: TurnItemId)
       ? null
       : (projection.providerTurns.find((candidate) => candidate.id === item.providerTurnId) ??
         null);
+  const attemptIds = attempts.length === 0 ? null : new Set(attempts.map((attempt) => attempt.id));
+  const runProviderTurns =
+    attemptIds === null
+      ? EMPTY_V2_ITEM_SUPPORT.providerTurns
+      : projection.providerTurns.filter(
+          (candidate) => candidate.runAttemptId !== null && attemptIds.has(candidate.runAttemptId),
+        );
+  const providerTurns =
+    providerTurn === null || runProviderTurns.some((candidate) => candidate.id === providerTurn.id)
+      ? runProviderTurns
+      : [...runProviderTurns, providerTurn];
   const requestId =
     item.type === "approval_request" || item.type === "user_input_request"
       ? item.requestId
@@ -105,6 +118,7 @@ export function resolveV2ItemSupport(projection: Projection, itemId: TurnItemId)
     providerSession,
     providerThread,
     providerTurn,
+    providerTurns,
     runtimeRequest,
     checkpoint,
     subagent,
@@ -126,6 +140,7 @@ export function v2ItemSupportEqual(left: V2ItemSupport, right: V2ItemSupport): b
     left.providerSession === right.providerSession &&
     left.providerThread === right.providerThread &&
     left.providerTurn === right.providerTurn &&
+    sameEntities(left.providerTurns, right.providerTurns) &&
     left.runtimeRequest === right.runtimeRequest &&
     left.checkpoint === right.checkpoint &&
     left.subagent === right.subagent &&

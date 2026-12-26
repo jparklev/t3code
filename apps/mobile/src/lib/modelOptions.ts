@@ -48,6 +48,7 @@ export type ModelOption = {
   readonly isDefault: boolean;
   readonly isLegacy: boolean;
   readonly notice?: string;
+  readonly pricing?: T3ServerConfig["providers"][number]["models"][number]["pricing"];
   readonly isUnavailable?: boolean;
   readonly isRetired?: boolean;
   readonly isHidden?: boolean;
@@ -499,6 +500,7 @@ function computeModelOptions(
         isDefault: model.isDefault === true,
         isLegacy: model.isLegacy === true,
         ...(model.notice ? { notice: model.notice } : {}),
+        ...(model.pricing ? { pricing: model.pricing } : {}),
         ...(updateRequired ? { providerUpdateRequired: updateRequired } : {}),
         ...(provider.subProviders?.length ? { providerSubProviders: provider.subProviders } : {}),
         capabilities: model.capabilities,
@@ -561,6 +563,7 @@ function computeModelOptions(
         isDefault: false,
         isLegacy: model?.isLegacy === true,
         ...(model?.notice ? { notice: model.notice } : {}),
+        ...(model?.pricing ? { pricing: model.pricing } : {}),
         isRetired: !model && provider?.installed === true && provider.models.length > 0,
         ...(isModelSelectionUnavailable(config, fallbackModelSelection, projectId) ||
         (provider !== undefined && !isProviderEnabledForProject(config, provider, projectId)) ||

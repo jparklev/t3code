@@ -4138,10 +4138,38 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 node_id = excluded.node_id,
                 run_attempt_id = excluded.run_attempt_id,
                 ordinal = excluded.ordinal,
-                status = excluded.status,
+                status = CASE
+                  WHEN orchestration_v2_projection_provider_turns.completed_at IS NOT NULL
+                    AND excluded.completed_at IS NULL
+                  THEN orchestration_v2_projection_provider_turns.status
+                  ELSE excluded.status
+                END,
                 started_at = excluded.started_at,
-                completed_at = excluded.completed_at,
-                payload_json = excluded.payload_json
+                completed_at = COALESCE(
+                  excluded.completed_at,
+                  orchestration_v2_projection_provider_turns.completed_at
+                ),
+                payload_json = CASE
+                  WHEN orchestration_v2_projection_provider_turns.completed_at IS NOT NULL
+                    AND excluded.completed_at IS NULL
+                  THEN CASE
+                    WHEN json_type(excluded.payload_json, '$.paymentReceipts') IS NOT NULL
+                    THEN json_set(
+                      orchestration_v2_projection_provider_turns.payload_json,
+                      '$.paymentReceipts',
+                      json(json_extract(excluded.payload_json, '$.paymentReceipts'))
+                    )
+                    ELSE orchestration_v2_projection_provider_turns.payload_json
+                  END
+                  WHEN json_type(orchestration_v2_projection_provider_turns.payload_json, '$.paymentReceipts') IS NULL
+                    OR json_type(excluded.payload_json, '$.paymentReceipts') IS NOT NULL
+                  THEN excluded.payload_json
+                  ELSE json_set(
+                    excluded.payload_json,
+                    '$.paymentReceipts',
+                    json(json_extract(orchestration_v2_projection_provider_turns.payload_json, '$.paymentReceipts'))
+                  )
+                END
             `);
               break;
             }
@@ -12548,6 +12576,58 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             WHERE message.thread_id = ${threadId}
             ORDER BY message.created_at ASC, message.message_id ASC
           `.pipe(Effect.flatMap(decodeRows(decodeMessagePayload, threadId)));
+            const runIds = [
+              ...new Set(
+                rows.flatMap(({ sourceThreadId, item }) =>
+                  sourceThreadId === threadId && item.runId !== null ? [item.runId] : [],
+                ),
+              ),
+            ];
+            const rawProviderTurns =
+              runIds.length === 0
+                ? []
+                : yield* sql<PayloadRow>`
+            SELECT turn.payload_json
+            FROM json_each(${encodeIdList(runIds)}) AS wanted
+            CROSS JOIN orchestration_v2_projection_runs AS run
+              ON run.run_id = wanted.value
+            CROSS JOIN orchestration_v2_projection_run_attempts AS attempt
+              ON attempt.run_id = run.run_id
+            CROSS JOIN orchestration_v2_projection_provider_turns AS turn
+              ON turn.run_attempt_id = attempt.attempt_id
+            WHERE run.thread_id = ${threadId}
+              AND run.status <> 'rolled_back'
+              AND attempt.thread_id = ${threadId}
+              AND turn.thread_id = ${threadId}
+              AND turn.completed_at IS NOT NULL
+              AND (
+                json_type(turn.payload_json, '$.turnTokenUsage.cost') IS NOT NULL
+                OR json_type(turn.payload_json, '$.paymentReceipts') IS NOT NULL
+              )
+            ORDER BY turn.ordinal ASC, turn.provider_turn_id ASC
+          `.pipe(Effect.flatMap(decodeRows(decodeProviderTurnPayload, threadId)));
+            // Older turns must not carry context-window tokenUsage into latestProviderTurnTokenUsage.
+            const providerTurns = rawProviderTurns.map(
+              ({ tokenUsage: _tokenUsage, ...turn }) => turn,
+            );
+            const attemptIds = [
+              ...new Set(
+                providerTurns.flatMap((turn) =>
+                  turn.runAttemptId === null ? [] : [turn.runAttemptId],
+                ),
+              ),
+            ];
+            const attempts =
+              attemptIds.length === 0
+                ? []
+                : yield* sql<PayloadRow>`
+            SELECT attempt.payload_json
+            FROM json_each(${encodeIdList(attemptIds)}) AS wanted
+            CROSS JOIN orchestration_v2_projection_run_attempts AS attempt
+              ON attempt.attempt_id = wanted.value
+            WHERE attempt.thread_id = ${threadId}
+            ORDER BY attempt.attempt_ordinal ASC, attempt.attempt_id ASC
+          `.pipe(Effect.flatMap(decodeRows(decodeRunAttemptPayload, threadId)));
             return {
               snapshotSequence,
               items: rows,
@@ -12557,6 +12637,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ...(isDeferredTurnWork ? { deferredTurn: true as const } : {}),
               ...(subagents.length === 0 ? {} : { subagents }),
               ...(messages.length === 0 ? {} : { messages }),
+              ...(attempts.length === 0 ? {} : { attempts }),
+              ...(providerTurns.length === 0 ? {} : { providerTurns }),
             };
           }),
         )

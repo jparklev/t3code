@@ -1,7 +1,9 @@
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { T, useGT } from "gt-react";
+import { formatModelPricing, turnSpendCopy } from "@t3tools/client-runtime/turn-spend";
+import { T, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 import { CheckIcon, StarIcon } from "lucide-react";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { getDisplayModelName } from "./providerIconUtils";
 import { ComboboxItem } from "../ui/combobox";
 import { Button } from "../ui/button";
@@ -34,11 +36,14 @@ export const ModelListRow = memo(function ModelListRow(props: {
   showNewBadge?: boolean;
   unavailable?: boolean;
   notice?: string | undefined;
+  pricing?: { readonly input: number; readonly output: number } | undefined;
   jumpLabel?: string | null;
   disabledReason?: string | null;
   onToggleFavorite: (instanceId: ProviderInstanceId, slug: string) => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
+  const locale = useFormattingLocale();
   const model = {
     slug: props.slug,
     name: props.name,
@@ -117,6 +122,17 @@ export const ModelListRow = memo(function ModelListRow(props: {
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
+        {props.pricing ? (
+          <SharedTooltipTrigger
+            render={
+              <span className="text-xs text-muted-foreground/75 tabular-nums">
+                {formatModelPricing(props.pricing, locale)}
+              </span>
+            }
+            label={m(turnSpendCopy.pricingPerMillion)}
+            align="center"
+          />
+        ) : null}
         <SharedTooltipTrigger
           render={
             <Button
