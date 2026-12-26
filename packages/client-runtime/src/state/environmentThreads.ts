@@ -83,6 +83,7 @@ import {
   mergeOlderHistoryIntoProjection,
   mergeOlderMessagesIntoProjection,
   mergeOlderSubagentsIntoProjection,
+  mergeOlderTurnRecordsIntoProjection,
   mergeRestoredHistoryMessagesIntoProjection,
   nextEarlierHistoryContinuationBudget,
   oldestHistorySeam,
@@ -1562,26 +1563,30 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                             loading: keepPaging,
                           }
                         : { ...applyHistoryPageMeta(history, entry), loading: keepPaging };
-                  projection = mergeRestoredHistoryMessagesIntoProjection(
-                    mergeOlderMessagesIntoProjection(
-                      mergeOlderSubagentsIntoProjection(
-                        mergeOlderHistoryIntoProjection(
-                          projection,
-                          entry.items,
-                          workAnchorId === undefined
-                            ? undefined
-                            : {
-                                anchorId: workAnchorId,
-                                nextCursor: entry.nextCursor,
-                                ...(entry.deferredTurn === true ? { deferredTurn: true } : {}),
-                              },
-                          placed,
+                  projection = mergeOlderTurnRecordsIntoProjection(
+                    mergeRestoredHistoryMessagesIntoProjection(
+                      mergeOlderMessagesIntoProjection(
+                        mergeOlderSubagentsIntoProjection(
+                          mergeOlderHistoryIntoProjection(
+                            projection,
+                            entry.items,
+                            workAnchorId === undefined
+                              ? undefined
+                              : {
+                                  anchorId: workAnchorId,
+                                  nextCursor: entry.nextCursor,
+                                  ...(entry.deferredTurn === true ? { deferredTurn: true } : {}),
+                                },
+                            placed,
+                          ),
+                          entry.subagents,
                         ),
-                        entry.subagents,
+                        entry.messages,
                       ),
-                      entry.messages,
+                      entry.items,
                     ),
-                    entry.items,
+                    entry.attempts,
+                    entry.providerTurns,
                   );
                   pageCursor = entry.nextCursor ?? pageCursor;
                 }

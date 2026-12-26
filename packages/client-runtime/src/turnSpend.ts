@@ -1,0 +1,120 @@
+import type {
+  OrchestrationV2PaymentReceipt,
+  OrchestrationV2ProviderTurn,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
+import { formatCostUsd } from "@t3tools/shared/usageFormat";
+import { msg } from "gt-i18n";
+
+export interface TurnSpendCost {
+  readonly usd: number;
+  readonly source: "billed" | "estimated";
+}
+
+export interface TurnSpendSummary {
+  readonly cost: TurnSpendCost | null;
+  readonly receipts: ReadonlyArray<OrchestrationV2PaymentReceipt>;
+  readonly receiptsUsd: number;
+}
+
+export function summarizeTurnSpend(
+  turns: ReadonlyArray<Pick<OrchestrationV2ProviderTurn, "turnTokenUsage" | "paymentReceipts">>,
+): TurnSpendSummary {
+  let totalUsd = 0;
+  let costedTurns = 0;
+  let allBilled = true;
+  let unpricedUsageTurn = false;
+  const receiptsByUrl = new Map<string, OrchestrationV2PaymentReceipt>();
+
+  for (const turn of turns) {
+    const usage = turn.turnTokenUsage;
+    const cost = usage?.cost;
+    const hasModelUsage =
+      usage !== undefined &&
+      usage.localCommand !== true &&
+      ((usage.inputTokens ?? 0) > 0 ||
+        (usage.outputTokens ?? 0) > 0 ||
+        usage.usageStatus === "partial");
+    if (cost !== undefined && Number.isFinite(cost.usd) && cost.usd > 0) {
+      totalUsd += cost.usd;
+      costedTurns += 1;
+      if (cost.source !== "billed" || usage?.usageStatus === "partial") {
+        allBilled = false;
+      }
+    } else if (hasModelUsage) {
+      unpricedUsageTurn = true;
+    }
+    if (turn.paymentReceipts) {
+      for (const receipt of turn.paymentReceipts) {
+        receiptsByUrl.set(receipt.url, receipt);
+      }
+    }
+  }
+
+  const receipts = [...receiptsByUrl.values()];
+  let receiptsUsd = 0;
+  for (const receipt of receipts) {
+    receiptsUsd += receipt.usd;
+  }
+
+  return {
+    cost:
+      costedTurns > 0 && !unpricedUsageTurn
+        ? { usd: totalUsd, source: allBilled ? "billed" : "estimated" }
+        : null,
+    receipts,
+    receiptsUsd,
+  };
+}
+
+const rateFormatters = new Map<string, Intl.NumberFormat>();
+
+function rateFormatter(locale: string, minDigits: number, maxDigits: number): Intl.NumberFormat {
+  const key = `${locale}:${minDigits}:${maxDigits}`;
+  let formatter = rateFormatters.get(key);
+  if (formatter === undefined) {
+    formatter = new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: minDigits,
+      maximumFractionDigits: maxDigits,
+    });
+    rateFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+function formatRateUsd(value: number, locale?: string): string {
+  const resolvedLocale = locale === undefined || locale === "en" ? "en-US" : locale;
+  if (value === 0) return rateFormatter(resolvedLocale, 0, 0).format(0);
+  if (value > 0 && value < 0.0001) {
+    return `<${rateFormatter(resolvedLocale, 4, 4).format(0.0001)}`;
+  }
+  if (Number.isInteger(value)) {
+    return rateFormatter(resolvedLocale, 0, 0).format(value);
+  }
+  if (value < 1) {
+    return rateFormatter(resolvedLocale, 2, 4).format(value);
+  }
+  return rateFormatter(resolvedLocale, 2, 2).format(value);
+}
+
+export function formatModelPricing(
+  pricing: NonNullable<ServerProviderModel["pricing"]>,
+  locale?: string,
+): string {
+  return `${formatRateUsd(pricing.input, locale)} / ${formatRateUsd(pricing.output, locale)}`;
+}
+
+export function formatTurnSpendCost(cost: TurnSpendCost, locale?: string): string {
+  return `${cost.source === "estimated" ? "≈" : ""}${formatCostUsd(cost.usd, locale)}`;
+}
+
+export const turnSpendCopy = {
+  billedLabel: msg("Billed by provider"),
+  estimatedLabel: msg("Estimated from list price"),
+  pricingPerMillion: msg("USD per million tokens (input / output)"),
+  receiptsLabel: msg("Payment receipts"),
+  viewReceipt: msg("View Mercator receipt"),
+  viewTransaction: msg("View Tempo transaction"),
+} as const;

@@ -1,3 +1,4 @@
+import { formatModelPricing } from "@t3tools/client-runtime/turn-spend";
 import { useGT } from "gt-react-native";
 import type { ReactNode } from "react";
 import { Pressable, View } from "react-native";
@@ -34,7 +35,10 @@ export function ModelRowContent(
   const disabled =
     props.option.isUnavailable === true || (props.option.isHidden === true && !props.selected);
   const providerNameLabel = props.showProvider && badge?.showBadge ? badge.displayName : null;
-  const subtitle = [providerNameLabel, props.option.subtitle].filter(Boolean).join(" · ");
+  const pricingLabel = props.option.pricing ? formatModelPricing(props.option.pricing) : null;
+  const subtitle = [providerNameLabel, props.option.subtitle, pricingLabel]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <View
       style={props.minimumHeight === undefined ? undefined : { minHeight: props.minimumHeight }}
@@ -48,6 +52,7 @@ export function ModelRowContent(
           props.option.label,
           props.showProvider ? props.option.providerLabel : null,
           props.option.subtitle,
+          pricingLabel,
           props.option.notice,
         ]
           .filter(Boolean)

@@ -310,10 +310,28 @@ interface OpenCodeRelease {
   readonly deprecated?: boolean | undefined;
   /** Base input and output price, which a model size keeps when it is renamed. */
   readonly price?: string | undefined;
+  readonly pricing?: { readonly input: number; readonly output: number } | undefined;
 }
 
 export const openCodePrice = (cost: { readonly input: number; readonly output: number }) =>
   `${cost.input}/${cost.output}`;
+
+export function openCodeModelPricing(
+  cost: { readonly input: number; readonly output: number } | undefined,
+): { readonly input: number; readonly output: number } | undefined {
+  if (cost === undefined) return undefined;
+  const { input, output } = cost;
+  if (
+    !Number.isFinite(input) ||
+    !Number.isFinite(output) ||
+    input < 0 ||
+    output < 0 ||
+    (input === 0 && output === 0)
+  ) {
+    return undefined;
+  }
+  return { input, output };
+}
 
 /**
  * `claude-opus-5` and `claude-opus-5-5` are one release line; `gemini-4-carbon` is another.
@@ -392,12 +410,14 @@ function flattenOpenCodeModels(
 
       const subProvider = nonEmptyTrimmed(provider.name);
       const released = Date.parse(model.release_date);
+      const pricing = openCodeModelPricing(model.cost);
       entries.push({
         model: {
           slug: `${provider.id}/${model.id}`,
           name,
           ...(subProvider ? { subProvider } : {}),
           isCustom: false,
+          ...(pricing === undefined ? {} : { pricing }),
           capabilities: openCodeCapabilitiesForModel({
             providerID: provider.id,
             model,
@@ -558,6 +578,7 @@ const catalogFingerprint = (models: ReadonlyArray<OpenCode2Model>) =>
         model.released,
         model.deprecated,
         model.price,
+        model.pricing,
         model.isDefault,
       ]),
     )
@@ -939,6 +960,7 @@ export function openCode2ProviderModels(
             name: model.name,
             ...(subProvider ? { subProvider } : {}),
             isCustom: false,
+            ...(model.pricing === undefined ? {} : { pricing: model.pricing }),
             ...(model === defaultModel ? { isDefault: true } : {}),
             capabilities: openCode2ModelCapabilities(model),
           },

@@ -10,16 +10,32 @@ export function withPreviousProviderTurnUsage(
   turns: ReadonlyArray<OrchestrationV2ProviderTurn>,
   next: OrchestrationV2ProviderTurn,
 ): OrchestrationV2ProviderTurn {
-  if (next.tokenUsage !== undefined) return next;
+  const previous =
+    next.tokenUsage === undefined || next.paymentReceipts === undefined || next.completedAt === null
+      ? turns.find((turn) => turn.id === next.id)
+      : undefined;
+  // A receipt update read before Stop must not reopen an ended turn.
+  if (previous !== undefined && previous.completedAt !== null && next.completedAt === null) {
+    return next.paymentReceipts === undefined
+      ? previous
+      : { ...previous, paymentReceipts: next.paymentReceipts };
+  }
+  const paymentReceipts = next.paymentReceipts ?? previous?.paymentReceipts;
   // OpenCode's final step report omits the context size if the session compacted after that step.
-  if (
-    next.nativeTurnRef?.driver === "opencode" &&
-    next.completedAt !== null &&
-    next.turnTokenUsage !== undefined
-  )
-    return next;
-  const tokenUsage = turns.find((turn) => turn.id === next.id)?.tokenUsage;
-  return tokenUsage === undefined ? next : { ...next, tokenUsage };
+  const keepTokenUsage =
+    next.tokenUsage === undefined &&
+    !(
+      next.nativeTurnRef?.driver === "opencode" &&
+      next.completedAt !== null &&
+      next.turnTokenUsage !== undefined
+    );
+  const tokenUsage = keepTokenUsage ? previous?.tokenUsage : next.tokenUsage;
+  if (tokenUsage === next.tokenUsage && paymentReceipts === next.paymentReceipts) return next;
+  return {
+    ...next,
+    ...(tokenUsage === undefined ? {} : { tokenUsage }),
+    ...(paymentReceipts === undefined ? {} : { paymentReceipts }),
+  };
 }
 
 type TimelineRun = Pick<OrchestrationV2Run, "id" | "status"> & {

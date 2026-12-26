@@ -15545,4 +15545,310 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.deepStrictEqual(yield* countFts, [0, 0]);
       }),
   );
+
+  it.effect(
+    "preserves paymentReceipts across later provider-turn updates and includes turn spend in history pages",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:payment-receipts-and-history");
+        const createdAt = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+        const receipt = {
+          url: "https://mercator.sh/jobs/shared/a35c9d692fa454785b67420a127c0d4315fa50afba1308d6c0d9b3240aa2bc5f",
+          usd: 0.00188,
+          services: ["orth-scrapecreators"],
+          transactionUrls: [
+            "https://explore.tempo.xyz/tx/0x90dcdf4a5f75a8faf9299d71911e285e49ab840af59dae3cbc35bdb29fe1faa9",
+          ],
+        };
+
+        yield* store.apply(threadCreatedEvent("event:pay:create", makeThread(threadId, createdAt)));
+
+        const seedTurn = (input: {
+          readonly suffix: string;
+          readonly ordinal: number;
+          readonly rolledBack?: boolean;
+          readonly withReceipt?: boolean;
+          readonly withCost?: boolean;
+        }) =>
+          Effect.gen(function* () {
+            const at = DateTime.makeUnsafe(`2026-12-26T00:0${input.ordinal}:00.000Z`);
+            const runId = RunId.make(`run:pay:${input.suffix}`);
+            const attemptId = RunAttemptId.make(`attempt:pay:${input.suffix}`);
+            const nodeId = NodeId.make(`node:pay:${input.suffix}`);
+            const providerThreadId = ProviderThreadId.make(`pthread:pay:${input.suffix}`);
+            const providerTurnId = ProviderTurnId.make(`pturn:pay:${input.suffix}`);
+            const messageId = MessageId.make(`msg:pay:${input.suffix}`);
+
+            yield* store.apply({
+              id: EventId.make(`event:pay:run:${input.suffix}`),
+              type: "run.created",
+              threadId,
+              runId,
+              occurredAt: at,
+              payload: makeRun(threadId, runId, at, {
+                ordinal: input.ordinal,
+                status: input.rolledBack ? "rolled_back" : "completed",
+              }),
+            });
+            yield* store.apply({
+              id: EventId.make(`event:pay:attempt:${input.suffix}`),
+              type: "run-attempt.created",
+              threadId,
+              runId,
+              nodeId,
+              occurredAt: at,
+              payload: {
+                id: attemptId,
+                runId,
+                attemptOrdinal: 1,
+                rootNodeId: nodeId,
+                providerInstanceId: ProviderInstanceId.make("pi"),
+                providerThreadId,
+                providerTurnId,
+                reason: "initial",
+                status: "completed",
+                startedAt: at,
+                completedAt: at,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make(`event:pay:turn:${input.suffix}`),
+              type: "provider-turn.updated",
+              threadId,
+              runId,
+              nodeId,
+              occurredAt: at,
+              payload: {
+                id: providerTurnId,
+                providerThreadId,
+                nodeId,
+                runAttemptId: attemptId,
+                nativeTurnRef: null,
+                ordinal: input.ordinal,
+                status: "running",
+                startedAt: at,
+                completedAt: null,
+                ...(input.withReceipt ? { paymentReceipts: [receipt] } : {}),
+              },
+            });
+            // Subsequent adapter update WITH tokenUsage (takes fast path without SELECT) and WITHOUT paymentReceipts.
+            yield* store.apply({
+              id: EventId.make(`event:pay:turn-end:${input.suffix}`),
+              type: "provider-turn.updated",
+              threadId,
+              runId,
+              nodeId,
+              occurredAt: at,
+              payload: {
+                id: providerTurnId,
+                providerThreadId,
+                nodeId,
+                runAttemptId: attemptId,
+                nativeTurnRef: null,
+                ordinal: input.ordinal,
+                status: "completed",
+                startedAt: at,
+                completedAt: at,
+                tokenUsage: { usedTokens: 500, updatedAt: DateTime.formatIso(at) },
+                ...(input.withCost
+                  ? {
+                      turnTokenUsage: {
+                        usageScope: "main_agent" as const,
+                        usageStatus: "complete" as const,
+                        inputTokens: 400,
+                        outputTokens: 100,
+                        hasSubagents: false,
+                        cost: { usd: 0.0031, source: "billed" as const },
+                      },
+                    }
+                  : {}),
+              },
+            });
+            const userMessageId = MessageId.make(`umsg:pay:${input.suffix}`);
+            yield* store.apply({
+              id: EventId.make(`event:pay:umsg:${input.suffix}`),
+              type: "message.updated",
+              threadId,
+              runId,
+              nodeId,
+              occurredAt: at,
+              payload: makeMessage(threadId, userMessageId, at, {
+                role: "user",
+                text: `Prompt ${input.suffix}`,
+                runId,
+                nodeId,
+              }),
+            });
+            yield* store.apply({
+              id: EventId.make(`event:pay:uitem:${input.suffix}`),
+              type: "turn-item.updated",
+              threadId,
+              runId,
+              nodeId,
+              occurredAt: at,
+              payload: {
+                id: TurnItemId.make(`uitem:pay:${input.suffix}`),
+                threadId,
+                runId,
+                nodeId,
+                providerThreadId,
+                providerTurnId,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: input.ordinal * 2 - 1,
+                type: "user_message",
+                status: "completed",
+                title: null,
+                createdBy: "user",
+                creationSource: "web",
+                messageId: userMessageId,
+                inputIntent: "turn_start",
+                text: `Prompt ${input.suffix}`,
+                attachments: [],
+                startedAt: at,
+                completedAt: at,
+                updatedAt: at,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make(`event:pay:msg:${input.suffix}`),
+              type: "message.updated",
+              threadId,
+              runId,
+              nodeId,
+              occurredAt: at,
+              payload: makeMessage(threadId, messageId, at, {
+                role: "assistant",
+                text: `Reply ${input.suffix}`,
+                runId,
+                nodeId,
+              }),
+            });
+            yield* store.apply({
+              id: EventId.make(`event:pay:item:${input.suffix}`),
+              type: "turn-item.updated",
+              threadId,
+              runId,
+              nodeId,
+              occurredAt: at,
+              payload: {
+                id: TurnItemId.make(`item:pay:${input.suffix}`),
+                threadId,
+                runId,
+                nodeId,
+                providerThreadId,
+                providerTurnId,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: input.ordinal * 2,
+                type: "assistant_message",
+                status: "completed",
+                title: null,
+                messageId,
+                text: `Reply ${input.suffix}`,
+                streaming: false,
+                startedAt: at,
+                completedAt: at,
+                updatedAt: at,
+              },
+            });
+          });
+
+        yield* seedTurn({ suffix: "paid", ordinal: 1, withReceipt: true, withCost: true });
+        yield* seedTurn({
+          suffix: "rolled",
+          ordinal: 2,
+          rolledBack: true,
+          withReceipt: true,
+          withCost: true,
+        });
+        yield* seedTurn({ suffix: "plain", ordinal: 3 });
+
+        // Also verify a subsequent update WITHOUT tokenUsage still preserves paymentReceipts.
+        const paidAt = DateTime.makeUnsafe("2026-12-26T00:01:00.000Z");
+        yield* store.apply({
+          id: EventId.make("event:pay:turn-end-no-usage:paid"),
+          type: "provider-turn.updated",
+          threadId,
+          runId: RunId.make("run:pay:paid"),
+          nodeId: NodeId.make("node:pay:paid"),
+          occurredAt: paidAt,
+          payload: {
+            id: ProviderTurnId.make("pturn:pay:paid"),
+            providerThreadId: ProviderThreadId.make("pthread:pay:paid"),
+            nodeId: NodeId.make("node:pay:paid"),
+            runAttemptId: RunAttemptId.make("attempt:pay:paid"),
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "completed",
+            startedAt: paidAt,
+            completedAt: paidAt,
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              inputTokens: 400,
+              outputTokens: 100,
+              hasSubagents: false,
+              cost: { usd: 0.0031, source: "billed" },
+            },
+          },
+        });
+
+        // A stale running receipt update arriving after Stop/completion must not reopen the turn.
+        const secondReceipt = {
+          url: "https://mercator.sh/jobs/shared/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          usd: 0.00012,
+          services: ["openrouter"],
+          transactionUrls: [],
+        };
+        yield* store.apply({
+          id: EventId.make("event:pay:stale-running-receipt:paid"),
+          type: "provider-turn.updated",
+          threadId,
+          runId: RunId.make("run:pay:paid"),
+          nodeId: NodeId.make("node:pay:paid"),
+          occurredAt: paidAt,
+          payload: {
+            id: ProviderTurnId.make("pturn:pay:paid"),
+            providerThreadId: ProviderThreadId.make("pthread:pay:paid"),
+            nodeId: NodeId.make("node:pay:paid"),
+            runAttemptId: RunAttemptId.make("attempt:pay:paid"),
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running",
+            startedAt: paidAt,
+            completedAt: null,
+            paymentReceipts: [receipt, secondReceipt],
+          },
+        });
+
+        const stored = yield* store.getThreadRecords(threadId, ["providerTurns"]);
+        const paidTurn = stored.providerTurns.find(
+          (turn) => turn.id === ProviderTurnId.make("pturn:pay:paid"),
+        );
+        assert.strictEqual(paidTurn?.status, "completed");
+        assert.isNotNull(paidTurn?.completedAt);
+        assert.deepStrictEqual(paidTurn?.paymentReceipts, [receipt, secondReceipt]);
+
+        const snapshot = yield* store.getThreadSnapshot(threadId);
+        const bounded = buildBoundedThreadProjection({
+          projection: snapshot.projection,
+          snapshotSequence: snapshot.snapshotSequence,
+          policy: { ...THREAD_HISTORY_PAGE_POLICY, maxTurnItems: 2, maxUserTurns: 1 },
+        });
+        assert.isTrue(bounded.hasMoreHistory);
+        const page = yield* store.getThreadHistoryPage(threadId, bounded.historyCursor!);
+        assert.strictEqual(page.providerTurns?.length, 1);
+        assert.strictEqual(page.providerTurns?.[0]?.id, ProviderTurnId.make("pturn:pay:paid"));
+        assert.isUndefined(page.providerTurns?.[0]?.tokenUsage);
+        assert.deepStrictEqual(page.providerTurns?.[0]?.paymentReceipts, [receipt, secondReceipt]);
+        assert.deepStrictEqual(page.providerTurns?.[0]?.turnTokenUsage?.cost, {
+          usd: 0.0031,
+          source: "billed",
+        });
+        assert.strictEqual(page.attempts?.length, 1);
+        assert.strictEqual(page.attempts?.[0]?.id, RunAttemptId.make("attempt:pay:paid"));
+      }),
+  );
 });

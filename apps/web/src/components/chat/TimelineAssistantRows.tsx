@@ -14,11 +14,25 @@ import {
   agentGitDirectories,
   agentWorkingDirectories,
 } from "@t3tools/client-runtime/workspace-basename-lookup";
+import { formatCostUsd, formatTokens } from "@t3tools/shared/usageFormat";
+import {
+  formatTurnSpendCost,
+  summarizeTurnSpend,
+  turnSpendCopy,
+} from "@t3tools/client-runtime/turn-spend";
 import { T, useGT, useMessages } from "gt-react";
 import { use, useState } from "react";
 import { type ChatMessage } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
-import { GitForkIcon, LayoutGridIcon, ReplyIcon } from "lucide-react";
+import {
+  ExternalLinkIcon,
+  GitForkIcon,
+  LayoutGridIcon,
+  ReceiptTextIcon,
+  ReplyIcon,
+} from "lucide-react";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
 import { responseContextRecord } from "~/lib/composerContextRecords";
 import { Button } from "../ui/button";
@@ -313,6 +327,9 @@ function AssistantMessageMeta({
           windowsDrivePaths={ctx.windowsDrivePaths}
         />
       )}
+      {!message.streaming && projectedItem ? (
+        <AssistantSpend projectedItem={projectedItem} />
+      ) : null}
       {!message.streaming && (
         <SharedTooltipTrigger
           render={<p className="text-muted-foreground text-xs tabular-nums" />}
@@ -322,6 +339,144 @@ function AssistantMessageMeta({
         </SharedTooltipTrigger>
       )}
     </div>
+  );
+}
+
+function AssistantSpend({
+  projectedItem,
+}: {
+  readonly projectedItem: NonNullable<Extract<TimelineRow, { kind: "message" }>["projectedItem"]>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const gt = useGT();
+  const m = useMessages();
+  const locale = useFormattingLocale();
+  const support = useV2ItemSupport({
+    environmentId: ctx.activeThreadEnvironmentId,
+    sourceThreadId: projectedItem.sourceThreadId,
+    sourceItemId: projectedItem.sourceItemId,
+  });
+  const spend = summarizeTurnSpend(support.providerTurns);
+  if (spend.cost === null && spend.receipts.length === 0) return null;
+
+  let inputTokens = 0;
+  let cachedInputTokens = 0;
+  let outputTokens = 0;
+  const models = new Set<string>();
+  for (const turn of support.providerTurns) {
+    if (turn.model) models.add(turn.model);
+    const usage = turn.turnTokenUsage;
+    if (!usage) continue;
+    inputTokens += usage.inputTokens ?? 0;
+    cachedInputTokens += usage.cachedInputTokens ?? 0;
+    outputTokens += usage.outputTokens ?? 0;
+  }
+  const hasTokens = inputTokens > 0 || outputTokens > 0;
+  const cacheShare =
+    inputTokens > 0 && cachedInputTokens > 0
+      ? Math.round((cachedInputTokens / inputTokens) * 100)
+      : null;
+
+  return (
+    <>
+      {spend.cost !== null ? (
+        <SharedTooltipTrigger
+          render={
+            <span className="text-muted-foreground text-xs tabular-nums">
+              {formatTurnSpendCost(spend.cost, locale)}
+            </span>
+          }
+          label={
+            <div className="flex flex-col gap-0.5 text-xs">
+              <span>
+                {m(
+                  spend.cost.source === "billed"
+                    ? turnSpendCopy.billedLabel
+                    : turnSpendCopy.estimatedLabel,
+                )}
+              </span>
+              {models.size > 0 ? (
+                <span className="text-muted-foreground">{[...models].join(", ")}</span>
+              ) : null}
+              {hasTokens ? (
+                <span className="text-muted-foreground tabular-nums">
+                  {cacheShare !== null
+                    ? gt`${{ input: formatTokens(inputTokens, locale) }} in (${{ cached: cacheShare }}% cached) · ${{ output: formatTokens(outputTokens, locale) }} out`
+                    : gt`${{ input: formatTokens(inputTokens, locale) }} in · ${{ output: formatTokens(outputTokens, locale) }} out`}
+                </span>
+              ) : null}
+            </div>
+          }
+        />
+      ) : null}
+      {spend.receipts.length > 0 ? (
+        <Popover>
+          <PopoverTrigger
+            render={
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost-muted"
+                aria-label={`${m(turnSpendCopy.receiptsLabel)}, ${formatCostUsd(spend.receiptsUsd, locale)}`}
+              />
+            }
+          >
+            <ReceiptTextIcon className="size-3" />
+            <span className="tabular-nums">{formatCostUsd(spend.receiptsUsd, locale)}</span>
+          </PopoverTrigger>
+          <PopoverPopup align="start" side="top" className="w-72">
+            <div className="flex flex-col gap-2 text-xs">
+              <div className="font-medium text-foreground">{m(turnSpendCopy.receiptsLabel)}</div>
+              {spend.receipts.map((receipt) => (
+                <div
+                  key={receipt.url}
+                  className="flex flex-col gap-1 border-t border-border/60 pt-2 first:border-t-0 first:pt-0"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-foreground">
+                      {receipt.services.length > 0
+                        ? receipt.services.join(", ")
+                        : // oxlint-disable-next-line t3code/no-untranslated-copy -- product name
+                          "Mercator"}
+                    </span>
+                    <span className="shrink-0 text-muted-foreground tabular-nums">
+                      {formatCostUsd(receipt.usd, locale)}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={receipt.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                    >
+                      <span>{m(turnSpendCopy.viewReceipt)}</span>
+                      <ExternalLinkIcon className="size-3" />
+                    </a>
+                    {receipt.transactionUrls.map((txUrl, index) => (
+                      <a
+                        key={txUrl}
+                        href={txUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                      >
+                        <span>
+                          {receipt.transactionUrls.length > 1
+                            ? gt`Tempo tx #${{ index: index + 1 }}`
+                            : m(turnSpendCopy.viewTransaction)}
+                        </span>
+                        <ExternalLinkIcon className="size-3" />
+                      </a>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </PopoverPopup>
+        </Popover>
+      ) : null}
+    </>
   );
 }
 

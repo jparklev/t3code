@@ -344,6 +344,8 @@ interface ActivePiTurn {
     cacheRead: number;
     cacheWrite: number;
     output: number;
+    billedUsd: number;
+    unbilled: boolean;
   };
   usedSubagents: boolean;
   settleProbeGeneration: number;
@@ -998,10 +1000,29 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         };
       };
 
-      const addMessageUsage = (turn: ActivePiTurn, usage: unknown) => {
+      const addMessageUsage = (
+        turn: ActivePiTurn,
+        usage: unknown,
+        stopReason: string | undefined,
+      ) => {
         const input = nonNegativeInteger(usage, "input");
         const output = nonNegativeInteger(usage, "output");
         turn.usage.messages += 1;
+        const zeroTokenError = stopReason === "error" && (input ?? 0) === 0 && (output ?? 0) === 0;
+        if (!zeroTokenError) {
+          const cost = recordField(usage, "cost");
+          const total = recordField(cost, "total");
+          if (
+            recordField(cost, "totalFromProvider") === true &&
+            typeof total === "number" &&
+            Number.isFinite(total) &&
+            total >= 0
+          ) {
+            turn.usage.billedUsd += total;
+          } else {
+            turn.usage.unbilled = true;
+          }
+        }
         if (input === undefined || output === undefined) return;
         turn.usage.counted += 1;
         turn.usage.input += input;
@@ -1031,6 +1052,9 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           cacheCreationTokens: usage.cacheWrite,
           outputTokens: usage.output,
           hasSubagents: turn.usedSubagents,
+          ...(usage.unbilled || usage.billedUsd <= 0
+            ? {}
+            : { cost: { usd: usage.billedUsd, source: "billed" as const } }),
         };
       };
 
@@ -2724,7 +2748,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                 class: "provider_error",
               });
             }
-            addMessageUsage(turn, recordField(message, "usage"));
+            addMessageUsage(turn, recordField(message, "usage"), stopReason);
             // Some providers stream zero usage and report it only on the finished message, whose
             // totalTokens is the context Pi compares to its compaction point.
             yield* reportLiveUsage(turn, recordField(message, "usage"));
@@ -4415,7 +4439,16 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,
               lastMessageUsage: undefined,
-              usage: { messages: 0, counted: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+              usage: {
+                messages: 0,
+                counted: 0,
+                input: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                output: 0,
+                billedUsd: 0,
+                unbilled: false,
+              },
               usedSubagents: false,
               settleProbeGeneration: 0,
               settleWhenIdle: false,
