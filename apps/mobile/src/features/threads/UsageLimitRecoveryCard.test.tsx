@@ -3,6 +3,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
+  OPENROUTER_CREDITS_CODE,
 } from "@t3tools/shared/usageLimits";
 import type { ReactNode } from "react";
 import { act } from "react";
@@ -57,32 +58,49 @@ function failedThread(
 describe("UsageLimitRecoveryCard", () => {
   // Older servers report ChatGPT sharing limits as provider errors and may store a reset.
   it.each([
-    [CHATGPT_USAGE_LIMIT_CODE, "usage_limit", null, ["Manage usage"]],
-    [CHATGPT_WORKSPACE_USAGE_LIMIT_CODE, "usage_limit", null, ["Copy request for admin"]],
+    [
+      CHATGPT_USAGE_LIMIT_CODE,
+      "usage_limit",
+      null,
+      "ChatGPT usage limit reached",
+      ["Manage usage"],
+    ],
+    [
+      CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
+      "usage_limit",
+      null,
+      "ChatGPT usage limit reached",
+      ["Copy request for admin"],
+    ],
     [
       CHATGPT_USAGE_LIMIT_CODE,
       "usage_limit",
       new Date(DAY_MS).toISOString(),
+      "ChatGPT usage limit reached",
       ["Manage usage", "Resume at reset", "Snooze until reset"],
     ],
-  ])("shows one ChatGPT notice for %s (%s, reset %s)", (code, errorClass, resetAt, actions) => {
-    using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
-    vi.useFakeTimers({ now: 0 });
-    const container = document.createElement("div");
-    const root = createRoot(container);
-    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
-    act(() =>
-      root.render(
-        <UsageLimitRecoveryCard
-          thread={failedThread(resetAt, code, errorClass)}
-          environmentId={"env-1" as EnvironmentId}
-        />,
-      ),
-    );
-    expect(container.textContent).toContain("ChatGPT usage limit reached");
-    expect(container.textContent).not.toContain("did not report a reset time");
-    expect([...container.querySelectorAll("button")].map((button) => button.textContent)).toEqual(
-      actions,
-    );
-  });
+    [OPENROUTER_CREDITS_CODE, "usage_limit", null, "OpenRouter is out of credits", ["Add credits"]],
+  ])(
+    "shows one named notice for %s (%s, reset %s)",
+    (code, errorClass, resetAt, heading, actions) => {
+      using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
+      vi.useFakeTimers({ now: 0 });
+      const container = document.createElement("div");
+      const root = createRoot(container);
+      using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+      act(() =>
+        root.render(
+          <UsageLimitRecoveryCard
+            thread={failedThread(resetAt, code, errorClass)}
+            environmentId={"env-1" as EnvironmentId}
+          />,
+        ),
+      );
+      expect(container.textContent).toContain(heading);
+      expect(container.textContent).not.toContain("did not report a reset time");
+      expect([...container.querySelectorAll("button")].map((button) => button.textContent)).toEqual(
+        actions,
+      );
+    },
+  );
 });

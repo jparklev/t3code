@@ -1,6 +1,11 @@
 import type { BackgroundScope } from "@t3tools/contracts/background";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type {
+  ProviderDriverKind,
+  ProviderInstanceEnvironmentVariableName,
+  ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
 import type { ServerSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -64,6 +69,13 @@ export class ProviderHost extends Context.Service<
       namespace: string,
       bindingId: string,
     ) => Effect.Effect<ProviderCredentials>;
+    /** Sets or removes one sensitive environment variable on a provider instance. */
+    readonly setInstanceVariable: (
+      instanceId: ProviderInstanceId,
+      driver: ProviderDriverKind,
+      name: ProviderInstanceEnvironmentVariableName,
+      value: string | null,
+    ) => Effect.Effect<void, ServerSettingsError>;
     /** A driver declares its minimum version in the policy and asks here, not in a constant. */
     readonly compatibility: ProviderCompatibilityLookup;
   }

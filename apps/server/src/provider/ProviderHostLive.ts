@@ -101,6 +101,11 @@ export const layer = Layer.effect(
           Effect.provideService(Digest.Digest, digest),
         );
       }),
+      setInstanceVariable: Effect.fn("ProviderHost.setInstanceVariable")(
+        function* (instanceId, driver, name, value) {
+          yield* serverSettings.updateProviderInstanceVariable(instanceId, driver, name, value);
+        },
+      ),
     });
   }),
 );

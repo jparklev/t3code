@@ -194,6 +194,8 @@ export function resolveNewThreadModelSelection(input: {
 
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/#settings/Usage";
 export const CHATGPT_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
+export const OPENROUTER_CREDITS_CODE = "openrouter_credits";
+export const OPENROUTER_CREDITS_URL = "https://openrouter.ai/settings/credits";
 /** A ChatGPT Business admin caps plan use in other apps; only the admin can raise it. */
 export const CHATGPT_WORKSPACE_USAGE_LIMIT_CODE =
   "subscription_sharing_workplace_individual_usage_limit_exceeded";

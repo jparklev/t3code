@@ -466,6 +466,22 @@ function makeMutableServerSettingsService(
           yield* PubSub.publish(changes, next);
           return next;
         }),
+      updateProviderInstanceVariable: (instanceId, driver, name, value) =>
+        Effect.gen(function* () {
+          const current = yield* Ref.get(settingsRef);
+          const mutation = ServerSettingsModule.providerInstanceVariableMutation(
+            current,
+            instanceId,
+            driver,
+            name,
+            value,
+          );
+          const next = ServerSettingsModule.applyProviderInstanceMutation(current, mutation);
+          encodeServerSettings(next);
+          yield* Ref.set(settingsRef, next);
+          yield* PubSub.publish(changes, next);
+          return next;
+        }),
       updateProjectMcpServer: () => Effect.die("Unexpected MCP server update"),
       updateProjectSettingsOverrides: () => Effect.die("Unexpected project settings update"),
       withSettingsSnapshot: (use) => Ref.get(settingsRef).pipe(Effect.flatMap(use)),
