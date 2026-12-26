@@ -512,52 +512,63 @@ export function ProviderAuthenticationSection({
               />
             </div>
           ) : null}
-          {url && (interaction?.type === "browser" ? interaction.acceptsCallback : !interaction) ? (
-            <form
-              className="grid gap-2 py-2 text-sm leading-normal"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (!auth?.flowId || !values.callback?.trim()) return;
-                void run("callback", () =>
-                  complete({
-                    environmentId,
-                    input: { instanceId, flowId: auth.flowId!, callbackUrl: values.callback! },
-                  }),
-                ).then((sent) => {
-                  if (sent) setDraft({ id: "", values: {} });
-                });
-              }}
-            >
-              <label className="grid gap-1">
-                {/* Claude Code's remote sign-in ends on claude.ai's code page, not a localhost URL. */}
-                {provider.driver === "claudeAgent" ? (
-                  gt`Paste the code`
-                ) : (
-                  <T>If the final localhost page does not load, paste its full URL here.</T>
-                )}
-                <Input
-                  size="sm"
-                  id={`provider-callback-${instanceId}`}
-                  type={provider.driver === "claudeAgent" ? "password" : "url"}
-                  autoComplete="off"
-                  value={values.callback ?? ""}
-                  disabled={disabled}
-                  maxLength={16_384}
-                  onChange={(event) => updateDraft("callback", event.target.value)}
-                />
-              </label>
-              <Button
-                type="submit"
-                size="sm"
-                variant="outline"
-                className="w-fit"
-                disabled={disabled || !values.callback?.trim()}
-              >
-                {pending === "callback" ? <Spinner aria-hidden /> : null}
-                <T>Continue</T>
-              </Button>
-            </form>
-          ) : null}
+          {url && (interaction?.type === "browser" ? interaction.acceptsCallback : !interaction)
+            ? (() => {
+                const pastesCode =
+                  (interaction?.type === "browser" && interaction.callbackKind === "code") ||
+                  provider.driver === "claudeAgent";
+                return (
+                  <form
+                    className="grid gap-2 py-2 text-sm leading-normal"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      if (!auth?.flowId || !values.callback?.trim()) return;
+                      void run("callback", () =>
+                        complete({
+                          environmentId,
+                          input: {
+                            instanceId,
+                            flowId: auth.flowId!,
+                            callbackUrl: values.callback!,
+                          },
+                        }),
+                      ).then((sent) => {
+                        if (sent) setDraft({ id: "", values: {} });
+                      });
+                    }}
+                  >
+                    <label className="grid gap-1">
+                      {/* Remote sign-ins like Claude Code and OpenRouter end on a code page, not a localhost URL. */}
+                      {pastesCode ? (
+                        gt`Paste the code`
+                      ) : (
+                        <T>If the final localhost page does not load, paste its full URL here.</T>
+                      )}
+                      <Input
+                        size="sm"
+                        id={`provider-callback-${instanceId}`}
+                        type={pastesCode ? "password" : "url"}
+                        autoComplete="off"
+                        value={values.callback ?? ""}
+                        disabled={disabled}
+                        maxLength={16_384}
+                        onChange={(event) => updateDraft("callback", event.target.value)}
+                      />
+                    </label>
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="outline"
+                      className="w-fit"
+                      disabled={disabled || !values.callback?.trim()}
+                    >
+                      {pending === "callback" ? <Spinner aria-hidden /> : null}
+                      <T>Continue</T>
+                    </Button>
+                  </form>
+                );
+              })()
+            : null}
         </>
       ) : null}
     </SettingsRow>

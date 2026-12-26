@@ -1,4 +1,5 @@
 import type { UsageBalance, UsageQuotaAccount } from "@t3tools/contracts/providerUsageLimits";
+import { OPENROUTER_CREDITS_URL as OPENROUTER_MANAGE_URL } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -10,7 +11,6 @@ const MERCATOR_MANAGE_URL = "https://mercator.sh/account";
 export const OPENROUTER_ORIGIN = "https://openrouter.ai";
 export const OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits";
 export const OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key";
-const OPENROUTER_MANAGE_URL = "https://openrouter.ai/settings/credits";
 
 const NumericString = Schema.Union([Schema.Number, Schema.String]);
 

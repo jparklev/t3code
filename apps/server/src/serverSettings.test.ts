@@ -5,7 +5,11 @@ import type { SimlockDeviceHostConfig } from "@t3tools/contracts/device";
 import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProjectScript } from "@t3tools/contracts/project";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  ProviderDriverKind,
+  ProviderInstanceEnvironmentVariableName,
+  ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
 import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -2847,6 +2851,72 @@ it.effect(
       assert.isUndefined(afterManualRepair.textGenerators?.[badGenId]);
       assert.isUndefined(
         afterManualRepair.projectSettingsOverrides?.[projectId]?.providerInstances?.[longId],
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerServerSettings(), ManagedPolicy.layerTest()).pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "atomically sets and removes one sensitive provider variable without losing concurrent edits",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const piId = ProviderInstanceId.make("pi");
+      const piDriver = ProviderDriverKind.make("pi");
+      const openRouterVar = ProviderInstanceEnvironmentVariableName.make("OPENROUTER_API_KEY");
+      const otherVar = ProviderInstanceEnvironmentVariableName.make("OTHER_SECRET");
+
+      yield* service.updateProviderInstance({
+        operation: "upsert",
+        instanceId: piId,
+        instance: {
+          driver: piDriver,
+          displayName: "Initial Pi",
+          environment: [{ name: otherVar, value: "keep-me", sensitive: true }],
+        },
+      });
+
+      // Run a rename/disable concurrently with setting OPENROUTER_API_KEY.
+      yield* Effect.all(
+        [
+          service.updateProviderInstance({
+            operation: "upsert",
+            instanceId: piId,
+            instance: {
+              driver: piDriver,
+              displayName: "Renamed Pi",
+              enabled: false,
+              environment: [{ name: otherVar, value: "keep-me", sensitive: true }],
+            },
+          }),
+          service.updateProviderInstanceVariable(piId, piDriver, openRouterVar, "sk-or-v1-live"),
+        ],
+        { concurrency: "unbounded" },
+      );
+
+      const afterSet = (yield* service.getSettings).providerInstances[piId];
+      assert.equal(afterSet?.displayName, "Renamed Pi");
+      assert.equal(afterSet?.enabled, false);
+      assert.deepEqual(
+        afterSet?.environment?.map(({ name, value, sensitive }) => ({ name, value, sensitive })),
+        [
+          { name: otherVar, value: "keep-me", sensitive: true },
+          { name: openRouterVar, value: "sk-or-v1-live", sensitive: true },
+        ],
+      );
+
+      yield* service.updateProviderInstanceVariable(piId, piDriver, openRouterVar, null);
+      const afterRemove = (yield* service.getSettings).providerInstances[piId];
+      assert.equal(afterRemove?.displayName, "Renamed Pi");
+      assert.equal(afterRemove?.enabled, false);
+      assert.deepEqual(
+        afterRemove?.environment?.map(({ name, value, sensitive }) => ({ name, value, sensitive })),
+        [{ name: otherVar, value: "keep-me", sensitive: true }],
       );
     }).pipe(
       Effect.provide(

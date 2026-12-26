@@ -12,6 +12,8 @@ import {
   CHATGPT_USAGE_URL,
   CHATGPT_WORKSPACE_ADMIN_REQUEST,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
+  OPENROUTER_CREDITS_CODE,
+  OPENROUTER_CREDITS_URL,
 } from "@t3tools/shared/usageLimits";
 import * as Clipboard from "expo-clipboard";
 import { useMessages, T, useGT } from "gt-react-native";
@@ -67,6 +69,8 @@ export function UsageLimitRecoveryCard({
   // OpenAI's partner guidelines specify the ChatGPT notice and its action.
   const workspaceLimit = code === CHATGPT_WORKSPACE_USAGE_LIMIT_CODE;
   const chatGptLimit = workspaceLimit || code === CHATGPT_USAGE_LIMIT_CODE;
+  const openRouterCredits = code === OPENROUTER_CREDITS_CODE;
+  const namedNotice = chatGptLimit || openRouterCredits;
   if (
     thread.runtime?.status !== "failed" ||
     // Older servers report ChatGPT sharing limits as provider errors.
@@ -128,40 +132,55 @@ export function UsageLimitRecoveryCard({
       setError(errorDisplayMessage(cause, m) ?? gt`Could not change limit recovery.`);
     }
   }
-  const action = workspaceLimit
+  const action = openRouterCredits
     ? {
-        label: gt`Copy request for admin`,
-        role: "button" as const,
-        run: () => {
-          setError(null);
-          setCopied(false);
-          setActionPending(true);
-          notifyClipboardWriteStart();
-          void Clipboard.setStringAsync(CHATGPT_WORKSPACE_ADMIN_REQUEST)
-            .then(
-              () => setCopied(true),
-              () => setError(gt`Could not copy the request. Try again.`),
-            )
-            .finally(() => setActionPending(false));
-        },
-      }
-    : {
-        label: gt`Manage usage`,
+        label: gt`Add credits`,
         role: "link" as const,
         run: () => {
           setError(null);
           setActionPending(true);
-          void tryOpenExternalUrl(CHATGPT_USAGE_URL)
+          void tryOpenExternalUrl(OPENROUTER_CREDITS_URL)
             .then((opened) => {
               if (!opened)
-                setError(gt`Could not open ChatGPT. Go to chatgpt.com → Settings → Usage.`);
+                setError(gt`Could not open OpenRouter. Go to openrouter.ai/settings/credits.`);
             })
             .finally(() => setActionPending(false));
         },
-      };
+      }
+    : workspaceLimit
+      ? {
+          label: gt`Copy request for admin`,
+          role: "button" as const,
+          run: () => {
+            setError(null);
+            setCopied(false);
+            setActionPending(true);
+            notifyClipboardWriteStart();
+            void Clipboard.setStringAsync(CHATGPT_WORKSPACE_ADMIN_REQUEST)
+              .then(
+                () => setCopied(true),
+                () => setError(gt`Could not copy the request. Try again.`),
+              )
+              .finally(() => setActionPending(false));
+          },
+        }
+      : {
+          label: gt`Manage usage`,
+          role: "link" as const,
+          run: () => {
+            setError(null);
+            setActionPending(true);
+            void tryOpenExternalUrl(CHATGPT_USAGE_URL)
+              .then((opened) => {
+                if (!opened)
+                  setError(gt`Could not open ChatGPT. Go to chatgpt.com → Settings → Usage.`);
+              })
+              .finally(() => setActionPending(false));
+          },
+        };
   return (
     <View
-      accessibilityRole={chatGptLimit ? "alert" : undefined}
+      accessibilityRole={namedNotice ? "alert" : undefined}
       className="mx-3 mb-2 flex-row gap-2 rounded-xl border border-warning-foreground/25 bg-screen p-3"
     >
       {chatGptLimit ? (
@@ -170,39 +189,45 @@ export function UsageLimitRecoveryCard({
         </View>
       ) : null}
       <View className="min-w-0 flex-1 gap-1">
-        {chatGptLimit ? (
+        {namedNotice ? (
           <Text className="text-sm font-t3-medium text-foreground">
-            <T>ChatGPT usage limit reached</T>
+            {openRouterCredits ? (
+              <T>OpenRouter is out of credits</T>
+            ) : (
+              <T>ChatGPT usage limit reached</T>
+            )}
           </Text>
         ) : null}
         <Text
           className={
-            chatGptLimit ? "text-sm text-foreground-muted" : "text-sm text-warning-foreground"
+            namedNotice ? "text-sm text-foreground-muted" : "text-sm text-warning-foreground"
           }
         >
-          {workspaceLimit
-            ? copied
-              ? gt`Request copied. Send it to your workspace admin.`
-              : gt`You've reached your workspace's limit for using your ChatGPT plan in other apps. Copy a request to ask your workspace admin for increased usage limits.`
-            : chatGptLimit
-              ? (resetText ?? gt`Review your usage settings in ChatGPT.`)
-              : retryPending
-                ? gt`Usage limit reached. Waiting to retry.`
-                : resetDate !== null
-                  ? resumesUpcoming
-                    ? gt`Usage limit reached. Resumes ${{ date: resetDate }}.`
-                    : resetPassed
-                      ? gt`Usage limit reached. Reset ${{ date: resetDate }}.`
-                      : gt`Usage limit reached. Resets ${{ date: resetDate }}.`
-                  : gt`Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.`}
+          {openRouterCredits
+            ? gt`Add credits, then try again.`
+            : workspaceLimit
+              ? copied
+                ? gt`Request copied. Send it to your workspace admin.`
+                : gt`You've reached your workspace's limit for using your ChatGPT plan in other apps. Copy a request to ask your workspace admin for increased usage limits.`
+              : chatGptLimit
+                ? (resetText ?? gt`Review your usage settings in ChatGPT.`)
+                : retryPending
+                  ? gt`Usage limit reached. Waiting to retry.`
+                  : resetDate !== null
+                    ? resumesUpcoming
+                      ? gt`Usage limit reached. Resumes ${{ date: resetDate }}.`
+                      : resetPassed
+                        ? gt`Usage limit reached. Reset ${{ date: resetDate }}.`
+                        : gt`Usage limit reached. Resets ${{ date: resetDate }}.`
+                    : gt`Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.`}
         </Text>
         {workspaceLimit && isRetry && resumes && resetText !== null ? (
           <Text className="text-sm text-foreground-muted">{resetText}</Text>
         ) : null}
-        {chatGptLimit || canSchedule ? (
+        {namedNotice || canSchedule ? (
           // The margins cancel the 44pt touch height so the links sit 8pt under the text.
           <View className="-mb-3 -mt-2 flex-row flex-wrap gap-x-4">
-            {chatGptLimit ? (
+            {namedNotice ? (
               <RecoveryAction
                 label={action.label}
                 role={action.role}

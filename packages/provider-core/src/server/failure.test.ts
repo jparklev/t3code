@@ -86,6 +86,41 @@ it("reports an oversized provider request as not retryable instead of the gatewa
   }
 });
 
+it("classifies OpenRouter out-of-credits errors as usage_limit without a reset time", () => {
+  for (const message of [
+    "402 Insufficient credits. Add more using https://openrouter.ai/settings/credits",
+    "This request requires more credits, or fewer max_tokens. You can afford up to 100. Visit https://openrouter.ai/credits",
+  ]) {
+    const failure = makeProviderFailure({
+      message,
+      class: "provider_error",
+      retryable: true,
+      resetAt: "2027-01-01T00:00:00.000Z",
+    });
+    assert.equal(failure.class, "usage_limit");
+    assert.equal(failure.code, "openrouter_credits");
+    assert.equal(failure.retryable, false);
+    assert.isUndefined(failure.resetAt);
+  }
+  const keyLimit = makeProviderFailure({
+    message: "403 Key limit exceeded. Manage it at https://openrouter.ai/settings/keys",
+    class: "provider_error",
+    code: "key_limit",
+  });
+  assert.equal(keyLimit.class, "provider_error");
+  assert.equal(keyLimit.code, "key_limit");
+
+  // Temporary in-flight spend errors should not be misclassified as non-retryable out-of-credits.
+  const inFlight = makeProviderFailure({
+    message:
+      "This request would exceed your available credits given your current in-flight requests. See https://openrouter.ai/settings/credits",
+    class: "provider_error",
+    retryable: true,
+  });
+  assert.equal(inFlight.class, "provider_error");
+  assert.equal(inFlight.retryable, true);
+});
+
 it("does not expose arbitrary cause messages and preserves explicit messages", () => {
   const cause = new Error("Adapter failed", {
     cause: new Error("Session expired. Sign in again."),

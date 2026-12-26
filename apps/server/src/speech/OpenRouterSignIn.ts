@@ -3,30 +3,25 @@ import {
   type OpenRouterSignIn as SignIn,
   type OpenRouterSignInStatus,
 } from "@t3tools/contracts/speech";
+import {
+  authorizeOpenRouter,
+  exchangeOpenRouterCode,
+} from "@t3tools/provider-core/server/openRouterPkce";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Base64Url from "effect/encoding/Base64Url";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import * as Schema from "effect/Schema";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as CloudSpeech from "./CloudSpeech.ts";
 
-const AUTHORIZE_URL = "https://openrouter.ai/auth";
-const EXCHANGE_URL = "https://openrouter.ai/api/v1/auth/keys";
 // OpenRouter's codes last ten minutes; a sign-in left open longer is abandoned.
 const SIGN_IN_LIFETIME = Duration.minutes(10);
 const MAX_PENDING = 16;
-
-const ExchangedKey = Schema.Struct({ key: Schema.String });
 
 /**
  * OpenRouter's OAuth PKCE sign-in, which creates an API key for this environment's cloud speech.
@@ -61,7 +56,6 @@ const make = Effect.gen(function* () {
       readonly expiresAt: number;
     }
   >();
-  const token = (size: number) => random.randomBytes(size).pipe(Effect.map(Base64Url.encode));
 
   const start = Effect.fn("OpenRouterSignIn.start")(function* (input: {
     readonly callbackUrl: string | null;
@@ -72,50 +66,22 @@ const make = Effect.gen(function* () {
     for (const [state, entry] of outcomes) if (entry.expiresAt <= now) outcomes.delete(state);
     // Each start is a click; a flood of them must not grow without bound.
     while (pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value!);
-    const state = yield* token(32);
-    const verifier = yield* token(64);
-    const challenge = Base64Url.encode(
-      yield* digest.digest(Digest.sha256, new TextEncoder().encode(verifier)),
+    const { authorizationUrl, state, verifier } = yield* authorizeOpenRouter(input).pipe(
+      Effect.provideService(SecureRandom.SecureRandom, random),
+      Effect.provideService(Digest.Digest, digest),
     );
     pending.set(state, { verifier, expiresAt: now + Duration.toMillis(SIGN_IN_LIFETIME) });
-    const url = new URL(AUTHORIZE_URL);
-    // OpenRouter returns `state` to the callback; the pasted-code flow sends it back itself.
-    url.search = new URLSearchParams({
-      ...(input.callbackUrl ? { callback_url: input.callbackUrl } : {}),
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      key_label: input.label,
-      state,
-    }).toString();
-    return { authorizationUrl: url.toString(), state };
+    return { authorizationUrl, state };
   });
 
   const exchange = Effect.fnUntraced(function* (state: string, code: string) {
     const entry = pending.get(state);
     pending.delete(state);
-    if (!entry || entry.expiresAt <= (yield* Clock.currentTimeMillis))
+    if (!entry || entry.expiresAt <= (yield* Clock.currentTimeMillis)) {
       return yield* new OpenRouterSignInError({ reason: "expired" });
-    const response = yield* http
-      .execute(
-        HttpClientRequest.post(EXCHANGE_URL).pipe(
-          HttpClientRequest.bodyJsonUnsafe({
-            code,
-            code_verifier: entry.verifier,
-            code_challenge_method: "S256",
-          }),
-        ),
-      )
-      .pipe(
-        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
-        Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-        Effect.mapError((cause) => new OpenRouterSignInError({ reason: "unavailable", cause })),
-      );
-    if (response.status === 400 || response.status === 403)
-      return yield* new OpenRouterSignInError({ reason: "rejected" });
-    if (response.status < 200 || response.status >= 300)
-      return yield* new OpenRouterSignInError({ reason: "unavailable" });
-    const { key } = yield* HttpClientResponse.schemaBodyJson(ExchangedKey)(response).pipe(
-      Effect.mapError((cause) => new OpenRouterSignInError({ reason: "unavailable", cause })),
+    }
+    const key = yield* exchangeOpenRouterCode(code, entry.verifier).pipe(
+      Effect.provideService(HttpClient.HttpClient, http),
     );
     yield* cloud
       .setKey("openrouter", Redacted.make(key))
@@ -128,11 +94,12 @@ const make = Effect.gen(function* () {
     const known = pending.has(state);
     const result = yield* exchange(state, code).pipe(Effect.result);
     // A replayed or unknown state must not overwrite how the real sign-in ended.
-    if (known)
+    if (known) {
       outcomes.set(state, {
         status: result._tag === "Success" ? "signed-in" : result.failure.reason,
         expiresAt: (yield* Clock.currentTimeMillis) + Duration.toMillis(SIGN_IN_LIFETIME),
       });
+    }
     if (result._tag === "Failure") return yield* result.failure;
   });
 

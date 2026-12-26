@@ -6,6 +6,7 @@ import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProjectScript } from "@t3tools/contracts/project";
 import {
   type ProviderInstanceConfig,
+  type ProviderInstanceEnvironmentVariableName,
   type ProviderInstanceMutation,
   defaultInstanceIdForDriver,
   isProviderDriverKind,
@@ -396,6 +397,27 @@ function applyProjectSettingsOverridesUpdate(
   };
 }
 
+/** Builds an upsert mutation that sets or removes one sensitive variable on the latest instance config. */
+export function providerInstanceVariableMutation(
+  settings: ServerSettings,
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  name: ProviderInstanceEnvironmentVariableName,
+  value: string | null,
+): ProviderInstanceMutation {
+  const existing = settings.providerInstances[instanceId];
+  const kept = (existing?.environment ?? []).filter((entry) => entry.name !== name);
+  const environment = value === null ? kept : [...kept, { name, value, sensitive: true }];
+  const base = existing ? { ...existing } : { driver };
+  delete (base as { environment?: unknown }).environment;
+  const instance: ProviderInstanceConfig = {
+    ...base,
+    driver: existing?.driver ?? driver,
+    ...(environment.length > 0 ? { environment } : {}),
+  };
+  return { operation: "upsert", instanceId, instance };
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -416,6 +438,14 @@ export class ServerSettingsService extends Context.Service<
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
+    /** Atomically sets or removes one sensitive environment variable on an instance inside the write lock. */
+    readonly updateProviderInstanceVariable: (
+      instanceId: ProviderInstanceId,
+      driver: ProviderDriverKind,
+      name: ProviderInstanceEnvironmentVariableName,
+      value: string | null,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     /** One MCP server in a project's overrides, set on the latest settings so no other change is lost. */
@@ -502,6 +532,20 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           const patched = applyServerSettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(patched, mutation);
+        }),
+      ),
+    updateProviderInstanceVariable: (instanceId, driver, name, value) =>
+      updateTestSettings((currentSettings) =>
+        Effect.gen(function* () {
+          const mutation = providerInstanceVariableMutation(
+            currentSettings,
+            instanceId,
+            driver,
+            name,
+            value,
+          );
+          yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
+          return applyProviderInstanceMutation(currentSettings, mutation);
         }),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
@@ -2028,6 +2072,20 @@ const make = Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);
+        }),
+      ),
+    updateProviderInstanceVariable: (instanceId, driver, name, value) =>
+      updateAndPersistSettings({}, (current) =>
+        Effect.gen(function* () {
+          const mutation = providerInstanceVariableMutation(
+            current,
+            instanceId,
+            driver,
+            name,
+            value,
+          );
+          yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+          return applyProviderInstanceMutation(current, mutation);
         }),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
