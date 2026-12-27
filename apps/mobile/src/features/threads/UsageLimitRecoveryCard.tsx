@@ -1,10 +1,11 @@
 import {
   formatResetDate,
+  INITIAL_TEMPO_REGISTRATION_STATE,
   tempoDepositRecovery,
   tempoRegistrationAction,
   tempoAllowance,
   tempoLimitCopy,
-  type TempoRegistrationPhase,
+  type TempoRegistrationState,
 } from "@t3tools/client-runtime/turn-spend";
 import { useAtomValue } from "@effect/atom-react";
 import { serverEnvironment } from "../../state/server";
@@ -37,6 +38,7 @@ import { ProviderIcon } from "../../components/ProviderIcon";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useDeadlinePassed, useNowAfter } from "../../lib/clock";
 import { notifyClipboardWriteStart } from "../../lib/clipboardWriteObserver";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 
@@ -44,13 +46,18 @@ export function UsageLimitRecoveryCard({
   thread,
   environmentId,
   onRetry,
+  onManageTempo,
+  onSwitchModel,
 }: {
   thread: EnvironmentThreadShell;
   environmentId: EnvironmentId;
   onRetry?: (() => Promise<void>) | null;
+  onManageTempo?: (() => void) | null;
+  onSwitchModel?: (() => void) | null;
 }) {
   const m = useMessages();
   const gt = useGT();
+  const locale = useFormattingLocale();
   const updateMetadata = useAtomCommand(threadEnvironment.updateMetadata);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -84,7 +91,8 @@ export function UsageLimitRecoveryCard({
   const workspaceLimit = code === CHATGPT_WORKSPACE_USAGE_LIMIT_CODE;
   const chatGptLimit = workspaceLimit || code === CHATGPT_USAGE_LIMIT_CODE;
   const openRouterCredits = code === OPENROUTER_CREDITS_CODE;
-  const namedNotice = chatGptLimit || openRouterCredits;
+  const tempo = tempoDepositRecovery(thread.runtime);
+  const namedNotice = chatGptLimit || openRouterCredits || tempo !== null;
   if (
     thread.runtime?.status !== "failed" ||
     // Older servers report ChatGPT sharing limits as provider errors.
@@ -107,7 +115,7 @@ export function UsageLimitRecoveryCard({
   const isRetry = resetAt !== (thread.runtime.usageLimitResetAt ?? null);
   const retryPending = displayPassed && isRetry;
   const shownAt = resumesUpcoming ? displayAt : resetAt;
-  const resetDate = shownAt ? formatResetDate(shownAt) : null;
+  const resetDate = shownAt ? formatResetDate(shownAt, locale) : null;
   const resetText = retryPending
     ? gt`Waiting to retry.`
     : resetDate === null
@@ -117,7 +125,6 @@ export function UsageLimitRecoveryCard({
         : resetPassed
           ? gt`Reset ${{ date: resetDate }}.`
           : gt`Resets ${{ date: resetDate }}.`;
-  const tempo = tempoDepositRecovery(thread.runtime);
   const snoozed =
     limitRecoveryOwnsSnooze({
       runId,
@@ -209,7 +216,9 @@ export function UsageLimitRecoveryCard({
       <View className="min-w-0 flex-1 gap-1">
         {namedNotice ? (
           <Text className="text-sm font-t3-medium text-foreground">
-            {openRouterCredits ? (
+            {tempo ? (
+              m(tempoLimitCopy.depositsTitle)
+            ) : openRouterCredits ? (
               <T>OpenRouter is out of credits</T>
             ) : (
               <T>ChatGPT usage limit reached</T>
@@ -222,7 +231,7 @@ export function UsageLimitRecoveryCard({
           }
         >
           {tempo
-            ? [tempo, resetText].join(" ")
+            ? [tempo, resetText].filter(Boolean).join(" ")
             : openRouterCredits
               ? gt`Add credits, then try again.`
               : workspaceLimit
@@ -244,15 +253,32 @@ export function UsageLimitRecoveryCard({
         {workspaceLimit && isRetry && resumes && resetText !== null ? (
           <Text className="text-sm text-foreground-muted">{resetText}</Text>
         ) : null}
-        {namedNotice || canSchedule ? (
+        {chatGptLimit ||
+        openRouterCredits ||
+        (tempo && (onManageTempo || onSwitchModel)) ||
+        canSchedule ? (
           // The margins cancel the 44pt touch height so the links sit 8pt under the text.
           <View className="-mb-3 -mt-2 flex-row flex-wrap gap-x-4">
-            {namedNotice ? (
+            {chatGptLimit || openRouterCredits ? (
               <RecoveryAction
                 label={action.label}
                 role={action.role}
                 disabled={actionPending}
                 onPress={action.run}
+              />
+            ) : null}
+            {tempo && onManageTempo ? (
+              <RecoveryAction
+                label={m(tempoLimitCopy.manage)}
+                disabled={false}
+                onPress={onManageTempo}
+              />
+            ) : null}
+            {tempo && onSwitchModel ? (
+              <RecoveryAction
+                label={m(tempoLimitCopy.switchModel)}
+                disabled={false}
+                onPress={onSwitchModel}
               />
             ) : null}
             {canSchedule ? (
@@ -305,14 +331,15 @@ function TempoRegistration({
     reportFailure: false,
     reportDefect: false,
   });
-  const [phase, setPhase] = useState<TempoRegistrationPhase>("idle");
+  const [state, setState] = useState<TempoRegistrationState>(INITIAL_TEMPO_REGISTRATION_STATE);
   const action = tempoRegistrationAction(
     allowed,
-    phase,
-    setPhase,
+    state,
+    setState,
     () => register({ environmentId, input: { instanceId } }),
     onRetry,
     tempoAllowance(provider)?.registered === true,
+    m,
   );
   return (
     <View
@@ -322,13 +349,15 @@ function TempoRegistration({
       <Text className="text-sm font-t3-medium text-foreground">
         {m(tempoLimitCopy.registration)}
       </Text>
-      <Text className="text-sm text-foreground-muted">{m(action.detail)}</Text>
+      <Text className="text-sm text-foreground-muted">{action.detail}</Text>
       {action.visible && (
-        <RecoveryAction
-          label={m(action.label)}
-          disabled={action.pending}
-          onPress={() => void action.pay()}
-        />
+        <View className="-mb-3 -mt-2 flex-row flex-wrap gap-x-4">
+          <RecoveryAction
+            label={action.label}
+            disabled={action.pending}
+            onPress={() => void action.pay()}
+          />
+        </View>
       )}
     </View>
   );

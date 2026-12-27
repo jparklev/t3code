@@ -174,3 +174,54 @@ it("renders Mercator wallet and OpenRouter balance cards with cap bars and expir
   await expect.element(screen.getByText("$7.42")).toBeVisible();
   await expect.element(screen.getByText("$20 limit")).toBeVisible();
 });
+
+it("renders Pi Tempo daily deposits with formatted remaining MACH and wallet balance", async () => {
+  const piTempo: ServerProvider = {
+    instanceId: ProviderInstanceId.make("pi"),
+    driver: ProviderDriverKind.make("pi"),
+    displayName: "Pi",
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated", type: "Tempo", label: "Tempo · 0.01 MACH/day" },
+    checkedAt: "2026-01-01T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      windows: [
+        {
+          id: "tempo_daily_deposits",
+          kind: "other",
+          label: "Tempo daily deposits",
+          usedPercent: 20,
+          resetsAt: "2026-01-02T00:00:00.000Z",
+          windowDurationMins: 1440,
+          tempo: { registered: true, remaining: 8_000, balance: 34_000 },
+        },
+      ],
+    },
+  };
+
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <UsageLimitsPooled
+        now={now}
+        presentations={
+          new Map([
+            [
+              EnvironmentId.make("primary"),
+              { entry: { target: { label: "Local" } }, serverConfig: { providers: [piTempo] } },
+            ],
+          ])
+        }
+      />
+    </RegistryContext.Provider>,
+  );
+
+  await expect.element(screen.getByText("Tempo daily deposits")).toBeVisible();
+  await expect.element(screen.getByText("80%").first()).toBeVisible();
+  await expect.element(screen.getByText("0.008 MACH left today · Wallet 0.034 MACH")).toBeVisible();
+});

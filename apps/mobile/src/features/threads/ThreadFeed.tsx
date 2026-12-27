@@ -192,6 +192,7 @@ import {
   formatReceiptTotal,
   formatReceiptAmount,
   tempoDetails,
+  tempoThreadBudget,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 
@@ -636,6 +637,7 @@ function AssistantSpend(props: {
   if (spend.cost === null && spend.receipts.length === 0) return null;
 
   const formattedReceiptsTotal = formatReceiptTotal(spend, locale);
+  const threadBudget = tempoThreadBudget(spend.receipts, locale);
 
   return (
     <>
@@ -671,7 +673,7 @@ function AssistantSpend(props: {
                   key={receipt.url}
                   title={`${serviceLabel} · ${formatReceiptAmount(receipt, locale)}`}
                 >
-                  {tempoDetails(receipt).map(({ label, value }) => (
+                  {tempoDetails(receipt, locale).map(({ label, value }) => (
                     <ListRowLayout key={m(label)} label={m(label)} detail={value} />
                   ))}
                   <ListActionRow
@@ -696,6 +698,11 @@ function AssistantSpend(props: {
                 </ListSection>
               );
             })}
+            {threadBudget ? (
+              <ListSection>
+                <ListRowLayout label={m(threadBudget.label)} detail={threadBudget.value} />
+              </ListSection>
+            ) : null}
           </ScrollView>
         </Sheet>
       ) : null}

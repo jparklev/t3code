@@ -4,6 +4,7 @@ import type {
   UsageQuotaAccount,
 } from "@t3tools/contracts/providerUsageLimits";
 import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+import { formatMach } from "@t3tools/shared/usageFormat";
 import { type M, msg } from "gt-i18n";
 
 const currencyFormatters = new Map<string, Intl.NumberFormat>();
@@ -77,6 +78,9 @@ function formatUsageBalance(balance: UsageBalance, locale?: string): string {
       return balance.amount < 0 ? `-<${tiny}` : `<${tiny}`;
     }
     return usdFormatter(resolved).format(balance.amount);
+  }
+  if (balance.unit === "MACH") {
+    return formatMach(balance.amount, resolved);
   }
   if (abs > 0 && abs < 0.01) {
     const tiny = tokenFormatter(resolved).format(0.01);

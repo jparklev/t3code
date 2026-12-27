@@ -20,7 +20,12 @@ import {
   usageLimitDisplayPercent,
   resetCountdown,
 } from "@t3tools/shared/usageLimits";
-import { formatDuration, limitsNotice, resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
+import {
+  formatDuration,
+  limitsNotice,
+  resetCreditChoices,
+  tempoWindowSummary,
+} from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
 import { type ReactNode, use, useContext, useRef, useState } from "react";
 import * as Atom from "effect/reactivity/Atom";
@@ -28,6 +33,7 @@ import { Pressable, View } from "react-native";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 
 import { AppText as Text } from "../../components/ui/AppText";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { type MessageResolver } from "../../i18n/messages";
 import { environmentPresentations } from "../../state/presentation";
@@ -71,6 +77,8 @@ export function WindowRow(props: {
   const tick = timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed);
   const pace = paceOf(window, now);
   const m = useMessages();
+  const locale = useFormattingLocale();
+  const tempoSummary = tempoWindowSummary(window, m, locale);
   const resetsIn = resetLabels(window, now, m)?.full;
   const [barWidth, setBarWidth] = useState(0);
   const tickX =
@@ -114,6 +122,9 @@ export function WindowRow(props: {
           )}
         </Text>
       </View>
+      {tempoSummary ? (
+        <Text className="text-xs text-foreground-muted tabular-nums">{tempoSummary}</Text>
+      ) : null}
       <View
         className="h-3 justify-center"
         onLayout={(event) => setBarWidth(event.nativeEvent.layout.width)}

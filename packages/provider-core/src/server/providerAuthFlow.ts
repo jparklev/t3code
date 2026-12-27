@@ -320,7 +320,11 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
             const methods = yield* options.methods;
             yield* publish(flow, { methods });
             const methodId = selectedMethodId ?? options.defaultMethodId ?? methods[0]?.id;
-            if (!methodId || !methods.some((method) => method.id === methodId))
+            if (
+              !methodId ||
+              (methodId !== options.sameCredentialMethodId &&
+                !methods.some((method) => method.id === methodId))
+            )
               return yield* new ProviderSetupError({
                 instanceId: options.instanceId,
                 operation: "start",

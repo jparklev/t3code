@@ -11,6 +11,14 @@ Run your existing [Pi](https://pi.dev) (**0.84.3+**, Node.js **22.19+**) install
 - In **Launch arguments**, `--provider` must be paired with `--model`. Flags that alter Pi's execution mode or session selection are rejected because T3 Code manages them.
 - Update installer-managed Pi with `pi update`, or via your package manager (e.g. `nix profile upgrade pi`).
 
+## Direct Tempo payments (experimental)
+
+Enable **Direct Tempo payments (experimental)** on a Pi instance in **Settings → Providers** to pay per message from your Tempo wallet without an OpenRouter account. This Pi instance will offer DeepSeek only.
+
+- **Daily deposit limit**: Sign in with Tempo and choose a daily MACH deposit limit for 30 days. Unused deposit amounts are refunded to your wallet, but gross deposits still count toward the daily limit until it resets.
+- **Key registration**: T3 tries sponsored registration first. If OpenRouter declines sponsorship, T3 prompts for your approval in the thread to register the key once (up to 0.006 pathUSD).
+- **Budgets & receipts**: Choose **Thread budget** and **Output per call** in the model picker. Message footers show net MACH spent and link to each Tempo settlement transaction.
+
 ## Features and extensions
 
 - **Models, thinking & speed**: Discovers Pi models, thinking levels, and `serviceTiers` (exposed as a speed picker).

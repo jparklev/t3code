@@ -16,7 +16,7 @@ import {
   remainingPercent,
   usageLimitDisplayPercent,
 } from "@t3tools/shared/usageLimits";
-import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+import { formatDuration, limitsNotice, tempoWindowSummary } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import * as Arr from "effect/Array";
 import * as Schema from "effect/Schema";
@@ -534,8 +534,16 @@ function LimitRow({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const locale = useFormattingLocale();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const { window, pool, left, displayed, pace, timeLeft, next, ahead, tone } = reading;
+  const tempoSummary =
+    "members" in window
+      ? window.members
+          .map((entry) => tempoWindowSummary(entry.window, m, locale))
+          .filter(Boolean)
+          .join(" · ") || null
+      : tempoWindowSummary(window, m, locale);
   const accounts = pool?.members.length ?? 1;
   const from = member ? poolSources({ members: [member] }) : pool && poolSources(pool);
   const name = member?.account.displayName ?? member?.account.email;
@@ -555,6 +563,7 @@ function LimitRow({
         }
       : null;
   const timing = [
+    tempoSummary,
     pace && timeLeft !== null
       ? `${m(PACE_LABEL[pace])} · ${gt`${{ timeLeft }}% of the window left`}`
       : null,

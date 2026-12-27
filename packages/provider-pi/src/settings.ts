@@ -30,8 +30,7 @@ export const PiSettings = makeProviderSettingsSchema(
         Schema.annotateKey({
           providerSettingsForm: { control: "switch", signIn: true },
           title: "Direct Tempo payments (experimental)",
-          description:
-            "Use DeepSeek via OpenRouter with a daily MACH deposit limit for 30 days. T3 tries sponsored registration first. Paying up to 0.006 pathUSD once requires your approval.",
+          description: "Pay per message from your Tempo wallet. This Pi will offer DeepSeek only.",
         }),
       ),
     ),

@@ -19,7 +19,7 @@ import {
   remainingPercent,
   usageLimitDisplayPercent,
 } from "@t3tools/shared/usageLimits";
-import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+import { limitsNotice, tempoWindowSummary } from "@t3tools/shared/usageLimitsCopy";
 import { msg } from "gt-i18n";
 import { type ReactNode, useState } from "react";
 import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
@@ -285,6 +285,8 @@ export function WindowRow(props: {
   const showUsed = useAtomValue(preferencesAtom, (preferences) => preferences.usageLimitsShowUsed);
   const theme = useTheme();
   const m = useMessages();
+  const locale = useFormattingLocale();
+  const tempoSummary = tempoWindowSummary(window, m, locale);
   const remaining = remainingPercent(window);
   const displayed = usageLimitDisplayPercent(remaining, showUsed);
   const timeLeft = paceRemainingPercent(window, now);
@@ -305,6 +307,11 @@ export function WindowRow(props: {
           {showUsed ? m(msg`${{ used: displayed }}% used`) : m(msg`${{ remaining }}% left`)}
         </Text>
       </View>
+      {tempoSummary ? (
+        <Text fontSize={12} color={theme.secondary}>
+          {tempoSummary}
+        </Text>
+      ) : null}
       <View layout={{ height: 12, justifyContent: "center" }}>
         <View
           layout={{ height: 6, flexDirection: "row", overflow: "hidden" }}

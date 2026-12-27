@@ -48,6 +48,7 @@ import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshot
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { formatMach } from "@t3tools/shared/usageFormat";
 import {
   makeCachedProviderMaintenanceResolution,
   resolveProviderMaintenanceCapabilitiesEffect,
@@ -234,12 +235,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
               type: "Tempo",
               status: "authenticated",
               canLogout: true,
-              label: [
-                "Tempo",
-                stored.daily && `${stored.daily / 1e6} MACH/day`,
-                `expires ${DateTime.formatIso(DateTime.makeUnsafe(stored.expires)).slice(0, 16).replace("T", " ")} UTC`,
-                stored.fee !== undefined && `${(stored.fee / 1e6).toFixed(6)} pathUSD registration`,
-              ]
+              label: ["Tempo", stored.daily && `${formatMach(stored.daily / 1e6)}/day`]
                 .filter(Boolean)
                 .join(" · "),
             },

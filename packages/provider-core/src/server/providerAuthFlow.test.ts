@@ -430,3 +430,30 @@ it.effect("profile import stops owned sessions and gates access until credential
     );
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect("allows sameCredentialMethodId even after methods stop advertising it", () =>
+  Effect.gen(function* () {
+    let calledWith: string | null = null;
+    const controller = yield* ProviderAuthFlow.make({
+      instanceId,
+      credentialBinding: { owner: "provider", key: "tempo-idempotent" },
+      methods: Effect.succeed([method]),
+      sameCredentialMethodId: "register",
+      authenticate: (methodId) =>
+        Effect.sync(() => {
+          calledWith = methodId;
+        }),
+      logout: Effect.void,
+    });
+    const done = yield* controller.subscribe("owner").pipe(
+      Stream.filter((state) => state.phase === "succeeded" || state.phase === "failed"),
+      Stream.runHead,
+      Effect.map(Option.getOrThrow),
+      Effect.forkChild,
+    );
+    yield* controller.start("owner", undefined, "register");
+    const finalState = yield* Fiber.join(done);
+    assert.strictEqual(finalState.phase, "succeeded");
+    assert.strictEqual(calledWith, "register");
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);

@@ -46,14 +46,13 @@ export function tempoDailyWindow(
   const left = Number(remaining);
   return {
     id: TEMPO_DAILY_LIMIT_CODE,
-    tempo: { registered, remaining: left },
+    tempo: {
+      registered,
+      remaining: left,
+      ...(balance !== undefined ? { balance: Number(balance) } : {}),
+    },
     kind: "other",
-    label: [
-      `Daily deposits · ${(left / 1e6).toFixed(6)} MACH left`,
-      balance !== undefined && `Wallet ${(Number(balance) / 1e6).toFixed(6)} MACH`,
-    ]
-      .filter(Boolean)
-      .join(" · "),
+    label: "Tempo daily deposits",
     windowDurationMins: 1440,
     usedPercent: Math.max(0, ((daily - left) * 100) / daily),
     ...(periodEnd
@@ -73,7 +72,8 @@ export const readTempoWallet = (credentials: ProviderCredentials) =>
     Effect.orElseSucceed(() => undefined),
   );
 
-const limits = [10000, 1000, 100000];
+const limits = [1000, 10000, 100000];
+const defaultDailyLimit = "10000";
 const signIns = limits.map((daily) => ({
   id: String(daily),
   name: `Tempo · ${daily / 1e6} MACH per day`,
@@ -89,7 +89,7 @@ export const makeTempoAuth = (
   ProviderAuthFlow.make({
     instanceId,
     credentialBinding: credentials.binding,
-    defaultMethodId: signIns[0]!.id,
+    defaultMethodId: defaultDailyLimit,
     sameCredentialMethodId: "register",
     refreshMethodsAfterAuth: true,
     methods: Effect.gen(function* () {
@@ -131,10 +131,14 @@ export const makeTempoAuth = (
       const paid = method === "register";
       const session = yield* Effect.tryPromise({
         try: async (signal) => {
-          const { signIn, register } = await import("./tempoWallet.ts");
+          const { connect, signIn, register } = await import("./tempoWallet.ts");
           if (paid) {
-            if (!current?.authorization) throw new Error("Missing Tempo authorization");
+            if (!current) throw new Error("Missing Tempo wallet");
             await run(context.verifying);
+            if (!current.authorization) {
+              await connect(current);
+              return current;
+            }
             return register(current, signal);
           }
           return signIn(Number(method), signal, ({ verificationUri, userCode }) =>
@@ -156,7 +160,7 @@ export const makeTempoAuth = (
               ? "Could not verify key registration within 0.006 pathUSD. Check your Tempo activity and balance before retrying."
               : "Tempo sign-in failed or expired. Check your device approval.",
           }),
-      });
+      }).pipe(Effect.tapError(() => (paid ? onChanged.pipe(Effect.ignore) : Effect.void)));
       const now = yield* Clock.currentTimeMillis;
       if (!(session.expires > now && session.expires <= now + 30 * 86400000 + 10000))
         return yield* new ProviderSetupError({

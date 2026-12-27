@@ -24,7 +24,7 @@ import {
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
-  cursorUsageWindowDetails,
+  usageWindowDetails,
 } from "@t3tools/shared/usageLimitsCopy";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
@@ -430,6 +430,7 @@ const LimitPoolCard = memo(function LimitPoolCard(props: {
   const theme = useTheme();
   const colors = useProviderColors();
   const m = useMessages();
+  const locale = useFormattingLocale();
   const single = pool.accounts.length === 1 ? pool.accounts[0] : undefined;
   const label = providerClients.get(pool.driver)?.label ?? pool.driver;
   const heading = (
@@ -451,7 +452,7 @@ const LimitPoolCard = memo(function LimitPoolCard(props: {
   );
   const rows = displayLimitWindows(pool).map((window) => ({
     window,
-    details: pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined,
+    details: usageWindowDetails(window, pool, m, locale),
   }));
   const inlineHeading = rows.length === 1 && rows[0]?.details?.label === null;
   return (

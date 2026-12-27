@@ -4205,11 +4205,12 @@ it("Tempo blocks only at zero deposits and uses the key's own reset time", async
   const { tempoDailyWindow, tempoDepositHistory } = await import("./tempoAuth.ts");
   const exhausted = tempoDailyWindow(10_000, { remaining: 0n, periodEnd: 1798442112n });
   assert.equal(exhausted.usedPercent, 100);
-  assert.include(
-    tempoDailyWindow(10_000, { remaining: 0n }, true, 1234567n).label,
-    "Wallet 1.234567 MACH",
-  );
-  assert.notInclude(exhausted.label, "Wallet");
+  assert.equal(exhausted.label, "Tempo daily deposits");
+  assert.deepEqual(tempoDailyWindow(10_000, { remaining: 0n }, true, 1234567n).tempo, {
+    remaining: 0,
+    registered: true,
+    balance: 1234567,
+  });
   assert.deepEqual(exhausted.tempo, { remaining: 0, registered: true });
   const track = tempoDepositHistory();
   track(exhausted, 100);
@@ -4252,6 +4253,25 @@ it("Tempo leaves room for streaming vouchers within the thread, key and wallet l
   assert.equal(tempoDeposit(331, 500, 450n, 5000n), 450);
   assert.equal(tempoDeposit(331, 500, 450n, 400n), 400);
   assert.throws(() => tempoDeposit(331, 330, 10000n, 5000n), /budget/);
+  assert.throws(
+    () => tempoDeposit(331, 500, 10000n, 120n),
+    /Your Tempo wallet has 0\.00012 MACH\. This message needs a 0\.000331 MACH deposit\./,
+  );
+  const { formatTempoTurnError } = await import("./tempoBridge.ts");
+  const { TempoError } = await import("./tempoPayments.ts");
+  const emptyWallet = new TempoError({
+    message: "Your Tempo wallet has 0 MACH. This message needs a 0.0003 deposit.",
+    uncharged: true,
+  });
+  assert.include(formatTempoTurnError(emptyWallet, [], 0), "Nothing was charged.");
+  assert.notInclude(
+    formatTempoTurnError(emptyWallet, [{ usd: 0.00012 }], 1),
+    "Nothing was charged.",
+  );
+  assert.include(
+    formatTempoTurnError(new TempoError({ message: "Stream interrupted." }), [{ usd: 0.00012 }], 0),
+    "Tempo settled 0.00012 MACH. Retrying may charge again.",
+  );
 });
 
 it("Tempo holds a thread's deposit until settlement and charges only its net cost", async () => {

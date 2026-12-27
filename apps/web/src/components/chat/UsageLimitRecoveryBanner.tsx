@@ -13,10 +13,11 @@ import type {
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import { deadlineStore } from "@t3tools/client-runtime/clock";
 import {
+  INITIAL_TEMPO_REGISTRATION_STATE,
   tempoLimitCopy,
   tempoRegistrationAction,
   tempoAllowance,
-  type TempoRegistrationPhase,
+  type TempoRegistrationState,
 } from "@t3tools/client-runtime/turn-spend";
 import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -46,6 +47,15 @@ export function tempoLimitBanner(
   onManage: (() => void) | null,
   resolve: MessageResolver,
 ): ComposerBannerStackItem {
+  if (reset === null && forecast !== null) {
+    return {
+      id: "tempo-deposits",
+      group: "environment",
+      variant: "info",
+      icon: <CoinsIcon />,
+      title: forecast,
+    };
+  }
   const time =
     reset === null
       ? null
@@ -61,7 +71,7 @@ export function tempoLimitBanner(
     group: "environment",
     variant: "warning",
     icon: <CoinsIcon />,
-    title: forecast ?? resolve(tempoLimitCopy.reached),
+    title: resolve(tempoLimitCopy.depositsTitle),
     actions: (
       <>
         {onManage && (
@@ -74,9 +84,11 @@ export function tempoLimitBanner(
         </Button>
       </>
     ),
-    children: time && (
+    children: (
       <ComposerBanner.Body>
-        {resolve(tempoLimitCopy.resets(time))} · {resolve(tempoLimitCopy.explanation)}
+        {time
+          ? `${resolve(tempoLimitCopy.resets(time))} · ${resolve(tempoLimitCopy.explanation)}`
+          : resolve(tempoLimitCopy.explanation)}
       </ComposerBanner.Body>
     ),
   };
@@ -100,22 +112,23 @@ export function TempoRegistration({
     reportFailure: false,
     reportDefect: false,
   });
-  const [phase, setPhase] = useState<TempoRegistrationPhase>("idle");
+  const [state, setState] = useState<TempoRegistrationState>(INITIAL_TEMPO_REGISTRATION_STATE);
   const action = tempoRegistrationAction(
     allowed,
-    phase,
-    setPhase,
+    state,
+    setState,
     () => register({ environmentId, input: { instanceId } }),
     onRetry,
     tempoAllowance(provider)?.registered === true,
+    m,
   );
   return (
     <ComposerBanner.Body>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="min-w-40 flex-1">{m(action.detail)}</span>
+        <span className="min-w-40 flex-1">{action.detail}</span>
         {action.visible && (
           <Button size="xs" disabled={action.pending} onClick={() => void action.pay()}>
-            {m(action.label)}
+            {action.label}
           </Button>
         )}
       </div>
@@ -129,6 +142,7 @@ type RecoveryProps = {
   errorCode: string | null;
   tempoDetail?: string | null;
   onManageTempo?: (() => void) | null;
+  onSwitchModel?: (() => void) | null;
   resetAt: string | null;
   isRetry: boolean;
   stoppedAt: string;
@@ -269,22 +283,29 @@ function usageLimitRecoveryBannerItem(
       group: "environment",
       icon: props.tempoDetail ? <CoinsIcon /> : <GaugeIcon />,
       title: props.tempoDetail
-        ? resolve(msg("Tempo daily deposits"))
+        ? resolve(tempoLimitCopy.depositsTitle)
         : resolve(msg("Usage limit reached")),
       children: props.tempoDetail ? (
         <ComposerBanner.Body>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="min-w-40 flex-1">{props.tempoDetail}</span>
-            {props.onManageTempo && (
-              <Button size="xs" variant="outline" onClick={props.onManageTempo}>
-                {resolve(tempoLimitCopy.manage)}
-              </Button>
-            )}
-          </div>
+          <span>{props.tempoDetail}</span>
         </ComposerBanner.Body>
       ) : null,
       description: resetDescription,
-      actions: recoveryActions,
+      actions: (
+        <>
+          {recoveryActions}
+          {props.tempoDetail && props.onManageTempo ? (
+            <Button size="xs" variant="ghost" onClick={props.onManageTempo}>
+              {resolve(tempoLimitCopy.manage)}
+            </Button>
+          ) : null}
+          {props.tempoDetail && props.onSwitchModel ? (
+            <Button size="xs" variant="ghost" onClick={props.onSwitchModel}>
+              {resolve(tempoLimitCopy.switchModel)}
+            </Button>
+          ) : null}
+        </>
+      ),
     };
   }
   // OpenAI's partner guidelines specify this ChatGPT notice and its actions.

@@ -21,6 +21,7 @@ import {
   formatReceiptTotal,
   formatReceiptAmount,
   tempoDetails,
+  tempoThreadBudget,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 import { T, useGT, useMessages } from "gt-react";
@@ -361,6 +362,7 @@ function AssistantSpend({
   });
   const spend = summarizeTurnSpend(support.providerTurns);
   if (spend.cost === null && spend.receipts.length === 0) return null;
+  const threadBudget = tempoThreadBudget(spend.receipts, locale);
 
   let inputTokens = 0;
   let cachedInputTokens = 0;
@@ -446,7 +448,7 @@ function AssistantSpend({
                       {formatReceiptAmount(receipt, locale)}
                     </span>
                   </div>
-                  {tempoDetails(receipt).map(({ label, value }) => (
+                  {tempoDetails(receipt, locale).map(({ label, value }) => (
                     <div
                       key={m(label)}
                       className="flex justify-between gap-2 text-muted-foreground"
@@ -488,6 +490,12 @@ function AssistantSpend({
                   </div>
                 </div>
               ))}
+              {threadBudget ? (
+                <div className="flex justify-between gap-2 border-t border-border/60 pt-2 text-muted-foreground">
+                  <span>{m(threadBudget.label)}</span>
+                  <span className="tabular-nums">{threadBudget.value}</span>
+                </div>
+              ) : null}
             </div>
           </PopoverPopup>
         </Popover>

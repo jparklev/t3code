@@ -498,8 +498,26 @@ export function ProviderAccount(props: {
     if (id === "signOut") void signOut();
     else if (id === "docs") openUrl(documentationUrl!);
     else if (id === "change") start();
-    else if (id.startsWith("method:")) start(id.slice("method:".length));
-    else {
+    else if (id.startsWith("method:")) {
+      const methodId = id.slice("method:".length);
+      const method = methods.find((entry) => entry.id === methodId);
+      if (
+        signedIn &&
+        provider.auth.type === "Tempo" &&
+        method?.description &&
+        method.id !== "register"
+      ) {
+        void confirm({
+          title: method.name,
+          message: method.description,
+          confirmText: m(msg("Continue")),
+        }).then((ok) => {
+          if (ok) start(methodId);
+        });
+        return;
+      }
+      start(methodId);
+    } else {
       const method = removableMethods.find((entry) => `remove:${entry.id}` === id);
       if (method !== undefined) void removeMethod(method);
     }

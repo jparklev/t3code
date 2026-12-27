@@ -65,7 +65,7 @@ import {
   threadFeedRunIsUnsettled,
 } from "@t3tools/client-runtime/work-log/thread-feed";
 import { resolveUserMessageGrouping } from "@t3tools/client-runtime/user-message";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { AuthOrchestrationOperateScope, AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ThreadGuestMessage } from "@t3tools/contracts/guestShare";
@@ -101,6 +101,8 @@ import {
 
 import { type MessageResolver, m as mNow, useLocale, useMessages } from "../../i18n/messages.ts";
 import { useIsFocused } from "../../lib/screenState.ts";
+import { openTabDetail } from "../../navigation/rootNavigation.ts";
+import { openModelPicker } from "../modelPicker/ModelPicker.tsx";
 import { reviewPrompt } from "../appStore/reviewPrompt.ts";
 import {
   SplitInspector,
@@ -499,6 +501,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
   const requests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(threadRef));
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const approval = requests?.approvals[0] ?? null;
   const userInput = requests?.userInputs[0] ?? null;
   const runControls = useThreadRunControls(threadRef);
@@ -1308,6 +1311,16 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
             thread={shell}
             environmentId={environmentId}
             onRetry={runControls.canResume && !missingWorkspace ? stableResume : null}
+            onManageTempo={
+              canManageProviders && shell.runtime
+                ? () =>
+                    openTabDetail("SettingsTab", "Provider", {
+                      environmentId,
+                      instanceId: shell.runtime!.providerInstanceId,
+                    })
+                : null
+            }
+            onSwitchModel={() => openModelPicker(threadRef)}
           />
         ) : null}
         <ChildThreadApprovals threadRef={threadRef} />
@@ -1350,6 +1363,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       accessory,
       approval,
       backgroundTasks.length,
+      canManageProviders,
       canOperate,
       canUseInspectorColumn,
       environmentId,

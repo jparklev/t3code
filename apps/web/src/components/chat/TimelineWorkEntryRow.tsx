@@ -16,10 +16,8 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { splitThreadNames } from "@t3tools/client-runtime/thread-origin";
 import { useSyncLayout } from "@legendapp/list/react";
 import { Link } from "@tanstack/react-router";
-import {
-  notificationChildThreadId,
-  isTempoRegistration,
-} from "@t3tools/client-runtime/state/thread-execution";
+import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import { TEMPO_REGISTRATION_CODE } from "@t3tools/shared/usageLimits";
 import {
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
@@ -510,7 +508,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     );
   }
   if (item?.type === "error" && item.status === "failed") {
-    const registration = isTempoRegistration(item.failure);
+    const registration = item.failure.code === TEMPO_REGISTRATION_CODE;
     const warning = item.failure.class === "usage_limit" || registration;
     const resetAt = item.failure.resetAt;
     const verificationUrl = item.failure.verificationUrl;

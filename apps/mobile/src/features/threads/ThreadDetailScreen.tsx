@@ -30,7 +30,12 @@ import type { useMissingWorkspace } from "./useThreadWorkspace";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { threadHandoffClosesComposer } from "@t3tools/client-runtime/state/peerLinks";
 import { ThreadHandoffCard } from "./ThreadHandoffCard";
-import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
+import {
+  StackActions,
+  useFocusEffect,
+  useIsFocused,
+  useNavigation,
+} from "@react-navigation/native";
 import { useStableCallback } from "../../lib/useStableCallback";
 import { useAppActive } from "../../lib/appState";
 import {
@@ -65,7 +70,7 @@ import {
 } from "../../lib/reserved-regions";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { AuthOrchestrationOperateScope, AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import type {
   EnvironmentId,
   MessageId,
@@ -204,7 +209,9 @@ import { threadStreamHaptics } from "./threadStreamHaptics";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { serverEnvironment } from "../../state/server";
-import { useEnvironmentScopeDenied } from "../../state/session";
+import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
+import { pushSettingsPage } from "../settings/settings-navigation";
+import type { ExistingThreadSettingsRouteParams } from "./ThreadSettingsSheet";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -743,6 +750,7 @@ function ThreadDetailBody(
     props.environmentId,
     AuthOrchestrationOperateScope,
   );
+  const canManageProviders = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
   const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
   const latestRun = props.selectedThread.latestRun;
   useFocusEffect(useCallback(() => reviewPrompt.threadShown(latestRun), [latestRun]));
@@ -2121,6 +2129,25 @@ function ThreadDetailBody(
                       thread={props.selectedThread}
                       environmentId={props.environmentId}
                       onRetry={props.onResumeQueue}
+                      onManageTempo={
+                        canManageProviders && props.selectedThread.runtime
+                          ? () =>
+                              pushSettingsPage(navigation, "SettingsProvider", {
+                                environmentId: props.environmentId,
+                                instanceId: props.selectedThread.runtime!.providerInstanceId,
+                              })
+                          : null
+                      }
+                      onSwitchModel={() => {
+                        Keyboard.dismiss();
+                        navigation.dispatch(
+                          StackActions.push("ThreadSettingsSheet", {
+                            environmentId: props.environmentId,
+                            threadId: props.selectedThread.id,
+                            draftKey: props.composerDraftKey ?? selectedThreadKey,
+                          } satisfies ExistingThreadSettingsRouteParams),
+                        );
+                      }}
                     />
                     <ChildThreadApprovals
                       threadRef={props.selectedThreadDetailRef}

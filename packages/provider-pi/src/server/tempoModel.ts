@@ -3,8 +3,10 @@ import { createModelCapabilities, getModelSelectionStringOptionValue } from "@t3
 
 export const tempoModelId = "deepseek/deepseek-v4.1-flash-1214";
 export const tempoRegistrationRequired = "Tempo key registration required.";
-const budgets = ["0.001", "0.00012", "0.005", "0.01"];
-const outputs = ["1024", "128", "512", "2048", "4096"];
+const budgets = ["0.00012", "0.001", "0.005", "0.01"];
+const defaultBudget = "0.001";
+const outputs = ["128", "512", "1024", "2048", "4096"];
+const defaultOutput = "1024";
 
 export const tempoModel = {
   slug: `t3-tempo/${tempoModelId}`,
@@ -16,21 +18,29 @@ export const tempoModel = {
         id: "tempoBudget",
         label: "Thread budget",
         type: "select",
-        options: budgets.map((id, i) => ({ id, label: `${id} MACH`, isDefault: i === 0 })),
+        options: budgets.map((id) => ({
+          id,
+          label: `${id} MACH`,
+          isDefault: id === defaultBudget,
+        })),
       },
       {
         id: "tempoOutput",
         label: "Output per call",
         type: "select",
-        options: outputs.map((id, i) => ({ id, label: `${id} tokens`, isDefault: i === 0 })),
+        options: outputs.map((id) => ({
+          id,
+          label: `${id} tokens`,
+          isDefault: id === defaultOutput,
+        })),
       },
     ],
   }),
 };
 
 export function tempoLimits(selection: ModelSelection) {
-  const budget = getModelSelectionStringOptionValue(selection, "tempoBudget") ?? budgets[0]!;
-  const output = getModelSelectionStringOptionValue(selection, "tempoOutput") ?? outputs[0]!;
+  const budget = getModelSelectionStringOptionValue(selection, "tempoBudget") ?? defaultBudget;
+  const output = getModelSelectionStringOptionValue(selection, "tempoOutput") ?? defaultOutput;
   if (
     selection.model !== tempoModel.slug ||
     !budgets.includes(budget) ||

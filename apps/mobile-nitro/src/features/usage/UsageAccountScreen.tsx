@@ -17,13 +17,13 @@ import {
   usageLimitDisplayPercent,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
-import { resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
+import { resetCreditChoices, tempoWindowSummary } from "@t3tools/shared/usageLimitsCopy";
 import { msg } from "gt-i18n";
 import { type ReactNode, useState } from "react";
 import { useRoute } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
-import { m as mNow, useMessages } from "../../i18n/messages.ts";
+import { m as mNow, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import type { UsageRoutes } from "../../routes.ts";
 import { environmentPresentations } from "../../state/environments.ts";
 import { preferencesAtom } from "../../state/preferences.ts";
@@ -173,6 +173,7 @@ export function UsageAccountScreen() {
   const showUsed = useAtomValue(preferencesAtom, (preferences) => preferences.usageLimitsShowUsed);
   const theme = useTheme();
   const m = useMessages();
+  const locale = useFormattingLocale();
   const { accountKey, windowId, windowKind, environmentIds } = useRoute()
     .params as UsageRoutes["UsageAccount"];
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
@@ -188,6 +189,7 @@ export function UsageAccountScreen() {
     .find((candidate) => candidate.driver === account?.driver)
     ?.windows.find((candidate) => candidate.id === windowId && candidate.kind === windowKind);
   const window = pool?.members.find((member) => member.account.key === accountKey)?.window;
+  const tempoSummary = window ? tempoWindowSummary(window, m, locale) : null;
   const evenPace = window ? paceRemainingPercent(window, now) : null;
   const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);
 
@@ -226,9 +228,16 @@ export function UsageAccountScreen() {
             ) : null}
           </View>
           <Card>
-            <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
-              {window.label}
-            </Text>
+            <View layout={{ gap: 2 }}>
+              <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+                {window.label}
+              </Text>
+              {tempoSummary ? (
+                <Text fontSize={12} color={theme.secondary}>
+                  {tempoSummary}
+                </Text>
+              ) : null}
+            </View>
             <Text fontSize={30} fontWeight="bold" color={theme.foreground}>
               {showUsed
                 ? m(

@@ -103,25 +103,24 @@ describe("thread execution presentation", () => {
       },
     };
     const projection = { ...v2Projection, runs: [failed], turnItems: [item] };
-    const legacy = {
+    const registration = {
       ...projection,
       turnItems: [
         {
           ...item,
           failure: {
-            class: "provider_error" as const,
-            code: null,
-            retryable: null,
-            message:
-              "OpenRouter declined sponsored registration. In Settings → Providers, open the Pi account menu and choose “Pay up to 0.006 pathUSD once”, then resend your prompt.",
+            class: "usage_limit" as const,
+            code: "tempo_registration_required",
+            retryable: false,
+            message: "Tempo key registration required.",
           },
         },
       ],
     };
-    const runtime = deriveThreadRuntime(legacy);
+    const runtime = deriveThreadRuntime(registration);
     expect(runtime?.lastErrorCode).toBe("tempo_registration_required");
-    expect(deriveUsageLimitNoticeRows(legacy)?.itemIds.has(item.id)).toBe(true);
-    expect(deriveResumableRunId(legacy, runtime)).toBeNull();
+    expect(deriveUsageLimitNoticeRows(registration)?.itemIds.has(item.id)).toBe(true);
+    expect(deriveResumableRunId(registration, runtime)).toBe(failed.id);
     expect(deriveThreadRuntime(projection)).toMatchObject({
       lastError: "Plan limit reached",
       lastErrorClass: "usage_limit",

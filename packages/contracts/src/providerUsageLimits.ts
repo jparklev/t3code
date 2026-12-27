@@ -26,6 +26,7 @@ export const ServerProviderUsageWindow = Schema.Struct({
     Schema.Struct({
       registered: Schema.Boolean,
       remaining: NonNegativeInt,
+      balance: Schema.optional(NonNegativeInt),
       typicalDeposit: Schema.optional(NonNegativeInt),
     }),
   ),

@@ -8,11 +8,29 @@ import * as Schema from "effect/Schema";
 import { tempoModelId } from "./tempoModel.ts";
 import { tempoDailyWindow, type TempoWallet } from "./tempoAuth.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { formatMach } from "@t3tools/shared/usageFormat";
 import { TEMPO_REGISTRATION_CODE } from "@t3tools/shared/usageLimits";
 import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import { tempoPayments, TempoError } from "./tempoPayments.ts";
 
 const isTempoError = Schema.is(TempoError);
+
+export function formatTempoTurnError(
+  error: unknown,
+  receipts: ReadonlyArray<Pick<OrchestrationV2PaymentReceipt, "usd">>,
+  previousCount: number,
+  existingError?: string,
+) {
+  let message = isTempoError(error) ? error.message : "Tempo request failed.";
+  if (existingError) return existingError;
+  if (receipts.length > previousCount) {
+    const settled = receipts.slice(previousCount).reduce((sum, r) => sum + r.usd, 0);
+    message += ` Tempo settled ${formatMach(settled)}. Retrying may charge again.`;
+  } else if (receipts.length === 0 && isTempoError(error) && error.uncharged) {
+    message += " Nothing was charged.";
+  }
+  return message;
+}
 
 export function tempoLedger(path: string) {
   const db = new NodeSqlite.DatabaseSync(path);
@@ -198,12 +216,7 @@ export async function makeTempoBridge(
           turn.limitCode = TEMPO_REGISTRATION_CODE;
         }
       }
-      let message = isTempoError(error) ? error.message : "Tempo request failed.";
-      if (turn.error) message = turn.error;
-      else if (turn.receipts.length > previous) {
-        const settled = turn.receipts.slice(previous).reduce((sum, r) => sum + r.usd, 0);
-        message += ` Tempo settled ${settled.toFixed(6)} MACH. Retrying may charge again.`;
-      }
+      const message = formatTempoTurnError(error, turn.receipts, previous, turn.error);
       turn.error = message;
       const json = JSON.stringify({ error: { message } });
       if (res.headersSent) res.end("data: " + json + "\n\n");

@@ -24,7 +24,8 @@ import {
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
-  cursorUsageWindowDetails,
+  tempoWindowSummary,
+  usageWindowDetails,
 } from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react-native";
 import { type ReactNode, use, useId, useState } from "react";
@@ -728,8 +729,7 @@ export function UsageLimitsSection({
         );
         const rows = windows.map((window) => ({
           window,
-          details:
-            pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined,
+          details: usageWindowDetails(window, pool, m, locale),
         }));
         const inlineHeading = rows.length === 1 && rows[0]?.details?.label === null;
         return (
@@ -840,6 +840,8 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
   const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);
   const [revealed, setRevealed] = useState(false);
   const gt = useGT();
+  const m = useMessages();
+  const locale = useFormattingLocale();
   return (
     <SettingsScreen title={gt({ context: "screen title" })`Account`}>
       <ScrollView
@@ -881,7 +883,14 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
               ) : null}
             </View>
             <View className="gap-3 rounded-[24px] border-continuous bg-grouped-card p-4">
-              <Text className="text-sm font-t3-medium text-foreground">{window.label}</Text>
+              <View className="gap-0.5">
+                <Text className="text-sm font-t3-medium text-foreground">{window.label}</Text>
+                {tempoWindowSummary(window, m, locale) ? (
+                  <Text className="text-xs text-foreground-muted tabular-nums">
+                    {tempoWindowSummary(window, m, locale)}
+                  </Text>
+                ) : null}
+              </View>
               <Text className="text-3xl font-t3-bold tabular-nums text-foreground">
                 {showUsed ? (
                   <T>

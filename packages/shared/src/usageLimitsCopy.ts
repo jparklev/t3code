@@ -12,11 +12,13 @@ import {
   collectLimitNotices as collectLimitNoticesWith,
   cursorUsageWindowDetails as cursorUsageWindowDetailsBase,
   type LimitPool,
+  type LimitPoolWindow,
   type LimitPresentations,
   limitsNotice as limitsNoticeWith,
   type ResetCreditChoice,
   resetCountdown,
 } from "./usageLimits.ts";
+import { formatMach } from "./usageFormat.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -48,6 +50,46 @@ export function cursorUsageWindowDetails(id: string, pool: LimitPool, resolve: M
     ...details,
     label: details.label === null ? null : resolve(copy.label),
     description: details.description === undefined ? undefined : resolve(copy.description),
+  };
+}
+
+/** @public */
+export function tempoWindowSummary(
+  window: Pick<ServerProviderUsageWindow, "tempo">,
+  resolve: M = mSource,
+  locale?: string,
+): string | null {
+  const tempo = window.tempo;
+  if (!tempo) return null;
+  const parts = [
+    resolve(msg`${{ amount: formatMach(tempo.remaining / 1e6, locale) }} left today`),
+    ...(tempo.balance !== undefined
+      ? [resolve(msg`Wallet ${{ balance: formatMach(tempo.balance / 1e6, locale) }}`)]
+      : []),
+  ];
+  return parts.join(" · ");
+}
+
+/** @public */
+export function usageWindowDetails(
+  window: LimitPoolWindow,
+  pool: LimitPool,
+  resolve: M = mSource,
+  locale?: string,
+): { readonly label: string | null; readonly description: string | undefined } | undefined {
+  if (pool.driver === "cursor") return cursorUsageWindowDetails(window.id, pool, resolve);
+  const tempoMembers = window.members.filter((member) => member.window.tempo !== undefined);
+  if (tempoMembers.length === 0) return undefined;
+  const multiple = tempoMembers.length > 1;
+  const descriptions = tempoMembers.flatMap((member) => {
+    const summary = tempoWindowSummary(member.window, resolve, locale);
+    if (!summary) return [];
+    const name = multiple ? (member.account.displayName ?? member.account.plan) : null;
+    return [name ? `${name}: ${summary}` : summary];
+  });
+  return {
+    label: resolve(msg("Tempo daily deposits")),
+    description: descriptions.join(" · "),
   };
 }
 

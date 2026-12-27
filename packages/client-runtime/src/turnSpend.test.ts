@@ -1,18 +1,23 @@
+import { mSource } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   formatModelPricing,
   formatReceiptTotal,
+  INITIAL_TEMPO_REGISTRATION_STATE,
   summarizeTurnSpend,
+  tempoDetails,
   tempoForecast,
   tempoRegistrationAction,
+  tempoThreadBudget,
+  type TempoRegistrationState,
 } from "./turnSpend.ts";
 
 it("offers retry without payment after another thread registered the key", async () => {
   let retries = 0;
   const action = tempoRegistrationAction(
     false,
-    "idle",
+    INITIAL_TEMPO_REGISTRATION_STATE,
     () => {},
     () => {
       throw new Error("already paid");
@@ -27,11 +32,86 @@ it("offers retry without payment after another thread registered the key", async
   expect(retries).toBe(1);
 });
 
-it("warns before a shared key runs out without blocking the next prompt", () => {
-  const window = { registered: true, remaining: 200, typicalDeposit: 120 };
-  expect(tempoForecast(window)).toBeTruthy();
-  expect(tempoForecast({ ...window, remaining: 0 })).toBeNull();
-  expect(tempoForecast({ ...window, remaining: 890 })).toBeNull();
+it("keeps Try again visible with the server message when registration fails", async () => {
+  let state: TempoRegistrationState = INITIAL_TEMPO_REGISTRATION_STATE;
+  let attempts = 0;
+  const runAction = () =>
+    tempoRegistrationAction(
+      true,
+      state,
+      (next) => {
+        state = next;
+      },
+      async () => {
+        attempts += 1;
+        return attempts === 1
+          ? ({
+              _tag: "Success",
+              value: {
+                phase: "failed",
+                message: "Not enough pathUSD for registration.",
+              },
+            } as never)
+          : ({ _tag: "Success", value: { phase: "succeeded" } } as never);
+      },
+      async () => {},
+      false,
+    );
+
+  await runAction().pay();
+  const failed = runAction();
+  expect(failed.visible).toBe(true);
+  expect(failed.label).toBe("Try again");
+  expect(failed.detail).toContain("Not enough pathUSD for registration.");
+  expect(failed.detail).toContain("0.006 pathUSD");
+
+  await failed.pay();
+  expect(attempts).toBe(2);
+  expect(state).toEqual({ phase: "done" });
+});
+
+it("falls back to the confirmation warning when registration times out in a non-failed phase", async () => {
+  let state: TempoRegistrationState = INITIAL_TEMPO_REGISTRATION_STATE;
+  const runAction = () =>
+    tempoRegistrationAction(
+      true,
+      state,
+      (next) => {
+        state = next;
+      },
+      async () =>
+        ({
+          _tag: "Success",
+          value: { phase: "starting", message: "Starting sign-in." },
+        }) as never,
+      async () => {},
+      false,
+    );
+
+  await runAction().pay();
+  const failed = runAction();
+  expect(failed.visible).toBe(true);
+  expect(failed.label).toBe("Try again");
+  expect(failed.detail).not.toContain("Starting sign-in.");
+  expect(failed.detail).toContain("Check your Tempo activity");
+  expect(failed.detail).toContain("0.006 pathUSD");
+});
+
+it("warns quietly before a shared key runs out and clears after reset", () => {
+  const window = {
+    tempo: { registered: true, remaining: 200, typicalDeposit: 120 },
+    resetsAt: "2026-12-28T17:00:00.000Z",
+  };
+  const before = Date.parse("2026-12-28T16:00:00.000Z");
+  const after = Date.parse("2026-12-28T17:00:01.000Z");
+  const warning = tempoForecast(window, before, "5:00 PM", "en");
+  expect(warning).toBeTruthy();
+  expect(mSource(warning!)).toBe("0.0002 MACH of Tempo deposits left today · Resets 5:00 PM");
+  expect(tempoForecast(window, after, "5:00 PM", "en")).toBeNull();
+  expect(tempoForecast({ ...window, tempo: { ...window.tempo, remaining: 0 } }, before)).toBeNull();
+  expect(
+    tempoForecast({ ...window, tempo: { ...window.tempo, remaining: 890 } }, before),
+  ).toBeNull();
 });
 
 const SHARE_URL =
@@ -51,7 +131,7 @@ describe("summarizeTurnSpend", () => {
       usd: 0.00036,
       services: ["OpenRouter"],
       transactionUrls: [],
-      tempo: { deposit: 500, remaining: 140 },
+      tempo: { deposit: 500, remaining: 140, allowance: 9500 },
     };
     const spend = summarizeTurnSpend([
       {
@@ -66,14 +146,23 @@ describe("summarizeTurnSpend", () => {
         },
       },
     ]);
-    expect(formatReceiptTotal(spend)).toBe("0.000480 MACH");
+    expect(formatReceiptTotal(spend)).toBe("0.00048 MACH");
     expect(spend.cost).toBeNull();
+    expect(tempoDetails(model, "en").map((row) => [mSource(row.label), row.value])).toEqual([
+      ["Deposit", "0.0005 MACH"],
+      ["Refunded", "0.00014 MACH"],
+    ]);
+    const budget = tempoThreadBudget(spend.receipts, "en");
+    expect(budget && [mSource(budget.label), budget.value]).toEqual([
+      "Thread budget left",
+      "0.00014 MACH",
+    ]);
     const mixed = summarizeTurnSpend([
       {
         paymentReceipts: [model, { url: SHARE_URL, usd: 0.01, services: [], transactionUrls: [] }],
       },
     ]);
-    expect(formatReceiptTotal(mixed, "en")).toBe("0.000360 MACH + $0.01");
+    expect(formatReceiptTotal(mixed, "en")).toBe("0.00036 MACH + $0.01");
   });
   it("sums billed costs across turns and deduplicates receipts by url", () => {
     const summary = summarizeTurnSpend([

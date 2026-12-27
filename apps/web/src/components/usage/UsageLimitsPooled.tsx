@@ -13,7 +13,7 @@ import {
   usageLimitDisplayPercent,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
-import { T, Var, useGT, useMessages, plural, part, msg } from "gt-react";
+import { T, Var, useGT, useMessages, plural, part } from "gt-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import {
   accessExpiry,
@@ -62,10 +62,10 @@ import {
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
-  cursorUsageWindowDetails,
   formatDuration,
   formatResetsIn,
   resetCreditChoices,
+  usageWindowDetails,
 } from "@t3tools/shared/usageLimitsCopy";
 
 export function accountInitials(email: string): string {
@@ -827,6 +827,7 @@ function PoolSection({
   const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
   const windows = displayLimitWindows(pool);
   const m = useMessages();
+  const locale = useFormattingLocale();
   return (
     <section className="flex flex-col gap-3">
       <div className="flex items-center gap-1">
@@ -845,15 +846,7 @@ function PoolSection({
         ))}
       </div>
       {windows.map((window) => {
-        const details =
-          pool.driver === "cursor"
-            ? cursorUsageWindowDetails(window.id, pool, m)
-            : window.members.some((member) => member.window.tempo)
-              ? {
-                  label: m(msg("Tempo daily deposits")),
-                  description: window.members.map((member) => member.window.label).join(" · "),
-                }
-              : undefined;
+        const details = usageWindowDetails(window, pool, m, locale);
         return (
           <PoolWindowCard
             key={`${window.kind}:${window.id}`}

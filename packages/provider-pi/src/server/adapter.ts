@@ -4420,7 +4420,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             const limits = bridge ? tempoLimits(turnInput.modelSelection) : undefined;
             if (bridge && !limits)
               return yield* protocolError(
-                "Select DeepSeek and a supported Tempo budget and output limit.",
+                "Select DeepSeek and a supported Tempo budget and Output per call.",
               );
             if (!continuation) yield* applySelection(turnInput.modelSelection);
             yield* syncBackgroundCompaction(continuation);

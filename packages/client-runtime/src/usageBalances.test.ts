@@ -19,12 +19,13 @@ describe("usageBalances", () => {
           { unit: "USD", amount: -1.25 },
           { unit: "USD", amount: 0.004 },
           { unit: "MACH", amount: 4.997 },
+          { unit: "MACH", amount: 0.009 },
           { unit: "OUSD", amount: 0.002 },
           { unit: "USDC.e", amount: null },
         ],
         "en-US",
       ),
-    ).toBe("$7.42 · -$1.25 · <$0.01 · 5.00 MACH · <0.01 OUSD · - USDC.e");
+    ).toBe("$7.42 · -$1.25 · <$0.01 · 4.997 MACH · 0.009 MACH · <0.01 OUSD · - USDC.e");
   });
 
   it("collects only balance-bearing HTTP quota accounts and preserves source errors", () => {

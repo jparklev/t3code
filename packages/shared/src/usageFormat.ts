@@ -121,6 +121,32 @@ export function formatCostUsd(value: number, locale?: string): string {
   return numberFormatter(resolvedLocale, true).format(value);
 }
 
+const machFormatters = new Map<string, Intl.NumberFormat>();
+
+function machFormatter(locale: string): Intl.NumberFormat {
+  let formatter = machFormatters.get(locale);
+  if (formatter === undefined) {
+    formatter = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 6,
+    });
+    machFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
+
+export function formatMach(value: number, locale?: string): string {
+  if (!Number.isFinite(value)) return "- MACH";
+  const normalized = value === 0 ? 0 : value;
+  const resolvedLocale = formatLocale(locale);
+  const abs = Math.abs(normalized);
+  if (abs > 0 && abs < 0.000001) {
+    const tiny = machFormatter(resolvedLocale).format(0.000001);
+    return `${normalized < 0 ? `-<${tiny}` : `<${tiny}`} MACH`;
+  }
+  return `${machFormatter(resolvedLocale).format(normalized)} MACH`;
+}
+
 export function formatCount(value: number, locale?: string): string {
   return numberFormatter(formatLocale(locale), false).format(Math.round(value));
 }

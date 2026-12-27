@@ -700,9 +700,13 @@ function SignInMethodItems({
   readonly onStart: (methodId: string) => void;
 }) {
   const sharedDescription =
-    methods.length > 1 && methods.every((method) => method.description === methods[0]?.description)
-      ? methods[0]?.description
-      : null;
+    methods.find(
+      (method, index) =>
+        Boolean(method.description) &&
+        methods.some(
+          (other, otherIndex) => otherIndex !== index && other.description === method.description,
+        ),
+    )?.description ?? null;
   return (
     <MenuGroup>
       <MenuGroupLabel>{label}</MenuGroupLabel>
@@ -713,7 +717,7 @@ function SignInMethodItems({
         <MenuItem key={method.id} onClick={() => onStart(method.id)}>
           <span className="min-w-0">
             {method.name}
-            {method.description && !sharedDescription ? (
+            {method.description && method.description !== sharedDescription ? (
               <span className="block text-xs text-pretty text-muted-foreground">
                 {method.description}
               </span>

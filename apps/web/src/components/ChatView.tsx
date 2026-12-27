@@ -3237,6 +3237,7 @@ export default function ChatView(props: ChatViewProps) {
                     search: { environmentId, instanceId: serverRuntime.providerInstanceId },
                   })
               : null,
+          onSwitchModel: () => composerRef.current?.openModelPicker(),
           resetAt: limitRecoveryResetAt,
           isRetry: limitRecoveryResetAt !== (activeThreadShell.runtime?.usageLimitResetAt ?? null),
           stoppedAt:

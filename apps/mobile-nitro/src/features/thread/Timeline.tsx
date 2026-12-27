@@ -9,10 +9,8 @@ import {
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { formatMessageTimestamp } from "@t3tools/shared/messageTimestamp";
 import { commandNotificationLabel } from "@t3tools/shared/toolActivity";
-import {
-  notificationChildThreadId,
-  isTempoRegistration,
-} from "@t3tools/client-runtime/state/thread-execution";
+import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import { TEMPO_REGISTRATION_CODE } from "@t3tools/shared/usageLimits";
 import {
   type SubagentThreadTarget,
   subagentThreadTarget,
@@ -77,7 +75,7 @@ import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 import type { View as NativeView } from "nitro-ui-renderer/hybrids";
 
-import { m as mNow, useMessages } from "../../i18n/messages.ts";
+import { m as mNow, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { openScheduledTask } from "../../navigation/rootNavigation.ts";
 import { copyText, openUrl } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
@@ -110,11 +108,12 @@ import {
   formatReceiptTotal,
   formatReceiptAmount,
   tempoDetails,
+  tempoThreadBudget,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 
 import { ForkButton } from "./ForkButton.tsx";
-import { showAlert } from "../../ui/uikit.ts";
+import { chooseOption, showAlert } from "../../ui/uikit.ts";
 import { GuestBubbleTint, GuestMessageName } from "./guestMessageStyle.tsx";
 import { MessageMarkdown, useThreadLinkPress } from "./MessageMarkdown.tsx";
 import { useLinkedThreadReach } from "./ThreadAgentsScreen.tsx";
@@ -1084,6 +1083,7 @@ const AssistantSpend = memo(function AssistantSpend(props: {
   const { projectedItem, threadRef } = props;
   const theme = useTheme();
   const m = useMessages();
+  const locale = useFormattingLocale();
   const sourceRef = useMemo(
     () =>
       projectedItem.sourceThreadId === threadRef.threadId
@@ -1105,40 +1105,71 @@ const AssistantSpend = memo(function AssistantSpend(props: {
   if (spend === null || (spend.cost === null && spend.receipts.length === 0)) return null;
 
   const openReceiptDetails = () => {
-    const firstReceipt = spend.receipts[0];
-    if (!firstReceipt) return;
-    const summary = spend.receipts
-      .map((receipt) => {
-        const label = receipt.services.length > 0 ? receipt.services.join(", ") : "Mercator";
-        return [
-          `${label}: ${formatReceiptAmount(receipt)}`,
-          ...tempoDetails(receipt).map((detail) => `${m(detail.label)} · ${detail.value}`),
-        ].join("\n");
-      })
-      .join("\n");
-    const urls: Array<string> = [firstReceipt.url];
-    const actions: Array<{ readonly title: string; readonly style?: "default" | "cancel" }> = [
-      { title: m(firstReceipt.tempo ? turnSpendCopy.viewTransaction : turnSpendCopy.viewReceipt) },
-    ];
-    const firstTx = firstReceipt.transactionUrls[0];
-    if (firstTx) {
-      urls.push(firstTx);
-      actions.push({ title: m(turnSpendCopy.viewTransaction) });
+    if (spend.receipts.length === 0) return;
+    const threadBudget = tempoThreadBudget(spend.receipts, locale);
+    const lines = spend.receipts.map((receipt) => {
+      const label = receipt.services.length > 0 ? receipt.services.join(", ") : "Mercator";
+      return [
+        `${label}: ${formatReceiptAmount(receipt, locale)}`,
+        ...tempoDetails(receipt, locale).map((detail) => `${m(detail.label)} · ${detail.value}`),
+      ].join("\n");
+    });
+    if (threadBudget) lines.push(`${m(threadBudget.label)} · ${threadBudget.value}`);
+    const summary = lines.join("\n\n");
+    const links: Array<{ readonly title: string; readonly url: string }> = [];
+    const multiple = spend.receipts.length > 1;
+    spend.receipts.forEach((receipt, index) => {
+      const baseTitle = m(
+        receipt.tempo ? turnSpendCopy.viewTransaction : turnSpendCopy.viewReceipt,
+      );
+      links.push({
+        title: multiple ? `${baseTitle} (${index + 1})` : baseTitle,
+        url: receipt.url,
+      });
+      receipt.transactionUrls.forEach((txUrl, txIndex) => {
+        const txTitle = m(turnSpendCopy.viewTransaction);
+        links.push({
+          title:
+            multiple || receipt.transactionUrls.length > 1
+              ? `${txTitle} (${multiple ? `${index + 1}.${txIndex + 1}` : txIndex + 1})`
+              : txTitle,
+          url: txUrl,
+        });
+      });
+    });
+    const first = links[0];
+    if (!first) return;
+    if (links.length === 1) {
+      void showAlert(m(turnSpendCopy.receiptsLabel), summary, [
+        { title: first.title },
+        { title: m(msg("Close")), style: "cancel" },
+      ]).then((index) => {
+        if (index === 0) void openUrl(first.url);
+      });
+      return;
     }
-    actions.push({ title: m(msg("Close")), style: "cancel" });
-    void showAlert(m(turnSpendCopy.receiptsLabel), summary, actions).then((index) => {
-      const targetUrl = urls[index];
-      if (targetUrl) void openUrl(targetUrl);
+    void showAlert(m(turnSpendCopy.receiptsLabel), summary, [
+      { title: m(msg("Open links")) },
+      { title: m(msg("Close")), style: "cancel" },
+    ]).then((index) => {
+      if (index !== 0) return;
+      void chooseOption(
+        m(turnSpendCopy.receiptsLabel),
+        links.map((link) => ({ title: link.title, selected: false })),
+      ).then((picked) => {
+        const target = links[picked];
+        if (target) void openUrl(target.url);
+      });
     });
   };
 
-  const formattedReceiptsTotal = formatReceiptTotal(spend);
+  const formattedReceiptsTotal = formatReceiptTotal(spend, locale);
 
   return (
     <>
       {spend.cost !== null ? (
         <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
-          {formatTurnSpendCost(spend.cost)}
+          {formatTurnSpendCost(spend.cost, locale)}
         </Text>
       ) : null}
       {spend.receipts.length > 0 ? (
@@ -1636,7 +1667,7 @@ function ErrorRow(props: { readonly row: ThreadFeedActivity }) {
   const { copyWorkRow } = useActions();
   const item = props.row.projectedItem.item;
   if (item.type !== "error") return null;
-  const registration = isTempoRegistration(item.failure);
+  const registration = item.failure.code === TEMPO_REGISTRATION_CODE;
   const warning = item.failure.class === "usage_limit" || registration;
   const resetAt = item.failure.resetAt;
   const resetTime = resetAt

@@ -9,6 +9,7 @@ import { tempo } from "viem/chains";
 import { Actions } from "viem/tempo";
 import { mach, tempoDailyWindow, type TempoWallet } from "./tempoAuth.ts";
 import { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { formatMach } from "@t3tools/shared/usageFormat";
 import { acquireTempoWallet, connect } from "./tempoWallet.ts";
 import { tempoModelId, tempoRegistrationRequired } from "./tempoModel.ts";
 
@@ -21,6 +22,7 @@ export class TempoError extends Schema.TaggedError<TempoError>()("TempoError", {
   message: Schema.String,
   dailyLimit: Schema.optional(ServerProviderUsageWindow),
   registrationRequired: Schema.optional(Schema.Literal(true)),
+  uncharged: Schema.optional(Schema.Literal(true)),
 }) {}
 
 interface TempoCall {
@@ -50,7 +52,7 @@ export function tempoDeposit(
 ) {
   if (amount > cap)
     throw new TempoError({
-      message: `OpenRouter needs a ${(amount / 1e6).toFixed(6)} MACH deposit. This thread has ${(cap / 1e6).toFixed(6)} MACH left. Raise the budget in the model picker to continue.`,
+      message: `OpenRouter needs a ${formatMach(amount / 1e6)} deposit. This thread has ${formatMach(cap / 1e6)} left. Raise the budget in the model picker to continue.`,
     });
   if (BigInt(amount) > remaining)
     throw new TempoError({
@@ -59,7 +61,8 @@ export function tempoDeposit(
     });
   if (BigInt(amount) > balance)
     throw new TempoError({
-      message: "Insufficient MACH for the OpenRouter quote. No payment sent for this request.",
+      message: `Your Tempo wallet has ${formatMach(Number(balance) / 1e6)}. This message needs a ${formatMach(amount / 1e6)} deposit.`,
+      uncharged: true,
     });
   // The key cannot top up. Leave room for a final voucher and, with tools, a follow-up.
   return Math.min(amount * (tools ? 3 : 2), cap, Number(remaining), Number(balance));
@@ -303,7 +306,7 @@ function openSession(
       } catch (error) {
         if (error instanceof Error && error.message.startsWith("requested voucher amount "))
           throw new TempoError({
-            message: `OpenRouter requested more than the ${(deposit / 1e6).toFixed(6)} MACH deposit.`,
+            message: `OpenRouter requested more than the ${formatMach(deposit / 1e6)} deposit.`,
           });
         throw error;
       } finally {
@@ -373,7 +376,7 @@ export function tempoPayments() {
           message:
             remaining === 0n
               ? "Tempo daily deposit limit reached. Refunds return to your wallet but still count toward the daily limit."
-              : `Tempo needs a ${(quote.amount / 1e6).toFixed(6)} MACH deposit. You have ${(Number(remaining) / 1e6).toFixed(6)} MACH left today. Try a lower output limit.`,
+              : `Tempo needs a ${formatMach(quote.amount / 1e6)} deposit. You have ${formatMach(Number(remaining) / 1e6)} left today. Try a lower Output per call.`,
         });
       if (remaining === 0n)
         throw new TempoError({

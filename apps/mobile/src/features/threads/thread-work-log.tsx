@@ -114,10 +114,8 @@ import {
   workEntryViewedImageDimensions,
   workEntryViewedImagePath,
 } from "@t3tools/client-runtime/work-log/presentation";
-import {
-  notificationChildThreadId,
-  isTempoRegistration,
-} from "@t3tools/client-runtime/state/thread-execution";
+import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import { TEMPO_REGISTRATION_CODE } from "@t3tools/shared/usageLimits";
 import type { FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { FilePreviewGallery } from "../../components/ui/FilePreviewGallery";
 import { ThreadMarkdownImage } from "./ThreadMarkdownImage";
@@ -1256,7 +1254,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   );
   const failureItem = row.projectedItem.item;
   if (failureItem.type === "error" && failureItem.status === "failed") {
-    const registration = isTempoRegistration(failureItem.failure);
+    const registration = failureItem.failure.code === TEMPO_REGISTRATION_CODE;
     const warning = failureItem.failure.class === "usage_limit" || registration;
     const timestamp = new Date(row.createdAt);
     const resetAt = failureItem.failure.resetAt;

@@ -4,6 +4,7 @@ import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
   OPENROUTER_CREDITS_CODE,
+  TEMPO_DAILY_LIMIT_CODE,
 } from "@t3tools/shared/usageLimits";
 import type { ReactNode } from "react";
 import { act } from "react";
@@ -36,6 +37,7 @@ vi.mock("../../components/ui/Button", () => ({
 vi.mock("../../state/threads", () => ({ threadEnvironment: { updateMetadata: {} } }));
 vi.mock("../../state/server", () => ({ serverEnvironment: {} }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("../../i18n/formattingLocale", () => ({ useFormattingLocale: () => "en" }));
 
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 
@@ -45,6 +47,7 @@ function failedThread(
   resetAt: string | null,
   lastErrorCode?: string,
   lastErrorClass = "usage_limit",
+  lastError?: string,
 ): EnvironmentThreadShell {
   return {
     id: "thread-1",
@@ -52,7 +55,13 @@ function failedThread(
     snoozedUntil: null,
     latestRun: { runId: "run-1", completedAt: new Date(0).toISOString() },
     limitRecovery: null,
-    runtime: { status: "failed", lastErrorClass, lastErrorCode, usageLimitResetAt: resetAt },
+    runtime: {
+      status: "failed",
+      lastErrorClass,
+      lastErrorCode,
+      lastError,
+      usageLimitResetAt: resetAt,
+    },
   } as unknown as EnvironmentThreadShell;
 }
 
@@ -104,4 +113,33 @@ describe("UsageLimitRecoveryCard", () => {
       );
     },
   );
+
+  it("shows Manage limit and Switch model on a Tempo daily deposits recovery card", () => {
+    using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
+    vi.useFakeTimers({ now: 0 });
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+    act(() =>
+      root.render(
+        <UsageLimitRecoveryCard
+          thread={failedThread(
+            null,
+            TEMPO_DAILY_LIMIT_CODE,
+            "usage_limit",
+            "Tempo needs a 0.0003 deposit. You have 0.0001 MACH left today.",
+          )}
+          environmentId={"env-1" as EnvironmentId}
+          onManageTempo={() => {}}
+          onSwitchModel={() => {}}
+        />,
+      ),
+    );
+    expect(container.textContent).toContain("Tempo daily deposits");
+    expect(container.textContent).toContain("0.0001 MACH left today");
+    expect([...container.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
+      "Manage limit",
+      "Switch model",
+    ]);
+  });
 });

@@ -1,10 +1,11 @@
 import {
   formatResetDate,
+  INITIAL_TEMPO_REGISTRATION_STATE,
   tempoDepositRecovery,
   tempoRegistrationAction,
   tempoAllowance,
   tempoLimitCopy,
-  type TempoRegistrationPhase,
+  type TempoRegistrationState,
 } from "@t3tools/client-runtime/turn-spend";
 import { useAtomValue } from "@effect/atom-react";
 import { serverEnvironment } from "../../state/server.ts";
@@ -30,7 +31,7 @@ import { msg } from "gt-i18n";
 import { useState } from "react";
 import { Text, View } from "nitro-ui-renderer";
 
-import { m as mNow, useMessages } from "../../i18n/messages.ts";
+import { m as mNow, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { copyText, t3Platform } from "../../platform/native.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { useDeadlinePassed, useNowAfter } from "../../state/threadList.ts";
@@ -47,6 +48,8 @@ export function UsageLimitRecoveryCard(props: {
   readonly thread: EnvironmentThreadShell;
   readonly environmentId: EnvironmentId;
   readonly onRetry: (() => Promise<void>) | null;
+  readonly onManageTempo?: (() => void) | null;
+  readonly onSwitchModel?: (() => void) | null;
 }) {
   if (props.thread.runtime?.status !== "failed" || !props.thread.latestRun?.runId) return null;
   if (props.thread.runtime.lastErrorCode === TEMPO_REGISTRATION_CODE) {
@@ -65,10 +68,13 @@ export function UsageLimitRecoveryCard(props: {
 function UsageLimitRecoveryCardContent(props: {
   readonly thread: EnvironmentThreadShell;
   readonly environmentId: EnvironmentId;
+  readonly onManageTempo?: (() => void) | null;
+  readonly onSwitchModel?: (() => void) | null;
 }) {
   const theme = useTheme();
   const m = useMessages();
-  const { thread, environmentId } = props;
+  const locale = useFormattingLocale();
+  const { thread, environmentId, onManageTempo, onSwitchModel } = props;
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -101,7 +107,8 @@ function UsageLimitRecoveryCardContent(props: {
   const workspaceLimit = code === CHATGPT_WORKSPACE_USAGE_LIMIT_CODE;
   const chatGptLimit = workspaceLimit || code === CHATGPT_USAGE_LIMIT_CODE;
   const openRouterCredits = code === OPENROUTER_CREDITS_CODE;
-  const namedNotice = chatGptLimit || openRouterCredits;
+  const tempo = tempoDepositRecovery(thread.runtime);
+  const namedNotice = chatGptLimit || openRouterCredits || tempo !== null;
   if (
     thread.runtime?.status !== "failed" ||
     // Older servers report ChatGPT sharing limits as provider errors.
@@ -114,7 +121,7 @@ function UsageLimitRecoveryCardContent(props: {
   const isRetry = resetAt !== (thread.runtime.usageLimitResetAt ?? null);
   const retryPending = displayPassed && isRetry;
   const shownAt = resumesUpcoming ? displayAt : resetAt;
-  const resetDate = shownAt ? formatResetDate(shownAt) : null;
+  const resetDate = shownAt ? formatResetDate(shownAt, locale) : null;
   const resetText = retryPending
     ? m(msg("Waiting to retry."))
     : resetDate === null
@@ -124,7 +131,6 @@ function UsageLimitRecoveryCardContent(props: {
         : resetPassed
           ? m(msg`Reset ${{ date: resetDate }}.`)
           : m(msg`Resets ${{ date: resetDate }}.`);
-  const tempo = tempoDepositRecovery(thread.runtime);
   const snoozed =
     limitRecoveryOwnsSnooze({ runId, resetAt, recovery, snoozedUntil: thread.snoozedUntil }) &&
     !resetPassed;
@@ -242,20 +248,25 @@ function UsageLimitRecoveryCardContent(props: {
       <View layout={{ flex: 1, gap: 4 }}>
         {namedNotice ? (
           <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
-            {openRouterCredits
-              ? m(msg("OpenRouter is out of credits"))
-              : m(msg("ChatGPT usage limit reached"))}
+            {tempo
+              ? m(tempoLimitCopy.depositsTitle)
+              : openRouterCredits
+                ? m(msg("OpenRouter is out of credits"))
+                : m(msg("ChatGPT usage limit reached"))}
           </Text>
         ) : null}
         <Text fontSize={14} color={namedNotice ? theme.muted : theme.warningForeground}>
-          {tempo ? [tempo, resetText].join(" ") : message}
+          {tempo ? [tempo, resetText].filter(Boolean).join(" ") : message}
         </Text>
         {workspaceLimit && isRetry && resumes && resetText !== null ? (
           <Text fontSize={14} color={theme.muted}>
             {resetText}
           </Text>
         ) : null}
-        {namedNotice || canSchedule ? (
+        {chatGptLimit ||
+        openRouterCredits ||
+        (tempo && (onManageTempo || onSwitchModel)) ||
+        canSchedule ? (
           // The margins cancel the 44 pt touch height so the links sit 8 pt under the text.
           <View
             layout={{
@@ -266,8 +277,22 @@ function UsageLimitRecoveryCardContent(props: {
               marginBottom: -12,
             }}
           >
-            {namedNotice ? (
+            {chatGptLimit || openRouterCredits ? (
               <RecoveryAction label={action.label} disabled={actionPending} onPress={action.run} />
+            ) : null}
+            {tempo && onManageTempo ? (
+              <RecoveryAction
+                label={m(tempoLimitCopy.manage)}
+                disabled={false}
+                onPress={onManageTempo}
+              />
+            ) : null}
+            {tempo && onSwitchModel ? (
+              <RecoveryAction
+                label={m(tempoLimitCopy.switchModel)}
+                disabled={false}
+                onPress={onSwitchModel}
+              />
             ) : null}
             {canSchedule ? (
               <>
@@ -316,11 +341,11 @@ function TempoRegistration({
   const provider = useAtomValue(serverEnvironment.providersValueAtom(environmentId))?.find(
     (p) => p.instanceId === instanceId,
   );
-  const [phase, setPhase] = useState<TempoRegistrationPhase>("idle");
+  const [state, setState] = useState<TempoRegistrationState>(INITIAL_TEMPO_REGISTRATION_STATE);
   const action = tempoRegistrationAction(
     allowed,
-    phase,
-    setPhase,
+    state,
+    setState,
     () =>
       runAtomCommand(
         appAtomRegistry,
@@ -330,21 +355,31 @@ function TempoRegistration({
       ),
     onRetry,
     tempoAllowance(provider)?.registered === true,
+    m,
   );
   return (
-    <View layout={{ gap: 4, padding: 12 }}>
+    <View
+      layout={{ gap: 4, padding: 12, borderWidth: 1 }}
+      style={{
+        background: theme.screen,
+        borderColor: colorWithAlpha(theme.warningForeground, 0x40 / 255),
+        cornerRadius: 12,
+      }}
+    >
       <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
         {m(tempoLimitCopy.registration)}
       </Text>
       <Text fontSize={14} color={theme.muted}>
-        {m(action.detail)}
+        {action.detail}
       </Text>
       {action.visible && (
-        <RecoveryAction
-          label={m(action.label)}
-          disabled={action.pending}
-          onPress={() => void action.pay()}
-        />
+        <View layout={{ flexDirection: "row", marginTop: -8, marginBottom: -12 }}>
+          <RecoveryAction
+            label={action.label}
+            disabled={action.pending}
+            onPress={() => void action.pay()}
+          />
+        </View>
       )}
     </View>
   );

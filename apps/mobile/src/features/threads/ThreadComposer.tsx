@@ -18,10 +18,11 @@ import {
   formatResetDate,
   tempoDepositReset,
   tempoForecast,
-  tempoAllowance,
   tempoLimitCopy,
   tempoDepositRecovery,
+  tempoWindow,
 } from "@t3tools/client-runtime/turn-spend";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { useDeadlinePassed } from "../../lib/clock";
 import { pushSettingsPage } from "../settings/settings-navigation";
 import type { EnvironmentId, MessageId } from "@t3tools/contracts/baseSchemas";
@@ -717,15 +718,27 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     messages,
   );
   const contextImports = useAtomValue(composerContextImportsAtom);
+  const formattingLocale = useFormattingLocale();
+  const tempoWin = tempoWindow(selectedProviderStatus);
   const tempoReset = tempoDepositReset(selectedProviderStatus);
-  const forecast =
-    queuedEdit === null && !props.redirectsApproval
-      ? tempoForecast(tempoAllowance(selectedProviderStatus))
-      : null;
+  const tempoWinResetMs = tempoWin?.resetsAt ? Date.parse(tempoWin.resetsAt) : null;
+  const tempoWinResetPassed = useDeadlinePassed(tempoWinResetMs);
   const resetPassed = useDeadlinePassed(tempoReset);
   const canManageProviders = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
   const tempoBlocked =
     tempoReset !== null && !resetPassed && queuedEdit === null && !props.redirectsApproval;
+  const hasTempoRecovery = Boolean(tempoDepositRecovery(props.selectedThread.runtime));
+  const forecast =
+    !tempoBlocked && !hasTempoRecovery && queuedEdit === null && !props.redirectsApproval
+      ? tempoForecast(
+          tempoWin,
+          tempoWinResetMs !== null && tempoWinResetPassed ? tempoWinResetMs : 0,
+          tempoWin?.resetsAt && !tempoWinResetPassed
+            ? formatResetDate(tempoWin.resetsAt, formattingLocale)
+            : null,
+          formattingLocale,
+        )
+      : null;
   const sendBlockedReason =
     (queuedEdit?.saving === true ? gt`Saving…` : null) ??
     props.sendBlockedReason ??
@@ -1099,21 +1112,15 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
             {dictationError}
           </ComposerPopoverAnchor>
         ) : null}
-        {tempoBlocked || forecast ? (
+        {tempoBlocked && !hasTempoRecovery ? (
           <View accessibilityRole="alert" className="gap-1 px-2">
-            {tempoDepositRecovery(props.selectedThread.runtime) ? null : (
-              <>
-                <Text className="text-sm font-t3-medium text-foreground">
-                  {messages(forecast ?? tempoLimitCopy.reached)}
-                </Text>
-                {tempoBlocked ? (
-                  <Text className="text-sm text-foreground-muted">
-                    {messages(tempoLimitCopy.resets(formatResetDate(tempoReset)))} ·{" "}
-                    {messages(tempoLimitCopy.explanation)}
-                  </Text>
-                ) : null}
-              </>
-            )}
+            <Text className="text-sm font-t3-medium text-foreground">
+              {messages(tempoLimitCopy.depositsTitle)}
+            </Text>
+            <Text className="text-sm text-foreground-muted">
+              {messages(tempoLimitCopy.resets(formatResetDate(tempoReset, formattingLocale)))} ·{" "}
+              {messages(tempoLimitCopy.explanation)}
+            </Text>
             <View className="flex-row flex-wrap gap-2">
               {canManageProviders && (
                 <Button
@@ -1136,6 +1143,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
               />
             </View>
           </View>
+        ) : forecast ? (
+          <Text className="px-2 text-xs text-foreground-muted">{messages(forecast)}</Text>
         ) : null}
         {modelUnavailable ? (
           <Button

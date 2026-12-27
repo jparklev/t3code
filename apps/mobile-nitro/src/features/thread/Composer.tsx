@@ -38,8 +38,8 @@ import {
   formatResetDate,
   tempoDepositReset,
   tempoForecast,
-  tempoAllowance,
   tempoLimitCopy,
+  tempoWindow,
 } from "@t3tools/client-runtime/turn-spend";
 import { useDeadlinePassed } from "../../state/threadList.ts";
 import {
@@ -1202,11 +1202,11 @@ export const Composer = memo(function Composer(props: {
     fork: local.handlesFork,
     freshSession: local.offersFreshSession && !redirectsApproval,
   });
+  const formattingLocale = useFormattingLocale();
+  const tempoWin = tempoWindow(local.provider);
   const tempoReset = tempoDepositReset(local.provider);
-  const forecast =
-    queuedEdit === null && !redirectsApproval && !props.run?.userInput
-      ? tempoForecast(tempoAllowance(local.provider))
-      : null;
+  const tempoWinResetMs = tempoWin?.resetsAt ? Date.parse(tempoWin.resetsAt) : null;
+  const tempoWinResetPassed = useDeadlinePassed(tempoWinResetMs);
   const resetPassed = useDeadlinePassed(tempoReset);
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const tempoBlocked =
@@ -1215,6 +1215,21 @@ export const Composer = memo(function Composer(props: {
     queuedEdit === null &&
     !redirectsApproval &&
     !props.run?.userInput;
+  const forecast =
+    !tempoBlocked &&
+    !props.run?.hasTempoRecovery &&
+    queuedEdit === null &&
+    !redirectsApproval &&
+    !props.run?.userInput
+      ? tempoForecast(
+          tempoWin,
+          tempoWinResetMs !== null && tempoWinResetPassed ? tempoWinResetMs : 0,
+          tempoWin?.resetsAt && !tempoWinResetPassed
+            ? formatResetDate(tempoWin.resetsAt, formattingLocale)
+            : null,
+          formattingLocale,
+        )
+      : null;
   const sendBlocked =
     workspaceBlocked ||
     attachmentBlock !== null ||
@@ -2009,21 +2024,15 @@ export const Composer = memo(function Composer(props: {
           {advisory.message}
         </Text>
       ) : null}
-      {tempoBlocked || forecast ? (
+      {tempoBlocked && !props.run?.hasTempoRecovery ? (
         <View layout={{ paddingLeft: 16, paddingRight: 16, gap: 4 }}>
-          {props.run?.hasTempoRecovery ? null : (
-            <>
-              <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
-                {m(forecast ?? tempoLimitCopy.reached)}
-              </Text>
-              {tempoBlocked ? (
-                <Text fontSize={13} color={theme.muted}>
-                  {m(tempoLimitCopy.resets(formatResetDate(tempoReset)))} ·{" "}
-                  {m(tempoLimitCopy.explanation)}
-                </Text>
-              ) : null}
-            </>
-          )}
+          <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+            {m(tempoLimitCopy.depositsTitle)}
+          </Text>
+          <Text fontSize={13} color={theme.muted}>
+            {m(tempoLimitCopy.resets(formatResetDate(tempoReset, formattingLocale)))} ·{" "}
+            {m(tempoLimitCopy.explanation)}
+          </Text>
           <View layout={{ flexDirection: "row", gap: 16 }}>
             {canManageProviders && local.provider && (
               <Pressable
@@ -2049,6 +2058,12 @@ export const Composer = memo(function Composer(props: {
               </Text>
             </Pressable>
           </View>
+        </View>
+      ) : forecast ? (
+        <View layout={{ paddingLeft: 16, paddingRight: 16 }}>
+          <Text fontSize={12} color={theme.muted}>
+            {m(forecast)}
+          </Text>
         </View>
       ) : null}
       {modelUnavailable ? (

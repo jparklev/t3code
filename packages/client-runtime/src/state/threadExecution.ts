@@ -7,10 +7,6 @@ import {
   usageLimitRunPresentedAsLatest,
   usageLimitNoticeResetAt,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import {
-  LEGACY_TEMPO_REGISTRATION_ERROR,
-  TEMPO_REGISTRATION_CODE,
-} from "@t3tools/shared/usageLimits";
 import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_DISPLAY_NAMES, type ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -524,17 +520,6 @@ export function deriveThreadRuntime(
     : { ...runtime, updatedAt: DateTime.formatIso(projection.updatedAt) };
 }
 
-export function isTempoRegistration(
-  failure: NonNullable<ReturnType<typeof latestRootProviderFailure>>,
-) {
-  return (
-    failure.code === TEMPO_REGISTRATION_CODE ||
-    (failure.class === "provider_error" &&
-      failure.code === null &&
-      failure.message === LEGACY_TEMPO_REGISTRATION_ERROR)
-  );
-}
-
 /** The runtime summary a thread's structure determines: all of it but `updatedAt`. */
 export function deriveThreadStructureRuntime(
   projection: ThreadStructure,
@@ -583,11 +568,6 @@ export function deriveThreadStructureRuntime(
     providerInstanceId: projection.thread.providerInstanceId,
     providerName: providerSession?.driver ?? null,
     ...error,
-    ...(error.lastErrorClass === "provider_error" &&
-    failureItem &&
-    isTempoRegistration(failureItem.failure)
-      ? { lastErrorClass: "usage_limit" as const, lastErrorCode: TEMPO_REGISTRATION_CODE }
-      : {}),
     lastErrorSource: threadErrorSource(failureItem, sessionError, projection),
   };
 }
@@ -660,7 +640,7 @@ export function deriveUsageLimitNoticeRows(
       item.type === "error" &&
       item.status === "failed" &&
       item.nodeId === run.rootNodeId &&
-      (item.failure.class === "usage_limit" || isTempoRegistration(item.failure))
+      item.failure.class === "usage_limit"
     ) {
       itemIds.add(item.id);
       if (item.failure === failure) failedProviderTurnId = item.providerTurnId;

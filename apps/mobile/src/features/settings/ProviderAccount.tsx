@@ -307,8 +307,25 @@ export function ProviderAccount({
             removeMethod({ environmentId, input: { instanceId, methodId: method.id } }),
           ),
       });
-    } else if (id.startsWith("method:")) startSignIn(id.slice("method:".length));
-    else if (id === "change") startSignIn();
+    } else if (id.startsWith("method:")) {
+      const methodId = id.slice("method:".length);
+      const method = methods.find((entry) => entry.id === methodId);
+      if (
+        signedIn &&
+        provider.auth.type === "Tempo" &&
+        method?.description &&
+        method.id !== "register"
+      ) {
+        void Dialog.confirm({
+          title: method.name,
+          message: method.description,
+          confirmText: gt`Continue`,
+          onConfirm: () => startSignIn(methodId),
+        });
+        return;
+      }
+      startSignIn(methodId);
+    } else if (id === "change") startSignIn();
   }
   const accountActions: MenuAction[] = [
     ...removeActions,

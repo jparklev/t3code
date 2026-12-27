@@ -110,9 +110,11 @@ import { USAGE_LIMITS_COMMAND, isUsageLimitsCommand } from "@t3tools/shared/usag
 import {
   tempoDepositReset,
   tempoLimitCopy,
-  tempoAllowance,
   tempoForecast,
+  tempoWindow,
 } from "@t3tools/client-runtime/turn-spend";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
+import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { tempoLimitBanner } from "./UsageLimitRecoveryBanner";
 import {
@@ -1380,11 +1382,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? undefined
       : clampManagedRuntimeMode(managedPolicy, compatibleRuntimeMode, compatibleRuntimeModes);
 
+  const formattingLocale = useFormattingLocale();
+  const tempoWin = tempoWindow(selectedProviderEntry?.snapshot);
   const tempoReset = tempoDepositReset(selectedProviderEntry?.snapshot);
-  const forecast =
-    !isEditingQueuedMessage && multipleModelSelections === null && !activePendingProgress
-      ? tempoForecast(tempoAllowance(selectedProviderEntry?.snapshot))
-      : null;
+  const tempoWinResetMs = tempoWin?.resetsAt ? Date.parse(tempoWin.resetsAt) : null;
+  const tempoWinResetPassed = useDeadlinePassed(tempoWinResetMs);
   const tempoResetPassed = useDeadlinePassed(tempoReset);
   const tempoBlocked =
     tempoReset !== null &&
@@ -1392,6 +1394,28 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !isEditingQueuedMessage &&
     multipleModelSelections === null &&
     !activePendingProgress;
+  const forecastResetText =
+    tempoWin?.resetsAt && !tempoWinResetPassed
+      ? formatUpcomingTimestamp(
+          tempoWin.resetsAt,
+          settings.timestampFormat,
+          undefined,
+          undefined,
+          m,
+        )
+      : null;
+  const forecast =
+    !tempoBlocked &&
+    !isEditingQueuedMessage &&
+    multipleModelSelections === null &&
+    !activePendingProgress
+      ? tempoForecast(
+          tempoWin,
+          tempoWinResetMs !== null && tempoWinResetPassed ? tempoWinResetMs : 0,
+          forecastResetText,
+          formattingLocale,
+        )
+      : null;
   const providerSendBlockReason =
     tempoBlocked &&
     !(

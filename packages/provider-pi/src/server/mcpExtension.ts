@@ -550,9 +550,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
         message.role === "assistant" &&
         message.provider === "t3-tempo" &&
         message.stopReason === "error" &&
-        piMcpConfig.TEMPO_REGISTRATION_ERRORS.some((error) =>
-          message.errorMessage?.includes(error),
-        ) &&
+        Boolean(message.errorMessage?.includes(piMcpConfig.TEMPO_REGISTRATION_ERROR)) &&
         event.messages[index - 1]?.role === "user"
       ) {
         dropped.add(index - 1);
