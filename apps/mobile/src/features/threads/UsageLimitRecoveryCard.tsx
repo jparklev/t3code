@@ -1,4 +1,14 @@
-import { formatResetDate, tempoDepositRecovery } from "@t3tools/client-runtime/turn-spend";
+import {
+  formatResetDate,
+  tempoDepositRecovery,
+  tempoRegistrationAction,
+  tempoAllowance,
+  tempoLimitCopy,
+  type TempoRegistrationPhase,
+} from "@t3tools/client-runtime/turn-spend";
+import { useAtomValue } from "@effect/atom-react";
+import { serverEnvironment } from "../../state/server";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -15,6 +25,7 @@ import {
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
   OPENROUTER_CREDITS_CODE,
   OPENROUTER_CREDITS_URL,
+  TEMPO_REGISTRATION_CODE,
 } from "@t3tools/shared/usageLimits";
 import * as Clipboard from "expo-clipboard";
 import { useMessages, T, useGT } from "gt-react-native";
@@ -32,9 +43,11 @@ import { useAtomCommand } from "../../state/use-atom-command";
 export function UsageLimitRecoveryCard({
   thread,
   environmentId,
+  onRetry,
 }: {
   thread: EnvironmentThreadShell;
   environmentId: EnvironmentId;
+  onRetry?: (() => Promise<void>) | null;
 }) {
   const m = useMessages();
   const gt = useGT();
@@ -80,6 +93,16 @@ export function UsageLimitRecoveryCard({
   )
     return null;
   const resumes = canSchedule && scheduled;
+  if (code === TEMPO_REGISTRATION_CODE) {
+    const instanceId = thread.runtime.providerInstanceId;
+    return (
+      <TempoRegistration
+        environmentId={environmentId}
+        instanceId={instanceId}
+        onRetry={thread.modelSelection.instanceId === instanceId ? (onRetry ?? null) : null}
+      />
+    );
+  }
   const resumesUpcoming = resumes && !displayPassed;
   const isRetry = resetAt !== (thread.runtime.usageLimitResetAt ?? null);
   const retryPending = displayPassed && isRetry;
@@ -260,6 +283,53 @@ export function UsageLimitRecoveryCard({
           </Text>
         ) : null}
       </View>
+    </View>
+  );
+}
+
+function TempoRegistration({
+  environmentId,
+  instanceId,
+  onRetry,
+}: {
+  environmentId: EnvironmentId;
+  instanceId: ProviderInstanceId;
+  onRetry: (() => Promise<void>) | null;
+}) {
+  const m = useMessages();
+  const allowed = useAtomValue(serverEnvironment.registerTempo.permissionAtom(environmentId));
+  const provider = useAtomValue(serverEnvironment.providersValueAtom(environmentId))?.find(
+    (p) => p.instanceId === instanceId,
+  );
+  const register = useAtomCommand(serverEnvironment.registerTempo, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const [phase, setPhase] = useState<TempoRegistrationPhase>("idle");
+  const action = tempoRegistrationAction(
+    allowed,
+    phase,
+    setPhase,
+    () => register({ environmentId, input: { instanceId } }),
+    onRetry,
+    tempoAllowance(provider)?.registered === true,
+  );
+  return (
+    <View
+      accessibilityRole="alert"
+      className="mx-3 mb-2 gap-1 rounded-xl border border-warning-foreground/25 bg-screen p-3"
+    >
+      <Text className="text-sm font-t3-medium text-foreground">
+        {m(tempoLimitCopy.registration)}
+      </Text>
+      <Text className="text-sm text-foreground-muted">{m(action.detail)}</Text>
+      {action.visible && (
+        <RecoveryAction
+          label={m(action.label)}
+          disabled={action.pending}
+          onPress={() => void action.pay()}
+        />
+      )}
     </View>
   );
 }

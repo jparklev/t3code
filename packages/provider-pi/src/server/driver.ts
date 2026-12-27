@@ -22,7 +22,12 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { PiMaintenanceResolver } from "./maintenance.ts";
 import type { PiAdapterDriverEnv } from "./adapter.ts";
-import { makeTempoAuth, readTempoWallet, type TempoWallet } from "./tempoAuth.ts";
+import {
+  makeTempoAuth,
+  readTempoWallet,
+  tempoDepositHistory,
+  type TempoWallet,
+} from "./tempoAuth.ts";
 import { makePiAuthFlow, OPENROUTER_API_KEY_VAR } from "./auth.ts";
 import { PiProviderCapabilities } from "./capabilities.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -158,6 +163,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       ),
     );
 
+    const deposits = tempoDepositHistory();
     const orchestrationAdapter: ProviderInstance["orchestrationAdapter"] =
       yield* makeLazyProviderAdapter({
         instanceId,
@@ -167,7 +173,13 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
         loadModule: () => import("./adapter.ts"),
         create: ({ PiAdapterDriver }) =>
           PiAdapterDriver.create({
-            onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+            onUsageLimits: Effect.fn("PiAdapter.onUsageLimits")(function* (window, deposit) {
+              yield* snapshot.applyUsageLimits({
+                windows: [deposits(window, deposit)],
+                checkedAt: DateTime.formatIso(yield* DateTime.now),
+                complete: true,
+              });
+            }),
             instanceId,
             displayName,
             accentColor,
@@ -192,7 +204,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
         try: async () => {
           const { readDailyWindow } = await import("./tempoWallet.ts");
           const window = await readDailyWindow(stored);
-          return { checkedAt, windows: window ? [window] : [] };
+          return { checkedAt, windows: window ? [deposits(window)] : [] };
         },
         catch: () => makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" }),
       }).pipe(Effect.catch(Effect.succeed));

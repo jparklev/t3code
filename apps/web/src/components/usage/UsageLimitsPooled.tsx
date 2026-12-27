@@ -13,7 +13,7 @@ import {
   usageLimitDisplayPercent,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
-import { T, Var, useGT, useMessages, plural, part } from "gt-react";
+import { T, Var, useGT, useMessages, plural, part, msg } from "gt-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import {
   accessExpiry,
@@ -846,7 +846,14 @@ function PoolSection({
       </div>
       {windows.map((window) => {
         const details =
-          pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined;
+          pool.driver === "cursor"
+            ? cursorUsageWindowDetails(window.id, pool, m)
+            : window.members.some((member) => member.window.tempo)
+              ? {
+                  label: m(msg("Tempo daily deposits")),
+                  description: window.members.map((member) => member.window.label).join(" · "),
+                }
+              : undefined;
         return (
           <PoolWindowCard
             key={`${window.kind}:${window.id}`}

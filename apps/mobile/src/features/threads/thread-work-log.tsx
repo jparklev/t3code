@@ -114,7 +114,10 @@ import {
   workEntryViewedImageDimensions,
   workEntryViewedImagePath,
 } from "@t3tools/client-runtime/work-log/presentation";
-import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  notificationChildThreadId,
+  isTempoRegistration,
+} from "@t3tools/client-runtime/state/thread-execution";
 import type { FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { FilePreviewGallery } from "../../components/ui/FilePreviewGallery";
 import { ThreadMarkdownImage } from "./ThreadMarkdownImage";
@@ -1253,7 +1256,8 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   );
   const failureItem = row.projectedItem.item;
   if (failureItem.type === "error" && failureItem.status === "failed") {
-    const warning = failureItem.failure.class === "usage_limit";
+    const registration = isTempoRegistration(failureItem.failure);
+    const warning = failureItem.failure.class === "usage_limit" || registration;
     const timestamp = new Date(row.createdAt);
     const resetAt = failureItem.failure.resetAt;
     // The reset time is the viewer's local time; naming the zone keeps it unambiguous.
@@ -1265,11 +1269,13 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           minute: "2-digit",
         })} (${new Intl.DateTimeFormat().resolvedOptions().timeZone})`
       : null;
-    const label = warning
-      ? resetTime
-        ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
-        : gt`Usage limit reached.`
-      : row.summary;
+    const label = registration
+      ? gt`Tempo registration required.`
+      : warning
+        ? resetTime
+          ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
+          : gt`Usage limit reached.`
+        : row.summary;
     const errorRow = (
       <WorkLogPressable
         accessibilityLabel={

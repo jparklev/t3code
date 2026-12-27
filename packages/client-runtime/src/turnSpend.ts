@@ -3,6 +3,9 @@ import type {
   OrchestrationV2ProviderTurn,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
+import type { ProviderAuthState } from "@t3tools/contracts/providerSetup";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import type { AtomCommandResult } from "./state/runtime.ts";
 import { TEMPO_DAILY_LIMIT_CODE } from "@t3tools/shared/usageLimits";
 import { formatCostUsd } from "@t3tools/shared/usageFormat";
 import { msg } from "gt-i18n";
@@ -17,6 +20,7 @@ export interface TurnSpendSummary {
   readonly cost: TurnSpendCost | null;
   readonly receipts: ReadonlyArray<OrchestrationV2PaymentReceipt>;
   readonly receiptsUsd: number;
+  readonly receiptsMach: number | null;
 }
 
 export function summarizeTurnSpend(
@@ -29,6 +33,8 @@ export function summarizeTurnSpend(
   const receiptsByUrl = new Map<string, OrchestrationV2PaymentReceipt>();
 
   for (const turn of turns) {
+    for (const receipt of turn.paymentReceipts ?? []) receiptsByUrl.set(receipt.url, receipt);
+    if (turn.paymentReceipts?.some((receipt) => receipt.tempo)) continue;
     const usage = turn.turnTokenUsage;
     const cost = usage?.cost;
     const hasModelUsage =
@@ -46,17 +52,14 @@ export function summarizeTurnSpend(
     } else if (hasModelUsage) {
       unpricedUsageTurn = true;
     }
-    if (turn.paymentReceipts) {
-      for (const receipt of turn.paymentReceipts) {
-        receiptsByUrl.set(receipt.url, receipt);
-      }
-    }
   }
 
   const receipts = [...receiptsByUrl.values()];
   let receiptsUsd = 0;
+  let receiptsMach: number | null = null;
   for (const receipt of receipts) {
-    receiptsUsd += receipt.usd;
+    if (receipt.tempo || receipt.unit === "MACH") receiptsMach = (receiptsMach ?? 0) + receipt.usd;
+    else receiptsUsd += receipt.usd;
   }
 
   return {
@@ -66,6 +69,7 @@ export function summarizeTurnSpend(
         : null,
     receipts,
     receiptsUsd,
+    receiptsMach,
   };
 }
 
@@ -113,13 +117,15 @@ export function formatTurnSpendCost(cost: TurnSpendCost, locale?: string): strin
 }
 
 export function formatReceiptTotal(spend: TurnSpendSummary, locale?: string) {
-  return spend.receipts.every((receipt) => receipt.tempo)
-    ? `${spend.receiptsUsd.toFixed(6)} MACH`
-    : formatCostUsd(spend.receiptsUsd, locale);
+  if (spend.receiptsMach === null) return formatCostUsd(spend.receiptsUsd, locale);
+  const mach = `${spend.receiptsMach.toFixed(6)} MACH`;
+  return spend.receiptsUsd ? `${mach} + ${formatCostUsd(spend.receiptsUsd, locale)}` : mach;
 }
 
 export function formatReceiptAmount(receipt: OrchestrationV2PaymentReceipt, locale?: string) {
-  return receipt.tempo ? `${receipt.usd.toFixed(6)} MACH` : formatCostUsd(receipt.usd, locale);
+  return receipt.tempo || receipt.unit === "MACH"
+    ? `${receipt.usd.toFixed(6)} MACH`
+    : formatCostUsd(receipt.usd, locale);
 }
 
 export function tempoDetails(receipt: OrchestrationV2PaymentReceipt) {
@@ -142,6 +148,17 @@ export function tempoDepositReset(
   return reset ? Date.parse(reset) : null;
 }
 
+export const tempoAllowance = (provider: Pick<ServerProvider, "usageLimits"> | null | undefined) =>
+  provider?.usageLimits?.windows.find((window) => window.id === TEMPO_DAILY_LIMIT_CODE)?.tempo;
+
+export function tempoForecast(tempo: ServerProviderUsageWindow["tempo"]) {
+  if (!tempo?.typicalDeposit || !tempo.remaining || tempo.remaining > 2 * tempo.typicalDeposit)
+    return null;
+  const left = (tempo.remaining / 1e6).toFixed(6);
+  const typical = (tempo.typicalDeposit / 1e6).toFixed(6);
+  return msg`Daily deposits · ${{ left }} MACH left · ≈${{ typical }} per turn`;
+}
+
 export function tempoDepositRecovery(
   runtime:
     | Pick<NonNullable<EnvironmentThreadShell["runtime"]>, "status" | "lastErrorCode" | "lastError">
@@ -162,12 +179,63 @@ export const formatResetDate = (date: string | number) =>
   }).format(typeof date === "number" ? date : Date.parse(date));
 
 export const tempoLimitCopy = {
+  registration: msg("Tempo setup"),
+  fee: msg(
+    "OpenRouter didn’t cover setup. Registration costs up to 0.006 pathUSD once per key. Messages are billed separately.",
+  ),
+  pay: msg("Pay and retry"),
+  retry: msg("Retry message"),
+  payOnly: msg("Register key"),
+  paying: msg("Registering…"),
+  ready: msg("Key registered. You can send your message again."),
+  check: msg("Couldn’t confirm registration. Check your Tempo activity before retrying."),
+  restricted: msg("Ask someone who manages providers to register this Tempo key."),
   reached: msg("Tempo daily deposit limit reached"),
   explanation: msg("Refunds return to your wallet but still count toward the daily limit."),
   switchModel: msg("Switch model"),
   manage: msg("Manage limit"),
   resets: (time: string) => msg`Resets ${{ time }}`,
 };
+
+export type TempoRegistrationPhase = "idle" | "pending" | "failed" | "done";
+
+export function tempoRegistrationAction(
+  allowed: boolean,
+  phase: TempoRegistrationPhase,
+  setPhase: (phase: TempoRegistrationPhase) => void,
+  register: () => Promise<AtomCommandResult<ProviderAuthState, unknown>>,
+  retry: (() => Promise<void>) | null,
+  registered: boolean,
+) {
+  const copy = tempoLimitCopy;
+  const ready = registered || phase === "done";
+  const detail = ready
+    ? copy.ready
+    : !allowed
+      ? copy.restricted
+      : phase === "failed"
+        ? copy.check
+        : copy.fee;
+  return {
+    detail,
+    label: phase === "pending" ? copy.paying : ready ? copy.retry : retry ? copy.pay : copy.payOnly,
+    visible: ready ? !!retry : allowed && (phase === "idle" || phase === "pending"),
+    pending: phase === "pending",
+    pay: async () => {
+      if (phase === "pending") return;
+      if (ready) return retry?.();
+      if (!allowed || phase !== "idle") return;
+      setPhase("pending");
+      const result = await register();
+      if (result._tag !== "Success" || result.value.phase !== "succeeded") {
+        setPhase("failed");
+        return;
+      }
+      setPhase("done");
+      await retry?.();
+    },
+  };
+}
 
 export const turnSpendCopy = {
   billedLabel: msg("Billed by provider"),

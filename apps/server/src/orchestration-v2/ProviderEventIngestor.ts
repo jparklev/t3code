@@ -41,7 +41,11 @@ import { countToolNames, toolNameKey } from "../telemetry/toolNames.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
-import { mergePaymentReceipts, paymentReceiptFromToolItem } from "./paymentReceipt.ts";
+import {
+  isJobCreatedBy,
+  mergePaymentReceipts,
+  paymentReceiptFromToolItem,
+} from "./paymentReceipt.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { isLaunchNoticeItem } from "./NotificationMailbox.ts";
@@ -411,6 +415,22 @@ export const layer: Layer.Layer<
           Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.undefined }),
         );
 
+    /** An adapter reports only its own settlements, not the receipts taken from tool results. */
+    const keepStoredReceipts = Effect.fn("ProviderEventIngestor.keepStoredReceipts")(function* (
+      threadId: ThreadId,
+      turn: OrchestrationV2ProviderTurn,
+    ) {
+      if (turn.paymentReceipts === undefined) return turn;
+      const stored = yield* storedProviderTurn(threadId, turn.id);
+      const byUrl = new Map(
+        [...(stored?.paymentReceipts ?? []), ...turn.paymentReceipts].map((receipt) => [
+          receipt.url,
+          receipt,
+        ]),
+      );
+      return { ...turn, paymentReceipts: [...byUrl.values()] };
+    });
+
     /** Stop and session release end stored work directly, without passing through the event stream. */
     const endedAfterSnapshot = Effect.fn("ProviderEventIngestor.endedAfterSnapshot")(function* (
       input: ProviderEventIngestInput,
@@ -770,8 +790,12 @@ export const layer: Layer.Layer<
                     })),
                   ];
             }
-            case "provider_turn.updated":
-              if (yield* repeatsEndedRootTurn(input, input.event)) return [];
+            case "provider_turn.updated": {
+              const providerTurn = yield* keepStoredReceipts(
+                input.event.threadId ?? input.threadId,
+                input.event.providerTurn,
+              );
+              if (yield* repeatsEndedRootTurn(input, { ...input.event, providerTurn })) return [];
               return [
                 ...(isEndedProviderTurn(input.event.providerTurn.status)
                   ? yield* dismissNativeRequests(
@@ -784,10 +808,11 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "provider-turn.updated",
                   ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                  payload: input.event.providerTurn,
-                  nodeId: input.event.providerTurn.nodeId,
+                  payload: providerTurn,
+                  nodeId: providerTurn.nodeId,
                 }),
               ];
+            }
             case "node.updated":
               // Adapters send an unchanged node again with each text delta. Compare with the
               // stored node, not the last one sent, because the server also writes nodes.
@@ -872,12 +897,14 @@ export const layer: Layer.Layer<
                 }),
               ];
               if (receipt !== undefined && providerTurnId != null) {
-                const threadTurns = yield* projections
-                  .getThreadRecords(input.event.turnItem.threadId, ["providerTurns"])
+                const { providerTurns: threadTurns, turnItems } = yield* projections
+                  .getThreadRecords(input.event.turnItem.threadId, ["providerTurns", "turnItems"], {
+                    turnItemTypes: ["dynamic_tool"],
+                  })
                   .pipe(
-                    Effect.map(({ providerTurns }) => providerTurns),
                     Effect.catchTags({
-                      ProjectionStoreThreadNotFoundError: () => Effect.succeed([]),
+                      ProjectionStoreThreadNotFoundError: () =>
+                        Effect.succeed({ providerTurns: [], turnItems: [] }),
                     }),
                   );
                 const ownedElsewhere = threadTurns.some(
@@ -885,9 +912,10 @@ export const layer: Layer.Layer<
                     turn.id !== providerTurnId &&
                     turn.paymentReceipts?.some((existing) => existing.url === receipt.url) === true,
                 );
-                const stored = ownedElsewhere
-                  ? undefined
-                  : threadTurns.find((turn) => turn.id === providerTurnId);
+                const stored =
+                  ownedElsewhere || !isJobCreatedBy(input.event.turnItem, turnItems)
+                    ? undefined
+                    : threadTurns.find((turn) => turn.id === providerTurnId);
                 const paymentReceipts =
                   stored === undefined
                     ? undefined

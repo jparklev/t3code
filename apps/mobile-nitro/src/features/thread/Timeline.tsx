@@ -9,7 +9,10 @@ import {
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { formatMessageTimestamp } from "@t3tools/shared/messageTimestamp";
 import { commandNotificationLabel } from "@t3tools/shared/toolActivity";
-import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  notificationChildThreadId,
+  isTempoRegistration,
+} from "@t3tools/client-runtime/state/thread-execution";
 import {
   type SubagentThreadTarget,
   subagentThreadTarget,
@@ -1633,16 +1636,19 @@ function ErrorRow(props: { readonly row: ThreadFeedActivity }) {
   const { copyWorkRow } = useActions();
   const item = props.row.projectedItem.item;
   if (item.type !== "error") return null;
-  const warning = item.failure.class === "usage_limit";
+  const registration = isTempoRegistration(item.failure);
+  const warning = item.failure.class === "usage_limit" || registration;
   const resetAt = item.failure.resetAt;
   const resetTime = resetAt
     ? `${shortDateTimeFormat().format(new Date(resetAt))} (${shortDateTimeFormat().resolvedOptions().timeZone})`
     : null;
-  const label = warning
-    ? resetTime
-      ? m(msg`Usage limit reached. Retry after ${{ resetTime }}.`)
-      : m(msg("Usage limit reached."))
-    : props.row.summary;
+  const label = registration
+    ? m(msg("Tempo registration required."))
+    : warning
+      ? resetTime
+        ? m(msg`Usage limit reached. Retry after ${{ resetTime }}.`)
+        : m(msg("Usage limit reached."))
+      : props.row.summary;
   const color = warning ? theme.warningForeground : theme.danger;
   const verificationUrl = item.failure.verificationUrl;
   const errorRow = (

@@ -9,8 +9,8 @@ import { tempo } from "viem/chains";
 import { Actions } from "viem/tempo";
 import { mach, tempoDailyWindow, type TempoWallet } from "./tempoAuth.ts";
 import { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
-import { connect } from "./tempoWallet.ts";
-import { tempoModelId } from "./tempoModel.ts";
+import { acquireTempoWallet, connect } from "./tempoWallet.ts";
+import { tempoModelId, tempoRegistrationRequired } from "./tempoModel.ts";
 
 const endpoint = "https://openrouter.mpp.tempo.xyz/v1/chat/completions";
 const payee = "0xca4e835f803cb0b7c428222b3a3b98518d4779fe";
@@ -20,6 +20,7 @@ const rpc = createPublicClient({ chain: tempo, transport: http(undefined, { retr
 export class TempoError extends Schema.TaggedError<TempoError>()("TempoError", {
   message: Schema.String,
   dailyLimit: Schema.optional(ServerProviderUsageWindow),
+  registrationRequired: Schema.optional(Schema.Literal(true)),
 }) {}
 
 interface TempoCall {
@@ -35,6 +36,7 @@ interface TempoCall {
     tx: Hex,
     deposit: number,
     allowance: Awaited<ReturnType<typeof Actions.accessKey.getRemainingLimit>> | undefined,
+    balance: bigint | undefined,
   ) => void;
   readonly emit: (data: string) => void;
 }
@@ -108,7 +110,9 @@ function openSession(
   const key = { account: wallet.account, accessKey: account.accessKeyAddress };
   let channel: Hex | undefined;
   let probe: string | undefined;
-  let request: { body: string; cumulative: bigint; signal: AbortSignal } | undefined;
+  let request:
+    | { body: string; cumulative: bigint; signal: AbortSignal; release: () => void }
+    | undefined;
   const manager = payment.session.manager({
     account,
     client,
@@ -146,7 +150,7 @@ function openSession(
         BigInt(payload.cumulativeAmount) === request.cumulative &&
         request.cumulative <= BigInt(deposit)
       ) {
-        const { body, signal } = request;
+        const { body, signal, release } = request;
         request = undefined;
         signal.throwIfAborted();
         if (!channel) {
@@ -175,12 +179,13 @@ function openSession(
               decline(channel);
               channel = undefined;
               throw new TempoError({
-                message:
-                  "OpenRouter declined sponsored registration. In Settings → Providers, open the Pi account menu and choose “Pay up to 0.006 pathUSD once”, then resend your prompt.",
+                registrationRequired: true,
+                message: tempoRegistrationRequired,
               });
             }
           }
         }
+        release();
         return response;
       }
       if (
@@ -225,14 +230,31 @@ function openSession(
         args.settledToPayee + args.refundedToPayer !== BigInt(deposit)
       )
         throw new TempoError({ message: "Tempo settlement did not match the session." });
-      const allowance = await Actions.accessKey
-        .getRemainingLimit(rpc, {
-          ...key,
-          token: mach,
-          blockNumber: receipt.blockNumber,
-        })
-        .catch(() => undefined);
-      record(channel, Number(args.settledToPayee), closed.txHash, deposit, allowance);
+      const [allowance, balance] = await Promise.all([
+        Actions.accessKey
+          .getRemainingLimit(rpc, {
+            ...key,
+            token: mach,
+            blockNumber: receipt.blockNumber,
+          })
+          .catch(() => undefined),
+        Actions.token
+          .getBalance(rpc, {
+            account: wallet.account,
+            token: mach,
+            decimals: 6,
+            blockNumber: receipt.blockNumber,
+          })
+          .catch(() => undefined),
+      ]);
+      record(
+        channel,
+        Number(args.settledToPayee),
+        closed.txHash,
+        deposit,
+        allowance,
+        balance?.amount,
+      );
     }
   }
 
@@ -249,9 +271,15 @@ function openSession(
       init: RequestInit & { body: string },
       quote: Awaited<ReturnType<typeof getQuote>>,
       { signal, emit }: TempoCall,
+      release: () => void,
     ) {
       probe = quote.header;
-      request = { body: init.body, signal, cumulative: manager.cumulative + BigInt(quote.amount) };
+      request = {
+        body: init.body,
+        signal,
+        release,
+        cumulative: manager.cumulative + BigInt(quote.amount),
+      };
       let done = false;
       let tools = false;
       try {
@@ -297,8 +325,6 @@ export function tempoPayments() {
   }
   async function stream(body: Record<string, unknown>, call: TempoCall) {
     const { wallet, signal } = call;
-    const cap = session ? undefined : call.available();
-    const connection = await connect(wallet);
     const init = {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
@@ -314,31 +340,36 @@ export function tempoPayments() {
       }),
     };
 
-    const { client, pending } = connection;
-    const key = {
-      account: wallet.account,
-      accessKey: client.account.accessKeyAddress,
-      token: mach,
-    } as const;
-    const funds = () =>
-      Promise.all([
-        pending
-          ? { remaining: BigInt(wallet.daily ?? 0) }
-          : Actions.accessKey.getRemainingLimit(rpc, key),
-        Actions.token.getBalance(rpc, { account: wallet.account, token: mach, decimals: 6 }),
-      ]);
-    const [quote, initial] = await Promise.all([
-      getQuote(init, signal),
-      session ? undefined : funds(),
-    ]);
-    if (!session?.fits(wallet, quote.amount)) {
+    const existing = session ? await getQuote(init, signal) : undefined;
+    if (existing && session?.fits(wallet, existing.amount)) {
+      if (!(await session.stream(init, existing, call, () => {}))) await close();
+      return;
+    }
+    if (session) {
       await close();
-      const available = cap ?? call.available();
-      const [limit, { amount: balance }] = initial ?? (await funds());
+    }
+    const available = call.available();
+    const release = await acquireTempoWallet(wallet.account);
+    try {
+      signal.throwIfAborted();
+      const [quote, { amount: balance }, { connection, limit }] = await Promise.all([
+        existing ?? getQuote(init, signal),
+        Actions.token.getBalance(rpc, { account: wallet.account, token: mach, decimals: 6 }),
+        connect(wallet).then(async (connection) => ({
+          connection,
+          limit: connection.pending
+            ? { remaining: BigInt(wallet.daily ?? 0) }
+            : await Actions.accessKey.getRemainingLimit(rpc, {
+                account: wallet.account,
+                accessKey: connection.client.account.accessKeyAddress,
+                token: mach,
+              }),
+        })),
+      ]);
       const { remaining } = limit;
       if (wallet.daily && remaining < BigInt(quote.amount))
         throw new TempoError({
-          dailyLimit: tempoDailyWindow(wallet.daily, limit),
+          dailyLimit: tempoDailyWindow(wallet.daily, limit, !connection.pending, balance),
           message:
             remaining === 0n
               ? "Tempo daily deposit limit reached. Refunds return to your wallet but still count toward the daily limit."
@@ -357,9 +388,10 @@ export function tempoPayments() {
         Array.isArray(body.tools) && body.tools.length > 0,
       );
       session = openSession(call, connection, deposit);
+      if (!(await session.stream(init, quote, call, release))) await close();
+    } finally {
+      release();
     }
-    const tools = await session.stream(init, quote, call);
-    if (!tools) await close();
   }
   return { stream, close };
 }

@@ -16,7 +16,10 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { splitThreadNames } from "@t3tools/client-runtime/thread-origin";
 import { useSyncLayout } from "@legendapp/list/react";
 import { Link } from "@tanstack/react-router";
-import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  notificationChildThreadId,
+  isTempoRegistration,
+} from "@t3tools/client-runtime/state/thread-execution";
 import {
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
@@ -507,7 +510,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     );
   }
   if (item?.type === "error" && item.status === "failed") {
-    const warning = item.failure.class === "usage_limit";
+    const registration = isTempoRegistration(item.failure);
+    const warning = item.failure.class === "usage_limit" || registration;
     const resetAt = item.failure.resetAt;
     const verificationUrl = item.failure.verificationUrl;
     // The reset time is the viewer's local time; naming the zone keeps it
@@ -516,11 +520,13 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     const resetTime = resetAt
       ? `${formatUpcomingTimestamp(resetAt, timestampFormat, undefined, timeZone, m)} (${timeZone})`
       : null;
-    const label = warning
-      ? resetTime
-        ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
-        : gt`Usage limit reached.`
-      : workEntry.label;
+    const label = registration
+      ? gt`Tempo registration required.`
+      : warning
+        ? resetTime
+          ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
+          : gt`Usage limit reached.`
+        : workEntry.label;
     const retryRunId =
       item.runId !== null &&
       retryableWorkspacePreparationRunIds.has(item.runId) &&

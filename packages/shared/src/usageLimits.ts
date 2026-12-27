@@ -196,6 +196,10 @@ export const CHATGPT_USAGE_URL = "https://chatgpt.com/#settings/Usage";
 export const CHATGPT_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
 export const OPENROUTER_CREDITS_CODE = "openrouter_credits";
 export const TEMPO_DAILY_LIMIT_CODE = "tempo_daily_deposits";
+export const TEMPO_MACH = "0x20c000000000000000000000f37de3740adec032";
+export const TEMPO_REGISTRATION_CODE = "tempo_registration_required";
+export const LEGACY_TEMPO_REGISTRATION_ERROR =
+  "OpenRouter declined sponsored registration. In Settings → Providers, open the Pi account menu and choose “Pay up to 0.006 pathUSD once”, then resend your prompt.";
 export const OPENROUTER_CREDITS_URL = "https://openrouter.ai/settings/credits";
 /** A ChatGPT Business admin caps plan use in other apps; only the admin can raise it. */
 export const CHATGPT_WORKSPACE_USAGE_LIMIT_CODE =

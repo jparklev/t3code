@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import { EnvironmentId, RunId } from "@t3tools/contracts/baseSchemas";
+import { TEMPO_REGISTRATION_CODE } from "@t3tools/shared/usageLimits";
 import * as Effect from "effect/Effect";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
@@ -48,6 +49,46 @@ describe("Spec: Delegated Completion Delivery", () => {
       Story.emit(Provider.turnCompleted(child)),
       Story.turnStarts(parent, /TESTS_REVIEWED/),
       Story.emit(Provider.turnCompleted(parent)),
+    );
+  });
+
+  it.effect("a refused delegated prompt that the user retries reports its result once", () => {
+    const parent = Thread.ref("refused-prompt-parent");
+    const child = Thread.ref("refused-prompt-child");
+    const refusal = "Register an access key to continue.";
+    return story(
+      Story.runningTurn(parent, "Delegate the work"),
+      Story.when(Thread.delegate(parent, "Do the work", { as: child, completionWake: "always" })),
+      Story.turnStarts(child, /Do the work$/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.emit(
+        Provider.turnFailed(child, {
+          message: refusal,
+          class: "usage_limit",
+          code: TEMPO_REGISTRATION_CODE,
+          promptDropped: true,
+        }),
+      ),
+      Story.turnStarts(parent, new RegExp(refusal)),
+      Story.emit(Provider.turnCompleted(parent)),
+
+      Story.when(Thread.continue(child)),
+      Story.turnStarts(child, /Do the work$/),
+      Story.emit(Provider.assistantMessage(child, "WORK_DONE")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent, /WORK_DONE/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.runs(child, ["failed", "completed"]),
+      Story.runs(parent, ["completed", "completed", "completed"]),
+      Story.projection(parent, (p) => {
+        assert.sameDeepMembers(
+          p.subagents.map((task) => [task.status, task.result]),
+          [
+            ["failed", refusal],
+            ["completed", "WORK_DONE"],
+          ],
+        );
+      }),
     );
   });
 

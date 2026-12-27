@@ -34,8 +34,11 @@ describe("Spec: Provider turn startup", () => {
               Story.succeed(Provider.resumeTurn),
               Story.emit(Provider.turnRunning(thread)),
             ]
-          : Story.turnStarts(thread, /Original request$/),
+          : Story.turnStarts(thread, "Original request"),
         Story.runs(thread, ["interrupted", "running"]),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.when(Thread.send(thread, "Follow-up")),
+        Story.turnStarts(thread, "Follow-up"),
       );
     },
   );

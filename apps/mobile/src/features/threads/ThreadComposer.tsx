@@ -17,6 +17,8 @@ import { AuthOrchestrationOperateScope, AuthProvidersManageScope } from "@t3tool
 import {
   formatResetDate,
   tempoDepositReset,
+  tempoForecast,
+  tempoAllowance,
   tempoLimitCopy,
   tempoDepositRecovery,
 } from "@t3tools/client-runtime/turn-spend";
@@ -716,6 +718,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   );
   const contextImports = useAtomValue(composerContextImportsAtom);
   const tempoReset = tempoDepositReset(selectedProviderStatus);
+  const forecast =
+    queuedEdit === null && !props.redirectsApproval
+      ? tempoForecast(tempoAllowance(selectedProviderStatus))
+      : null;
   const resetPassed = useDeadlinePassed(tempoReset);
   const canManageProviders = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
   const tempoBlocked =
@@ -1093,17 +1099,19 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
             {dictationError}
           </ComposerPopoverAnchor>
         ) : null}
-        {tempoBlocked ? (
+        {tempoBlocked || forecast ? (
           <View accessibilityRole="alert" className="gap-1 px-2">
             {tempoDepositRecovery(props.selectedThread.runtime) ? null : (
               <>
                 <Text className="text-sm font-t3-medium text-foreground">
-                  {messages(tempoLimitCopy.reached)}
+                  {messages(forecast ?? tempoLimitCopy.reached)}
                 </Text>
-                <Text className="text-sm text-foreground-muted">
-                  {messages(tempoLimitCopy.resets(formatResetDate(tempoReset)))} ·{" "}
-                  {messages(tempoLimitCopy.explanation)}
-                </Text>
+                {tempoBlocked ? (
+                  <Text className="text-sm text-foreground-muted">
+                    {messages(tempoLimitCopy.resets(formatResetDate(tempoReset)))} ·{" "}
+                    {messages(tempoLimitCopy.explanation)}
+                  </Text>
+                ) : null}
               </>
             )}
             <View className="flex-row flex-wrap gap-2">

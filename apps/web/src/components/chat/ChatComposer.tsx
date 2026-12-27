@@ -107,7 +107,12 @@ import { wslImagePasteReader } from "./composerFocusRedirect";
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import { USAGE_LIMITS_COMMAND, isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
-import { tempoDepositReset, tempoLimitCopy } from "@t3tools/client-runtime/turn-spend";
+import {
+  tempoDepositReset,
+  tempoLimitCopy,
+  tempoAllowance,
+  tempoForecast,
+} from "@t3tools/client-runtime/turn-spend";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { tempoLimitBanner } from "./UsageLimitRecoveryBanner";
 import {
@@ -1376,6 +1381,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       : clampManagedRuntimeMode(managedPolicy, compatibleRuntimeMode, compatibleRuntimeModes);
 
   const tempoReset = tempoDepositReset(selectedProviderEntry?.snapshot);
+  const forecast =
+    !isEditingQueuedMessage && multipleModelSelections === null && !activePendingProgress
+      ? tempoForecast(tempoAllowance(selectedProviderEntry?.snapshot))
+      : null;
   const tempoResetPassed = useDeadlinePassed(tempoReset);
   const tempoBlocked =
     tempoReset !== null &&
@@ -3671,12 +3680,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           },
         ];
   if (
-    tempoBlocked &&
+    (tempoBlocked || forecast) &&
     !props.bannerItems.some((item) => item.id.startsWith("usage-limit-recovery:"))
   ) {
     bannerItems.push(
       tempoLimitBanner(
-        tempoReset,
+        tempoBlocked ? tempoReset : null,
+        forecast ? m(forecast) : null,
         settings.timestampFormat,
         openModelPickerStable,
         canManageProviders

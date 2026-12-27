@@ -1,6 +1,6 @@
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
-import { TEMPO_DAILY_LIMIT_CODE } from "@t3tools/shared/usageLimits";
+import { TEMPO_DAILY_LIMIT_CODE, TEMPO_MACH } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ProviderCredentials } from "@t3tools/provider-core/server/ProviderHost";
@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-export const mach = "0x20c000000000000000000000f37de3740adec032";
+export const mach = TEMPO_MACH;
 const wallet = Schema.fromJsonString(
   Schema.Struct({
     account: Schema.TemplateLiteral(["0x", Schema.String]),
@@ -24,15 +24,36 @@ const wallet = Schema.fromJsonString(
 );
 export type TempoWallet = typeof wallet.Type;
 
+export function tempoDepositHistory() {
+  const deposits: number[] = [];
+  return (window: ServerProviderUsageWindow, deposit = 0) => {
+    if (!window.tempo) return window;
+    if (!window.tempo.registered) deposits.length = 0;
+    if (deposit > 0) deposits.push(deposit);
+    if (deposits.length > 5) deposits.shift();
+    if (deposits.length < 3) return window;
+    const typicalDeposit = deposits.toSorted((a, b) => a - b)[Math.floor(deposits.length / 2)]!;
+    return { ...window, tempo: { ...window.tempo, typicalDeposit } };
+  };
+}
+
 export function tempoDailyWindow(
   daily: number,
   { remaining, periodEnd }: { remaining: bigint; periodEnd?: bigint | undefined },
+  registered = true,
+  balance?: bigint,
 ): ServerProviderUsageWindow {
   const left = Number(remaining);
   return {
     id: TEMPO_DAILY_LIMIT_CODE,
+    tempo: { registered, remaining: left },
     kind: "other",
-    label: `Daily deposits · ${(left / 1e6).toFixed(6)} MACH left`,
+    label: [
+      `Daily deposits · ${(left / 1e6).toFixed(6)} MACH left`,
+      balance !== undefined && `Wallet ${(Number(balance) / 1e6).toFixed(6)} MACH`,
+    ]
+      .filter(Boolean)
+      .join(" · "),
     windowDurationMins: 1440,
     usedPercent: Math.max(0, ((daily - left) * 100) / daily),
     ...(periodEnd
@@ -73,7 +94,13 @@ export const makeTempoAuth = (
     refreshMethodsAfterAuth: true,
     methods: Effect.gen(function* () {
       const current = yield* readTempoWallet(credentials);
-      if (!current?.authorization) return signIns;
+      if (!current) return signIns;
+      const replacements = signIns.map((method) => ({
+        ...method,
+        description:
+          "New 30-day key. Changing keys stops active threads on this account. Registration may cost up to 0.006 pathUSD once.",
+      }));
+      if (!current.authorization) return replacements;
       const pending = yield* Effect.tryPromise({
         try: async () => {
           const { connect } = await import("./tempoWallet.ts");
@@ -86,9 +113,9 @@ export const makeTempoAuth = (
             detail: "Could not check Tempo registration.",
           }),
       }).pipe(Effect.orElseSucceed(() => false));
-      if (!pending) return signIns;
+      if (!pending) return replacements;
       return [
-        ...signIns,
+        ...replacements,
         {
           id: "register",
           name: "Pay up to 0.006 pathUSD once",

@@ -7,6 +7,8 @@ import {
   withI18nMessage,
 } from "../errors/translatable.ts";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderSetupInput } from "@t3tools/contracts/providerSetup";
+import { isProviderSignInActive } from "../providerSignIn.ts";
 import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import {
@@ -1631,6 +1633,32 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:provider:auth-state",
       tag: WS_METHODS.providerAuthSubscribe,
       idleTtlMs: 0,
+    }),
+    registerTempo: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:tempo-register",
+      tag: WS_METHODS.providerAuthStart,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.instanceId]),
+      },
+      execute: Effect.fnUntraced(function* (input: ProviderSetupInput) {
+        const started = yield* requestGuarded(WS_METHODS.providerAuthStart, {
+          instanceId: input.instanceId,
+          methodId: "register",
+        });
+        if (!started.flowId || started.phase !== "starting") return started;
+        const result = yield* subscribe(WS_METHODS.providerAuthSubscribe, input).pipe(
+          Stream.filter(
+            (state) => state.flowId !== started.flowId || !isProviderSignInActive(state),
+          ),
+          Stream.runHead,
+          Effect.timeoutOption("60 seconds"),
+        );
+        return Option.getOrElse(
+          Option.filter(Option.flatten(result), (state) => state.flowId === started.flowId),
+          () => started,
+        );
+      }),
     }),
     startProviderAuth: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:provider:auth-start",

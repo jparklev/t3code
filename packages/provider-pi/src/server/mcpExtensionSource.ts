@@ -8,8 +8,9 @@ import {
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import { SKILL_TRAILING_PUNCTUATION } from "@t3tools/shared/composerInlineTokens";
 import { SCRIPT_PUNCTUATION } from "@t3tools/shared/markdownLinks";
+import { LEGACY_TEMPO_REGISTRATION_ERROR } from "@t3tools/shared/usageLimits";
 
-import { tempoModelId } from "./tempoModel.ts";
+import { tempoModelId, tempoRegistrationRequired } from "./tempoModel.ts";
 
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
@@ -103,6 +104,7 @@ export default function t3Compaction(pi: Pi.ExtensionAPI) {
 
 export const piMcpConfig = {
   TEMPO_MODEL: tempoModelId,
+  TEMPO_REGISTRATION_ERRORS: [tempoRegistrationRequired, LEGACY_TEMPO_REGISTRATION_ERROR],
   URL_ENV: T3_MCP_URL_ENV,
   TOKEN_ENV: T3_MCP_BEARER_ENV,
   RUNTIME_MODE_ENV: T3_PI_RUNTIME_MODE_ENV,

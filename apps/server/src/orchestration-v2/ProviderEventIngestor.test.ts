@@ -7,6 +7,9 @@ import {
   PlanId,
   ProjectId,
   ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -16,6 +19,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2PlanArtifact,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -246,6 +250,110 @@ describe("ProviderEventIngestor progress writes", () => {
           .read({ threadId, afterSequence: stored[0]!.sequence - 1 })
           .pipe(Stream.runCollect);
         assert.deepEqual(replayed, stored);
+      }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("ProviderEventIngestor payment receipts", () => {
+  it.effect(
+    "adds Tempo settlements to Mercator jobs this thread created, not jobs it only read",
+    () =>
+      Effect.gen(function* () {
+        yield* createThread;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const driver = ProviderDriverKind.make("pi");
+        const now = yield* DateTime.now;
+        const turn: OrchestrationV2ProviderTurn = {
+          id: ProviderTurnId.make("pturn:receipts"),
+          providerThreadId: ProviderThreadId.make("pthread:receipts"),
+          nodeId: NodeId.make("node:receipts"),
+          runAttemptId: RunAttemptId.make("attempt:receipts"),
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+        };
+        const ingest = (event: ProviderEventIngestor.ProviderEventIngestInput["event"]) =>
+          ingestor.ingestNormalized({
+            providerSessionId: ProviderSessionId.make("provider-session:receipts"),
+            providerInstanceId: instanceId,
+            threadId,
+            event,
+          });
+        const callTool = (ordinal: number, tool: string, job: { readonly jobId: string }) =>
+          ingest({
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              type: "dynamic_tool",
+              id: TurnItemId.make(`item:receipts:${ordinal}`),
+              threadId,
+              runId: null,
+              nodeId: turn.nodeId,
+              providerThreadId: turn.providerThreadId,
+              providerTurnId: turn.id,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal,
+              status: "completed",
+              title: null,
+              toolName: `mcp__mercator__${tool}`,
+              input: {},
+              output: [{ type: "text", text: JSON.stringify({ job }) }],
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        const shareUrl = (digit: string) => `https://mercator.sh/jobs/shared/${digit.repeat(64)}`;
+        const paidJob = (jobId: string, digit: string) => ({
+          jobId,
+          usage: { netCharged: "0.002" },
+          shareCard: { url: shareUrl(digit) },
+        });
+        const settlement = (digit: string) => ({
+          url: `https://explore.tempo.xyz/tx/0x${digit.repeat(64)}`,
+          usd: 0.0001,
+          services: ["openrouter"],
+          transactionUrls: [],
+        });
+        const receipts = projections
+          .getThreadRecords(threadId, ["providerTurns"])
+          .pipe(
+            Effect.map(({ providerTurns }) =>
+              providerTurns[0]?.paymentReceipts?.map(({ url, usd }) => [url, usd]),
+            ),
+          );
+
+        yield* ingest({ type: "provider_turn.updated", driver, threadId, providerTurn: turn });
+        yield* callTool(1, "get_job", paidJob("old", "a"));
+        assert.isUndefined(yield* receipts);
+        yield* callTool(2, "create_job", { jobId: "new" });
+        yield* callTool(3, "get_job", paidJob("new", "b"));
+        yield* callTool(4, "get_job", paidJob("new", "b"));
+        yield* callTool(5, "create_job", paidJob("instant", "c"));
+
+        const ended = {
+          type: "provider_turn.updated" as const,
+          driver,
+          threadId,
+          providerTurn: {
+            ...turn,
+            status: "completed" as const,
+            completedAt: now,
+            paymentReceipts: [settlement("d"), settlement("e")],
+          },
+        };
+        yield* ingest(ended);
+        assert.deepEqual(yield* ingest(ended), []);
+        assert.deepEqual(yield* receipts, [
+          [shareUrl("b"), 0.002],
+          [shareUrl("c"), 0.002],
+          [settlement("d").url, 0.0001],
+          [settlement("e").url, 0.0001],
+        ]);
       }).pipe(Effect.provide(layer)),
   );
 });

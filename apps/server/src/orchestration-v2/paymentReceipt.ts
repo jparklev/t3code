@@ -3,6 +3,7 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { readToolResultData } from "@t3tools/shared/toolOutput";
+import { TEMPO_MACH } from "@t3tools/shared/usageLimits";
 import * as Predicate from "effect/Predicate";
 
 const MAX_RECEIPT_RESULT_BYTES = 512 * 1024;
@@ -10,6 +11,7 @@ const MAX_RECEIPTS_PER_TURN = 20;
 const MAX_ITEMS_PER_RECEIPT = 20;
 const MAX_SERVICE_ID_LENGTH = 100;
 const RECEIPT_TOOL_PATTERN = /(?:^|[^a-z])(?:create_job|get_job)$/;
+const CREATE_JOB_PATTERN = /(?:^|[^a-z])create_job$/;
 const MERCATOR_SHARE_URL_PATTERN = /^https:\/\/mercator\.sh\/jobs\/shared\/[0-9a-f]{64}$/;
 const TEMPO_TX_URL_PATTERN = /^https:\/\/explore\.tempo\.xyz\/tx\/0x[0-9a-fA-F]{64}$/;
 
@@ -52,14 +54,31 @@ function readLegs(value: unknown): {
   };
 }
 
+function readJob(item: OrchestrationV2TurnItem, tool: RegExp) {
+  if (item.type !== "dynamic_tool" || item.status !== "completed") return undefined;
+  if (item.toolName === null || !tool.test(item.toolName.trim())) return undefined;
+  const data = readToolResultData(item.output, MAX_RECEIPT_RESULT_BYTES);
+  return Predicate.isObject(data?.job) ? data.job : data;
+}
+
+/** `get_job` also reads jobs paid for elsewhere, so its job must come from one of `items`. */
+export function isJobCreatedBy(
+  item: OrchestrationV2TurnItem,
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+): boolean {
+  if (readJob(item, CREATE_JOB_PATTERN) !== undefined) return true;
+  const jobId = readJob(item, RECEIPT_TOOL_PATTERN)?.jobId;
+  return (
+    typeof jobId === "string" &&
+    items.some((candidate) => readJob(candidate, CREATE_JOB_PATTERN)?.jobId === jobId)
+  );
+}
+
 export function paymentReceiptFromToolItem(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2PaymentReceipt | undefined {
-  if (item.type !== "dynamic_tool" || item.status !== "completed") return undefined;
-  if (item.toolName === null || !RECEIPT_TOOL_PATTERN.test(item.toolName.trim())) return undefined;
-  const data = readToolResultData(item.output, MAX_RECEIPT_RESULT_BYTES);
-  if (data === undefined) return undefined;
-  const job = Predicate.isObject(data.job) ? data.job : data;
+  const job = readJob(item, RECEIPT_TOOL_PATTERN);
+  if (job === undefined) return undefined;
   const shareCard = Predicate.isObject(job.shareCard) ? job.shareCard : undefined;
   const url = typeof shareCard?.url === "string" ? shareCard.url.trim() : "";
   if (!MERCATOR_SHARE_URL_PATTERN.test(url)) return undefined;
@@ -68,7 +87,8 @@ export function paymentReceiptFromToolItem(
   if (usd === undefined) return undefined;
   const payments = Predicate.isObject(job.payments) ? job.payments : undefined;
   const { services, transactionUrls } = readLegs(payments?.legs);
-  return { url, usd, services, transactionUrls };
+  const mach = typeof usage?.currency === "string" && usage.currency.toLowerCase() === TEMPO_MACH;
+  return { url, usd, services, transactionUrls, ...(mach ? { unit: "MACH" as const } : {}) };
 }
 
 function sameStringArray(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
@@ -86,6 +106,7 @@ function sameReceipt(
   return (
     left.url === right.url &&
     left.usd === right.usd &&
+    left.unit === right.unit &&
     sameStringArray(left.services, right.services) &&
     sameStringArray(left.transactionUrls, right.transactionUrls)
   );

@@ -39,6 +39,7 @@ export interface ProviderAuthFlowContext {
 const isSetupError = Schema.is(ProviderSetupError);
 
 interface Flow {
+  readonly preservesCredential: boolean;
   readonly id: string;
   readonly owner: string;
   readonly expiresAt: number;
@@ -93,6 +94,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
   };
   const snapshot = yield* SubscriptionRef.make({ owner: null as string | null, state: empty });
   let active: Flow | undefined;
+  const changingCredentials = () => operation !== "idle" && !active?.preservesCredential;
   let operation: "idle" | "auth" | "stopping" | "closed" = "idle";
   let closed = false;
   const setIdleIfStopping = () => {
@@ -223,14 +225,14 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
         });
       }),
     ),
-    isChangingCredentials: Effect.sync(() => operation !== "idle"),
+    isChangingCredentials: Effect.sync(changingCredentials),
     withAccess: (task) =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const parent = yield* Scope.Scope;
           const child = yield* lock.withPermit(
             Effect.gen(function* () {
-              if (operation !== "idle")
+              if (changingCredentials())
                 return yield* new ProviderSetupError({
                   instanceId: options.instanceId,
                   operation: "session",
@@ -288,6 +290,8 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
               detail: "Provider setup is already in progress.",
             });
           const flow: Flow = {
+            preservesCredential:
+              selectedMethodId !== undefined && selectedMethodId === options.sameCredentialMethodId,
             id,
             owner,
             expiresAt,

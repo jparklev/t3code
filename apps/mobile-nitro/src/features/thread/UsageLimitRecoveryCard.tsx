@@ -1,4 +1,14 @@
-import { formatResetDate, tempoDepositRecovery } from "@t3tools/client-runtime/turn-spend";
+import {
+  formatResetDate,
+  tempoDepositRecovery,
+  tempoRegistrationAction,
+  tempoAllowance,
+  tempoLimitCopy,
+  type TempoRegistrationPhase,
+} from "@t3tools/client-runtime/turn-spend";
+import { useAtomValue } from "@effect/atom-react";
+import { serverEnvironment } from "../../state/server.ts";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -14,6 +24,7 @@ import {
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
   OPENROUTER_CREDITS_CODE,
   OPENROUTER_CREDITS_URL,
+  TEMPO_REGISTRATION_CODE,
 } from "@t3tools/shared/usageLimits";
 import { msg } from "gt-i18n";
 import { useState } from "react";
@@ -35,8 +46,19 @@ import { ProviderIcon } from "../modelPicker/ProviderIcon.tsx";
 export function UsageLimitRecoveryCard(props: {
   readonly thread: EnvironmentThreadShell;
   readonly environmentId: EnvironmentId;
+  readonly onRetry: (() => Promise<void>) | null;
 }) {
   if (props.thread.runtime?.status !== "failed" || !props.thread.latestRun?.runId) return null;
+  if (props.thread.runtime.lastErrorCode === TEMPO_REGISTRATION_CODE) {
+    const instanceId = props.thread.runtime.providerInstanceId;
+    return (
+      <TempoRegistration
+        environmentId={props.environmentId}
+        instanceId={instanceId}
+        onRetry={props.thread.modelSelection.instanceId === instanceId ? props.onRetry : null}
+      />
+    );
+  }
   return <UsageLimitRecoveryCardContent {...props} />;
 }
 
@@ -275,6 +297,55 @@ function UsageLimitRecoveryCardContent(props: {
           </Text>
         ) : null}
       </View>
+    </View>
+  );
+}
+
+function TempoRegistration({
+  environmentId,
+  instanceId,
+  onRetry,
+}: {
+  environmentId: EnvironmentId;
+  instanceId: ProviderInstanceId;
+  onRetry: (() => Promise<void>) | null;
+}) {
+  const theme = useTheme();
+  const m = useMessages();
+  const allowed = useAtomValue(serverEnvironment.registerTempo.permissionAtom(environmentId));
+  const provider = useAtomValue(serverEnvironment.providersValueAtom(environmentId))?.find(
+    (p) => p.instanceId === instanceId,
+  );
+  const [phase, setPhase] = useState<TempoRegistrationPhase>("idle");
+  const action = tempoRegistrationAction(
+    allowed,
+    phase,
+    setPhase,
+    () =>
+      runAtomCommand(
+        appAtomRegistry,
+        serverEnvironment.registerTempo,
+        { environmentId, input: { instanceId } },
+        { reportFailure: false, reportDefect: false },
+      ),
+    onRetry,
+    tempoAllowance(provider)?.registered === true,
+  );
+  return (
+    <View layout={{ gap: 4, padding: 12 }}>
+      <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+        {m(tempoLimitCopy.registration)}
+      </Text>
+      <Text fontSize={14} color={theme.muted}>
+        {m(action.detail)}
+      </Text>
+      {action.visible && (
+        <RecoveryAction
+          label={m(action.label)}
+          disabled={action.pending}
+          onPress={() => void action.pay()}
+        />
+      )}
     </View>
   );
 }

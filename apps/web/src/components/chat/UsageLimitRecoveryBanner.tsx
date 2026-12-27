@@ -1,14 +1,23 @@
 import { mSource, useMessages, T, msg, useGT } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { MessageResolver } from "~/i18n/messages";
-import type { RunId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, RunId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { useAtomValue } from "@effect/atom-react";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
 import type {
   OrchestrationV2LimitRecovery,
   OrchestrationV2LimitRecoveryUpdate,
 } from "@t3tools/contracts/orchestrationV2";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import { deadlineStore } from "@t3tools/client-runtime/clock";
-import { tempoLimitCopy } from "@t3tools/client-runtime/turn-spend";
+import {
+  tempoLimitCopy,
+  tempoRegistrationAction,
+  tempoAllowance,
+  type TempoRegistrationPhase,
+} from "@t3tools/client-runtime/turn-spend";
 import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-execution";
 import {
   CHATGPT_USAGE_LIMIT_CODE,
@@ -17,7 +26,7 @@ import {
   OPENROUTER_CREDITS_URL,
 } from "@t3tools/shared/usageLimits";
 import { CoinsIcon, ExternalLinkIcon, GaugeIcon } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { ensureLocalApi } from "../../localApi";
 import { OpenAI } from "../Icons";
@@ -30,25 +39,29 @@ import { ComposerBanner } from "./ComposerBanner";
 import { copyAdminRequest } from "./ThreadErrorBanner";
 
 export function tempoLimitBanner(
-  reset: number,
+  reset: number | null,
+  forecast: string | null,
   format: TimestampFormat,
   onSwitch: () => void,
   onManage: (() => void) | null,
   resolve: MessageResolver,
 ): ComposerBannerStackItem {
-  const time = formatUpcomingTimestamp(
-    new Date(reset).toISOString(),
-    format,
-    undefined,
-    undefined,
-    resolve,
-  );
+  const time =
+    reset === null
+      ? null
+      : formatUpcomingTimestamp(
+          new Date(reset).toISOString(),
+          format,
+          undefined,
+          undefined,
+          resolve,
+        );
   return {
     id: "tempo-deposits",
     group: "environment",
     variant: "warning",
     icon: <CoinsIcon />,
-    title: resolve(tempoLimitCopy.reached),
+    title: forecast ?? resolve(tempoLimitCopy.reached),
     actions: (
       <>
         {onManage && (
@@ -61,7 +74,7 @@ export function tempoLimitBanner(
         </Button>
       </>
     ),
-    children: (
+    children: time && (
       <ComposerBanner.Body>
         {resolve(tempoLimitCopy.resets(time))} · {resolve(tempoLimitCopy.explanation)}
       </ComposerBanner.Body>
@@ -69,10 +82,53 @@ export function tempoLimitBanner(
   };
 }
 
+export function TempoRegistration({
+  environmentId,
+  instanceId,
+  onRetry,
+}: {
+  environmentId: EnvironmentId;
+  instanceId: ProviderInstanceId;
+  onRetry: (() => Promise<void>) | null;
+}) {
+  const m = useMessages();
+  const allowed = useAtomValue(serverEnvironment.registerTempo.permissionAtom(environmentId));
+  const provider = useAtomValue(serverEnvironment.providersValueAtom(environmentId))?.find(
+    (p) => p.instanceId === instanceId,
+  );
+  const register = useAtomCommand(serverEnvironment.registerTempo, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const [phase, setPhase] = useState<TempoRegistrationPhase>("idle");
+  const action = tempoRegistrationAction(
+    allowed,
+    phase,
+    setPhase,
+    () => register({ environmentId, input: { instanceId } }),
+    onRetry,
+    tempoAllowance(provider)?.registered === true,
+  );
+  return (
+    <ComposerBanner.Body>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="min-w-40 flex-1">{m(action.detail)}</span>
+        {action.visible && (
+          <Button size="xs" disabled={action.pending} onClick={() => void action.pay()}>
+            {m(action.label)}
+          </Button>
+        )}
+      </div>
+    </ComposerBanner.Body>
+  );
+}
+
 type RecoveryProps = {
   runId: RunId;
+  registration?: ReactNode;
   errorCode: string | null;
   tempoDetail?: string | null;
+  onManageTempo?: (() => void) | null;
   resetAt: string | null;
   isRetry: boolean;
   stoppedAt: string;
@@ -162,6 +218,16 @@ function usageLimitRecoveryBannerItem(
             ? resolve(msg`Reset ${{ time: formattedTime }}`)
             : resolve(msg`Resets ${{ time: formattedTime }}`)
         : resolve(msg("Reset time unavailable; retry manually"));
+  if (props.registration) {
+    return {
+      id: `usage-limit-recovery:${runId}`,
+      variant: "warning",
+      group: "environment",
+      icon: <CoinsIcon />,
+      title: resolve(tempoLimitCopy.registration),
+      children: props.registration,
+    };
+  }
   if (errorCode === OPENROUTER_CREDITS_CODE) {
     return {
       id: `usage-limit-recovery:${runId}`,
@@ -202,9 +268,20 @@ function usageLimitRecoveryBannerItem(
       variant: "warning",
       group: "environment",
       icon: props.tempoDetail ? <CoinsIcon /> : <GaugeIcon />,
-      title: resolve(msg("Usage limit reached")),
+      title: props.tempoDetail
+        ? resolve(msg("Tempo daily deposits"))
+        : resolve(msg("Usage limit reached")),
       children: props.tempoDetail ? (
-        <ComposerBanner.Body>{props.tempoDetail}</ComposerBanner.Body>
+        <ComposerBanner.Body>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="min-w-40 flex-1">{props.tempoDetail}</span>
+            {props.onManageTempo && (
+              <Button size="xs" variant="outline" onClick={props.onManageTempo}>
+                {resolve(tempoLimitCopy.manage)}
+              </Button>
+            )}
+          </div>
+        </ComposerBanner.Body>
       ) : null,
       description: resetDescription,
       actions: recoveryActions,

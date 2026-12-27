@@ -29,6 +29,7 @@ import {
   deriveResumableRunId,
   deriveThreadActivityRun,
   deriveThreadRuntime,
+  deriveUsageLimitNoticeRows,
   formatSelectedEffort,
   isBackgroundWorkStopPending,
   presentRunStop,
@@ -102,6 +103,25 @@ describe("thread execution presentation", () => {
       },
     };
     const projection = { ...v2Projection, runs: [failed], turnItems: [item] };
+    const legacy = {
+      ...projection,
+      turnItems: [
+        {
+          ...item,
+          failure: {
+            class: "provider_error" as const,
+            code: null,
+            retryable: null,
+            message:
+              "OpenRouter declined sponsored registration. In Settings → Providers, open the Pi account menu and choose “Pay up to 0.006 pathUSD once”, then resend your prompt.",
+          },
+        },
+      ],
+    };
+    const runtime = deriveThreadRuntime(legacy);
+    expect(runtime?.lastErrorCode).toBe("tempo_registration_required");
+    expect(deriveUsageLimitNoticeRows(legacy)?.itemIds.has(item.id)).toBe(true);
+    expect(deriveResumableRunId(legacy, runtime)).toBeNull();
     expect(deriveThreadRuntime(projection)).toMatchObject({
       lastError: "Plan limit reached",
       lastErrorClass: "usage_limit",

@@ -12,6 +12,19 @@ const reserve = Scopes.contract(Addresses.tip20ChannelReserve, Selectors.tip20Ch
 
 const feeCap = 6000n;
 
+// Bridges are per thread, but registration and new deposits share the wallet's allowance.
+const opening = new Map<string, Promise<void>>();
+export async function acquireTempoWallet(account: string) {
+  const previous = opening.get(account);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  opening.set(account, promise);
+  await previous;
+  return () => {
+    if (opening.get(account) === promise) opening.delete(account);
+    resolve();
+  };
+}
+
 const scopes = [Scopes.tip20(feeToken).transfer(), reserve.open()];
 
 export async function signIn(
@@ -87,17 +100,31 @@ export async function connect(wallet: TempoWallet) {
 export async function readDailyWindow(wallet: TempoWallet) {
   if (!wallet.daily) return;
   const { client, pending } = await connect(wallet);
-  const limit = pending
-    ? { remaining: BigInt(wallet.daily) }
-    : await Actions.accessKey.getRemainingLimit(client, {
-        account: wallet.account,
-        accessKey: client.account.accessKeyAddress,
-        token: mach,
-      });
-  return tempoDailyWindow(wallet.daily, limit);
+  const [limit, balance] = await Promise.all([
+    pending
+      ? { remaining: BigInt(wallet.daily) }
+      : Actions.accessKey.getRemainingLimit(client, {
+          account: wallet.account,
+          accessKey: client.account.accessKeyAddress,
+          token: mach,
+        }),
+    Actions.token
+      .getBalance(client, { account: wallet.account, token: mach, decimals: 6 })
+      .catch(() => undefined),
+  ]);
+  return tempoDailyWindow(wallet.daily, limit, !pending, balance?.amount);
 }
 
 export async function register(wallet: TempoWallet, abort: AbortSignal): Promise<TempoWallet> {
+  const release = await acquireTempoWallet(wallet.account);
+  try {
+    return await registerKey(wallet, abort);
+  } finally {
+    release();
+  }
+}
+
+async function registerKey(wallet: TempoWallet, abort: AbortSignal): Promise<TempoWallet> {
   const { client, pending } = await connect(wallet);
   if (!pending) return wallet;
   const { account, key, expires, daily } = wallet;

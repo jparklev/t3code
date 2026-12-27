@@ -543,8 +543,27 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     return undefined;
   };
   pi.on("context", (event) => {
-    let changed = false;
-    const messages = event.messages.map((message) => {
+    // Pi stores a failed pair even when the gateway refused the prompt. T3 resends it on resume.
+    const dropped = new Set<number>();
+    event.messages.forEach((message, index) => {
+      if (
+        message.role === "assistant" &&
+        message.provider === "t3-tempo" &&
+        message.stopReason === "error" &&
+        piMcpConfig.TEMPO_REGISTRATION_ERRORS.some((error) =>
+          message.errorMessage?.includes(error),
+        ) &&
+        event.messages[index - 1]?.role === "user"
+      ) {
+        dropped.add(index - 1);
+        dropped.add(index);
+      }
+    });
+    let changed = dropped.size > 0;
+    const history = changed
+      ? event.messages.filter((_, index) => !dropped.has(index))
+      : event.messages;
+    const messages = history.map((message) => {
       const content = (message as { content?: unknown }).content;
       if (!Array.isArray(content)) return message;
       let relabelled = false;

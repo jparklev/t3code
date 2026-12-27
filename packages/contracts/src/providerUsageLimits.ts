@@ -22,6 +22,13 @@ export const ServerProviderUsageWindow = Schema.Struct({
   /** The account keeps working past this limit, at extra cost. */
   overageAllowed: Schema.optional(Schema.Boolean),
   windowDurationMins: Schema.optional(NonNegativeInt),
+  tempo: Schema.optional(
+    Schema.Struct({
+      registered: Schema.Boolean,
+      remaining: NonNegativeInt,
+      typicalDeposit: Schema.optional(NonNegativeInt),
+    }),
+  ),
 });
 export type ServerProviderUsageWindow = typeof ServerProviderUsageWindow.Type;
 

@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import { tempoModelId } from "./tempoModel.ts";
 import { tempoDailyWindow, type TempoWallet } from "./tempoAuth.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { TEMPO_REGISTRATION_CODE } from "@t3tools/shared/usageLimits";
 import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import { tempoPayments, TempoError } from "./tempoPayments.ts";
 
@@ -81,7 +82,7 @@ type Turn = {
   pending?: Promise<void>;
   error?: string;
   daily?: ServerProviderUsageWindow;
-  limited?: boolean;
+  limitCode?: string;
   abort: AbortController;
 };
 
@@ -149,10 +150,11 @@ export async function makeTempoBridge(
           ledger.decline(channel);
           turn.held = false;
         },
-        settle(channel, paid, tx, deposit, allowance) {
+        settle(channel, paid, tx, deposit, allowance, balance) {
           const spent = ledger.settle(channel, paid, tx);
           turn.held = false;
-          if (wallet.daily && allowance) turn.daily = tempoDailyWindow(wallet.daily, allowance);
+          if (wallet.daily && allowance)
+            turn.daily = tempoDailyWindow(wallet.daily, allowance, true, balance);
           turn.receipts.push({
             url: `https://explore.tempo.xyz/tx/${tx}`,
             usd: paid / 1e6,
@@ -188,9 +190,13 @@ export async function makeTempoBridge(
       res.end("data: [DONE]\n\n");
     } catch (error) {
       await settle(turn);
-      if (!turn.error && isTempoError(error) && error.dailyLimit) {
-        turn.daily = error.dailyLimit;
-        turn.limited = true;
+      if (!turn.error && isTempoError(error)) {
+        if (error.dailyLimit) {
+          turn.daily = error.dailyLimit;
+          turn.limitCode = error.dailyLimit.id;
+        } else if (error.registrationRequired && turn.receipts.length === 0 && !res.headersSent) {
+          turn.limitCode = TEMPO_REGISTRATION_CODE;
+        }
       }
       let message = isTempoError(error) ? error.message : "Tempo request failed.";
       if (turn.error) message = turn.error;
@@ -238,9 +244,9 @@ export async function makeTempoBridge(
     const failure = turn.error
       ? makeProviderFailure({
           message: turn.error,
-          class: turn.limited ? "usage_limit" : "provider_error",
-          ...(turn.limited && turn.daily
-            ? { code: turn.daily.id, resetAt: turn.daily.resetsAt ?? null, retryable: false }
+          class: turn.limitCode ? "usage_limit" : "provider_error",
+          ...(turn.limitCode
+            ? { code: turn.limitCode, resetAt: turn.daily?.resetsAt ?? null, retryable: false }
             : {}),
         })
       : undefined;

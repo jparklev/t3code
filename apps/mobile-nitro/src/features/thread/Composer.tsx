@@ -37,6 +37,8 @@ import { AuthOrchestrationOperateScope, AuthProvidersManageScope } from "@t3tool
 import {
   formatResetDate,
   tempoDepositReset,
+  tempoForecast,
+  tempoAllowance,
   tempoLimitCopy,
 } from "@t3tools/client-runtime/turn-spend";
 import { useDeadlinePassed } from "../../state/threadList.ts";
@@ -1201,6 +1203,10 @@ export const Composer = memo(function Composer(props: {
     freshSession: local.offersFreshSession && !redirectsApproval,
   });
   const tempoReset = tempoDepositReset(local.provider);
+  const forecast =
+    queuedEdit === null && !redirectsApproval && !props.run?.userInput
+      ? tempoForecast(tempoAllowance(local.provider))
+      : null;
   const resetPassed = useDeadlinePassed(tempoReset);
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const tempoBlocked =
@@ -2003,17 +2009,19 @@ export const Composer = memo(function Composer(props: {
           {advisory.message}
         </Text>
       ) : null}
-      {tempoBlocked ? (
+      {tempoBlocked || forecast ? (
         <View layout={{ paddingLeft: 16, paddingRight: 16, gap: 4 }}>
           {props.run?.hasTempoRecovery ? null : (
             <>
               <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
-                {m(tempoLimitCopy.reached)}
+                {m(forecast ?? tempoLimitCopy.reached)}
               </Text>
-              <Text fontSize={13} color={theme.muted}>
-                {m(tempoLimitCopy.resets(formatResetDate(tempoReset)))} ·{" "}
-                {m(tempoLimitCopy.explanation)}
-              </Text>
+              {tempoBlocked ? (
+                <Text fontSize={13} color={theme.muted}>
+                  {m(tempoLimitCopy.resets(formatResetDate(tempoReset)))} ·{" "}
+                  {m(tempoLimitCopy.explanation)}
+                </Text>
+              ) : null}
             </>
           )}
           <View layout={{ flexDirection: "row", gap: 16 }}>

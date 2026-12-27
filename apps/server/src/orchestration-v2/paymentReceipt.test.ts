@@ -75,6 +75,18 @@ const VALID_JOB_PAYLOAD = {
 };
 
 describe("paymentReceiptFromToolItem", () => {
+  it("preserves the unit of a Mercator job paid in MACH", () => {
+    const job = VALID_JOB_PAYLOAD.job;
+    const usage = { ...job.usage, currency: "0x20c000000000000000000000f37de3740adec032" };
+    const receipt = paymentReceiptFromToolItem(
+      makeToolItem({
+        toolName: "mercator.create_job",
+        output: [{ type: "text", text: JSON.stringify({ job: { ...job, usage } }) }],
+      }),
+    );
+    expect(receipt?.unit).toBe("MACH");
+  });
+
   it.each([
     "mcp__mercator__get_job",
     "mcp__mercator__create_job",

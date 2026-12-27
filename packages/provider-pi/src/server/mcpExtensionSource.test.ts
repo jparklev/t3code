@@ -136,6 +136,26 @@ describe("Pi orchestration prompt section", () => {
   });
 });
 
+it("keeps only the retry of a prompt rejected before Tempo registration", async () => {
+  const context = (await loadHooks()).get("context") as (event: { messages: unknown[] }) => {
+    messages: unknown[];
+  };
+  const user = { role: "user", content: "Hi" };
+  const failed = {
+    role: "assistant",
+    provider: "t3-tempo",
+    stopReason: "error",
+    errorMessage: '400: {"message":"Tempo key registration required."}',
+  };
+  const other = { ...failed, errorMessage: "Settlement uncertain" };
+  const retry = { role: "user", content: "Hi again" };
+  assert.deepEqual(context({ messages: [user, other, user, failed, retry] })?.messages, [
+    user,
+    other,
+    retry,
+  ]);
+});
+
 describe("Pi image media types", () => {
   it("relabels a mislabelled image already in history before each model call", async () => {
     const handlers = (await loadHooks()) as Map<

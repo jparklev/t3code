@@ -2,6 +2,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { createModelCapabilities, getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 
 export const tempoModelId = "deepseek/deepseek-v4.1-flash-1214";
+export const tempoRegistrationRequired = "Tempo key registration required.";
 const budgets = ["0.001", "0.00012", "0.005", "0.01"];
 const outputs = ["1024", "128", "512", "2048", "4096"];
 

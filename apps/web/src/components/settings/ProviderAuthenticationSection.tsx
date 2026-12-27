@@ -59,6 +59,7 @@ import { SettingsRow } from "./settingsLayout";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { readProviderAuthCallbackMode } from "./providerSignInRouting";
+import { tempoLimitCopy } from "@t3tools/client-runtime/turn-spend";
 
 const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
 
@@ -362,6 +363,7 @@ export function ProviderAuthenticationSection({
           <>
             {signedIn ? (
               <ProviderAccountMenu
+                manageLabel={provider.auth.type === "Tempo" ? m(tempoLimitCopy.manage) : undefined}
                 switchLabel={
                   provider.setup?.canAuthenticate !== false && canStart
                     ? usesCredentials
@@ -697,14 +699,21 @@ function SignInMethodItems({
   readonly methods: ReadonlyArray<ProviderAuthMethod>;
   readonly onStart: (methodId: string) => void;
 }) {
+  const sharedDescription =
+    methods.length > 1 && methods.every((method) => method.description === methods[0]?.description)
+      ? methods[0]?.description
+      : null;
   return (
     <MenuGroup>
       <MenuGroupLabel>{label}</MenuGroupLabel>
+      {sharedDescription && (
+        <p className="px-2 pb-2 text-xs text-pretty text-muted-foreground">{sharedDescription}</p>
+      )}
       {methods.map((method) => (
         <MenuItem key={method.id} onClick={() => onStart(method.id)}>
           <span className="min-w-0">
             {method.name}
-            {method.description ? (
+            {method.description && !sharedDescription ? (
               <span className="block text-xs text-pretty text-muted-foreground">
                 {method.description}
               </span>
@@ -718,6 +727,7 @@ function SignInMethodItems({
 
 /** Switches or signs out of the account that is signed in. */
 export function ProviderAccountMenu({
+  manageLabel,
   switchLabel,
   methods = [],
   signInKey,
@@ -730,6 +740,7 @@ export function ProviderAccountMenu({
 }: {
   /** Null where another account can't be chosen. */
   readonly switchLabel: string | null;
+  readonly manageLabel?: string | undefined;
   readonly methods?: ReadonlyArray<ProviderAuthMethod>;
   readonly signInKey?: SignInKeyChoice | undefined;
   readonly pending: boolean;
@@ -762,14 +773,20 @@ export function ProviderAccountMenu({
     <Menu>
       <MenuTrigger
         disabled={disabled && signOutDisabled}
-        render={<Button size="sm" variant="outline" aria-label={gt`Manage account`} />}
+        render={
+          <Button size="sm" variant="outline" aria-label={manageLabel ?? gt`Manage account`} />
+        }
       >
-        {gt({ context: "button, opens a menu for the signed-in account" })`Manage`}
+        {manageLabel ?? gt({ context: "button, opens a menu for the signed-in account" })`Manage`}
         {pending ? <Spinner aria-hidden /> : <ChevronDownIcon />}
       </MenuTrigger>
       <MenuPopup align="end" className="max-w-72">
         {methods.length > 1 ? (
-          <SignInMethodItems label={switchLabel} methods={methods} onStart={onSwitch} />
+          <SignInMethodItems
+            label={manageLabel ?? switchLabel}
+            methods={methods}
+            onStart={onSwitch}
+          />
         ) : (
           <MenuItem disabled={disabled} onClick={() => onSwitch()}>
             {switchLabel}

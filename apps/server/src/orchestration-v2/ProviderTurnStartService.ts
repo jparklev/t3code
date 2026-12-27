@@ -2365,9 +2365,23 @@ export const layer: Layer.Layer<
           ...loadedProviderThread,
           contextUsage: handoffUsage,
         };
+        // A manual retry sends the dropped prompt itself, including on chained retries.
+        const resent = new Set<RunId>();
+        for (const source of projection.runs.toReversed()) {
+          if (
+            source.manualContinuationOfRunId !== undefined &&
+            source.providerThreadId === providerThread.id &&
+            (source.id === run.id
+              ? unsentResumeMessage
+              : resent.has(source.id) || deliveredRunIds().has(source.id))
+          ) {
+            resent.add(source.manualContinuationOfRunId);
+          }
+        }
         const missedRuns = projection.runs.filter(
           (source) =>
             source.ordinal < run.ordinal &&
+            !resent.has(source.id) &&
             source.providerThreadId === providerThread.id &&
             (source.status === "failed" ||
               source.status === "interrupted" ||

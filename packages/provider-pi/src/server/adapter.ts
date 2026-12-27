@@ -1,4 +1,4 @@
-import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
@@ -35,6 +35,7 @@ import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy
 import type { TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import type { PiSettings } from "../settings.ts";
 import { readTempoWallet } from "./tempoAuth.ts";
+import { TEMPO_REGISTRATION_CODE } from "@t3tools/shared/usageLimits";
 import { tempoLimits } from "./tempoModel.ts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -141,7 +142,10 @@ const PI_ASYNC_COMPLETION_WAKE_GRACE = Duration.seconds(5);
 const SETTLE_PROBE_RETRY_DELAY = Duration.millis(100);
 
 export interface PiAdapterOptions {
-  readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
+  readonly onUsageLimits?: (
+    window: ServerProviderUsageWindow,
+    deposit: number,
+  ) => Effect.Effect<void>;
   readonly instanceId: ProviderInstanceId;
   readonly settings: PiSettings;
   readonly environment: NodeJS.ProcessEnv;
@@ -2335,11 +2339,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         const payment = bridge ? yield* Effect.promise(() => bridge.finish()) : undefined;
         if (payment?.failure) turn.failure = payment.failure;
         if (payment?.daily && options.onUsageLimits)
-          yield* options.onUsageLimits({
-            windows: [payment.daily],
-            checkedAt: DateTime.formatIso(yield* DateTime.now),
-            complete: true,
-          });
+          yield* options.onUsageLimits(
+            payment.daily,
+            payment.receipts.reduce((sum, receipt) => sum + (receipt.tempo?.deposit ?? 0), 0),
+          );
         const interrupted = turn.interrupted || turn.nativeAborted;
         const completedAt = yield* DateTime.now;
         yield* completeOpenStreamItems(turn);
@@ -2377,6 +2380,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             : yield* captureTurnTreeRefs(stopRequested ? 2_000 : PI_REQUEST_TIMEOUT_MS);
         const tokenUsage = readUsage ? yield* readTokenUsage(turn, completedAt) : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
+        const promptDropped = failure?.code === TEMPO_REGISTRATION_CODE;
         const status = interrupted ? "interrupted" : failure !== null ? "failed" : "completed";
         yield* emit({
           type: "provider_turn.updated",
@@ -2395,6 +2399,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             ...(tokenUsage === undefined ? {} : { tokenUsage }),
             turnTokenUsage: turnTokenUsage(turn, status),
             ...(payment?.receipts.length ? { paymentReceipts: payment.receipts } : {}),
+            ...(promptDropped ? { promptDropped: true as const } : {}),
             ...(turn.reportedModel === undefined ? {} : { model: turn.reportedModel }),
           },
         });
@@ -2445,6 +2450,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             providerTurnId: turn.providerTurn.id,
             runOrdinal: turn.turnInput.runOrdinal,
             failureItemOrdinal: itemOrdinal(turn, failureItemId),
+            ...(promptDropped ? { promptDropped: true as const } : {}),
             status: "failed",
             failure,
             ...(!closed &&

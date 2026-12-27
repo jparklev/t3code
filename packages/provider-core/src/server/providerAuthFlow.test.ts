@@ -130,8 +130,10 @@ it.effect.each(["browser", "register"])(
       yield* controller.start("owner", undefined, methodId);
       yield* Deferred.await(started);
       assert.strictEqual(closed, methodId === "browser");
-      assert.isTrue(
-        (yield* controller.withAccess!(Effect.void).pipe(Effect.result))._tag === "Failure",
+      assert.strictEqual(yield* controller.isChangingCredentials!, methodId === "browser");
+      assert.strictEqual(
+        (yield* controller.withAccess!(Effect.void).pipe(Effect.result))._tag,
+        methodId === "browser" ? "Failure" : "Success",
       );
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

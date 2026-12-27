@@ -7,6 +7,10 @@ import {
   usageLimitRunPresentedAsLatest,
   usageLimitNoticeResetAt,
 } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  LEGACY_TEMPO_REGISTRATION_ERROR,
+  TEMPO_REGISTRATION_CODE,
+} from "@t3tools/shared/usageLimits";
 import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_DISPLAY_NAMES, type ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -520,6 +524,17 @@ export function deriveThreadRuntime(
     : { ...runtime, updatedAt: DateTime.formatIso(projection.updatedAt) };
 }
 
+export function isTempoRegistration(
+  failure: NonNullable<ReturnType<typeof latestRootProviderFailure>>,
+) {
+  return (
+    failure.code === TEMPO_REGISTRATION_CODE ||
+    (failure.class === "provider_error" &&
+      failure.code === null &&
+      failure.message === LEGACY_TEMPO_REGISTRATION_ERROR)
+  );
+}
+
 /** The runtime summary a thread's structure determines: all of it but `updatedAt`. */
 export function deriveThreadStructureRuntime(
   projection: ThreadStructure,
@@ -553,6 +568,7 @@ export function deriveThreadStructureRuntime(
     latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
   const activityStatus = (liveActivityRun ?? latestRunProjection)?.status ?? "idle";
+  const error = threadErrorSummary(failureItem?.failure ?? null, sessionError);
   return {
     status: usageLimitedRun
       ? "failed"
@@ -566,7 +582,12 @@ export function deriveThreadStructureRuntime(
         : DateTime.formatIso(orchestrationV2RunWorkStartedAt(liveActivityRun)),
     providerInstanceId: projection.thread.providerInstanceId,
     providerName: providerSession?.driver ?? null,
-    ...threadErrorSummary(failureItem?.failure ?? null, sessionError),
+    ...error,
+    ...(error.lastErrorClass === "provider_error" &&
+    failureItem &&
+    isTempoRegistration(failureItem.failure)
+      ? { lastErrorClass: "usage_limit" as const, lastErrorCode: TEMPO_REGISTRATION_CODE }
+      : {}),
     lastErrorSource: threadErrorSource(failureItem, sessionError, projection),
   };
 }
@@ -639,7 +660,7 @@ export function deriveUsageLimitNoticeRows(
       item.type === "error" &&
       item.status === "failed" &&
       item.nodeId === run.rootNodeId &&
-      item.failure.class === "usage_limit"
+      (item.failure.class === "usage_limit" || isTempoRegistration(item.failure))
     ) {
       itemIds.add(item.id);
       if (item.failure === failure) failedProviderTurnId = item.providerTurnId;

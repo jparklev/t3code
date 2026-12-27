@@ -1,4 +1,5 @@
 import { canSignOutOfAcpAgent } from "@t3tools/client-runtime/acp-sessions";
+import { tempoLimitCopy } from "@t3tools/client-runtime/turn-spend";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   CHATGPT_ACCOUNT_HINT,
@@ -316,7 +317,7 @@ export function ProviderAccount({
       ? [
           {
             id: "change",
-            title: gt`Switch account`,
+            title: provider.auth.type === "Tempo" ? m(tempoLimitCopy.manage) : gt`Switch account`,
             image: "person.crop.circle",
             attributes: { disabled: signInDisabled },
             ...(methodActions.length > 1

@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { tempoLimitCopy } from "@t3tools/client-runtime/turn-spend";
 import {
   CHATGPT_ACCOUNT_HINT,
   CHATGPT_SIGN_OUT_HINT,
@@ -470,7 +471,9 @@ export function ProviderAccount(props: {
     ...(!canSignIn
       ? []
       : methods.length > 1
-        ? methodItems(m(msg("Switch account")))
+        ? methodItems(
+            m(provider.auth.type === "Tempo" ? tempoLimitCopy.manage : msg("Switch account")),
+          )
         : [
             {
               id: "change",

@@ -4202,11 +4202,40 @@ describe("PiRpc teardown", () => {
 });
 
 it("Tempo blocks only at zero deposits and uses the key's own reset time", async () => {
-  const { tempoDailyWindow } = await import("./tempoAuth.ts");
+  const { tempoDailyWindow, tempoDepositHistory } = await import("./tempoAuth.ts");
   const exhausted = tempoDailyWindow(10_000, { remaining: 0n, periodEnd: 1798442112n });
   assert.equal(exhausted.usedPercent, 100);
+  assert.include(
+    tempoDailyWindow(10_000, { remaining: 0n }, true, 1234567n).label,
+    "Wallet 1.234567 MACH",
+  );
+  assert.notInclude(exhausted.label, "Wallet");
+  assert.deepEqual(exhausted.tempo, { remaining: 0, registered: true });
+  const track = tempoDepositHistory();
+  track(exhausted, 100);
+  assert.isUndefined(track(exhausted, 1000).tempo?.typicalDeposit);
+  assert.equal(track(exhausted, 110).tempo?.typicalDeposit, 110);
+  assert.isUndefined(
+    track(tempoDailyWindow(10_000, { remaining: 10_000n }, false)).tempo?.typicalDeposit,
+  );
   assert.equal(exhausted.resetsAt, "2026-12-28T07:15:12.000Z");
   assert.isBelow(tempoDailyWindow(10_000, { remaining: 1n }).usedPercent, 100);
+});
+
+it("queues simultaneous channel opens on one Tempo wallet but releases before streaming", async () => {
+  const { acquireTempoWallet } = await import("./tempoWallet.ts");
+  const release = await acquireTempoWallet("0x1");
+  const order: string[] = [];
+  const second = acquireTempoWallet("0x1").then((unlock) => {
+    order.push("second");
+    unlock();
+  });
+  const other = await acquireTempoWallet("0x2");
+  other();
+  order.push("first");
+  release();
+  await second;
+  assert.deepEqual(order, ["first", "second"]);
 });
 
 it("Tempo leaves room for streaming vouchers within the thread, key and wallet limits", async () => {

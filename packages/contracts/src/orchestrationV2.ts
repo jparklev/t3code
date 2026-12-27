@@ -1574,6 +1574,7 @@ export type OrchestrationV2ContextHandoff = typeof OrchestrationV2ContextHandoff
 
 export const OrchestrationV2PaymentReceipt = Schema.Struct({
   url: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  unit: Schema.optionalKey(Schema.Literal("MACH")),
   usd: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
   /** Micro-MACH at settlement. Refunds restore the balance but not the access key allowance. */
   tempo: Schema.optionalKey(
