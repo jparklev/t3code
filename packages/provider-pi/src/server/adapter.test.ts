@@ -4204,6 +4204,8 @@ describe("PiRpc teardown", () => {
 it("Tempo leaves room for streaming vouchers within the thread, key and wallet limits", async () => {
   const { tempoDeposit } = await import("./tempoPayments.ts");
   assert.equal(tempoDeposit(331, 1000, 10000n, 5000n), 662);
+  assert.equal(tempoDeposit(186, 1000, 10000n, 5000n, true), 558);
+  assert.equal(tempoDeposit(186, 450, 10000n, 5000n, true), 450);
   assert.equal(tempoDeposit(331, 500, 10000n, 5000n), 500);
   assert.equal(tempoDeposit(331, 500, 450n, 5000n), 450);
   assert.equal(tempoDeposit(331, 500, 450n, 400n), 400);

@@ -794,11 +794,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     const exposureChanged = deferOptionalTools !== hasToolSearch;
     deferOptionalTools = hasToolSearch;
     if (exposureChanged) registerTools();
-    // Completion gateways can silently drop calls to undeclared tools named
-    // in history or guidance. Eagerly load T3 schemas, including after tree
-    // restores, while retaining deferred exposure for Pi's allowlist rules.
-    // Pi still applies --tools/--exclude-tools to this active loadout.
-    const eagerSchemas = ctx?.model?.api === "openai-completions";
+    // Completion gateways can drop calls to undeclared tools. On Tempo, which
+    // bills the schemas even on cache hits, use Pi's built-in search when available.
+    const eagerSchemas =
+      ctx?.model?.api === "openai-completions" &&
+      !(ctx.model.provider === "t3-tempo" && hasToolSearch);
     const required = [
       ...(hasToolSearch ? ["tool_search"] : []),
       ...(eagerSchemas ? catalog.map((tool) => "mcp__t3-code__" + tool.name) : []),

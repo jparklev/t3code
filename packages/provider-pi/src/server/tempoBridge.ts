@@ -7,7 +7,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { tempoModelId } from "./tempoModel.ts";
 import type { TempoWallet } from "./tempoAuth.ts";
-import { payForStream, TempoError } from "./tempoPayments.ts";
+import { tempoPayments, TempoError } from "./tempoPayments.ts";
 
 const isTempoError = Schema.is(TempoError);
 
@@ -72,10 +72,28 @@ type Turn = {
   cap: number;
   tokens: number;
   receipts: OrchestrationV2PaymentReceipt[];
+  payments: ReturnType<typeof tempoPayments>;
+  held: boolean;
+  idle?: AbortController;
+  closing?: Promise<void>;
   pending?: Promise<void>;
   error?: string;
   abort: AbortController;
 };
+
+const unconfirmed =
+  "Tempo settlement unconfirmed. This thread is paused. Check your wallet before retrying.";
+
+async function settle(turn: Turn) {
+  turn.idle?.abort();
+  if (turn.closing) return turn.closing;
+  try {
+    await turn.payments.close();
+  } catch {
+    turn.error = unconfirmed;
+  }
+  if (turn.held) turn.error = unconfirmed;
+}
 
 export async function makeTempoBridge(
   path: string,
@@ -88,8 +106,7 @@ export async function makeTempoBridge(
     res.once("close", () => {
       if (!res.writableEnded) turn.abort.abort();
     });
-    let held = false;
-    let settled: number | undefined;
+    const previous = turn.receipts.length;
     try {
       const chunks: Buffer[] = [];
       let size = 0;
@@ -106,28 +123,31 @@ export async function makeTempoBridge(
         !Array.isArray(body.messages)
       )
         throw new TempoError({ message: "Invalid Tempo model request." });
+      turn.idle?.abort();
+      await turn.closing;
+      delete turn.closing;
+      if (turn.error) throw new TempoError({ message: turn.error });
       const wallet = await readWallet();
       if (!wallet)
         throw new TempoError({
           message: "Sign in with Tempo in Pi settings. The key is missing or expired.",
         });
-      await payForStream(body, {
+      await turn.payments.stream(body, {
         wallet,
-        cap: ledger.available(turn.thread, turn.cap),
+        available: () => ledger.available(turn.thread, turn.cap),
         tokens: turn.tokens,
         signal: AbortSignal.any([turn.abort.signal, AbortSignal.timeout(180000)]),
         reserve(channel, deposit) {
           ledger.reserve(turn.thread, channel, deposit, turn.cap);
-          held = true;
+          turn.held = true;
         },
         decline(channel) {
           ledger.decline(channel);
-          held = false;
+          turn.held = false;
         },
         settle(channel, paid, tx, deposit, allowance) {
           const spent = ledger.settle(channel, paid, tx);
-          held = false;
-          settled = paid;
+          turn.held = false;
           turn.receipts.push({
             url: `https://explore.tempo.xyz/tx/${tx}`,
             usd: paid / 1e6,
@@ -149,15 +169,26 @@ export async function makeTempoBridge(
           res.write("data: " + data + "\n\n");
         },
       });
-      if (held) throw new TempoError({ message: "Unverified payment" });
+      if (turn.held) {
+        // Never hold a deposit through a long tool or approval wait.
+        turn.idle = new AbortController();
+        AbortSignal.timeout(15000).addEventListener(
+          "abort",
+          () => {
+            turn.closing = settle(turn);
+          },
+          { signal: turn.idle.signal, once: true },
+        );
+      }
       res.end("data: [DONE]\n\n");
     } catch (error) {
+      await settle(turn);
       let message = isTempoError(error) ? error.message : "Tempo request failed.";
-      if (held)
-        message =
-          "Tempo settlement unconfirmed. This thread is paused. Check your wallet before retrying.";
-      else if (settled !== undefined)
-        message += ` Tempo settled ${(settled / 1e6).toFixed(6)} MACH. Retrying may charge again.`;
+      if (turn.error) message = turn.error;
+      else if (turn.receipts.length > previous) {
+        const settled = turn.receipts.slice(previous).reduce((sum, r) => sum + r.usd, 0);
+        message += ` Tempo settled ${settled.toFixed(6)} MACH. Retrying may charge again.`;
+      }
       turn.error = message;
       const json = JSON.stringify({ error: { message } });
       if (res.headersSent) res.end("data: " + json + "\n\n");
@@ -193,12 +224,20 @@ export async function makeTempoBridge(
     current = undefined;
     turn?.abort.abort();
     await turn?.pending;
+    if (turn) await settle(turn);
     return turn && { receipts: turn.receipts, error: turn.error };
   }
   return {
     environment: { T3_PI_TEMPO_URL: `http://127.0.0.1:${port}/v1`, T3_PI_TEMPO_TOKEN: token },
     start(thread: string, limits: { cap: number; tokens: number }) {
-      current = { thread, ...limits, receipts: [], abort: new AbortController() };
+      current = {
+        thread,
+        ...limits,
+        payments: tempoPayments(),
+        held: false,
+        receipts: [],
+        abort: new AbortController(),
+      };
     },
     finish,
     async close() {
