@@ -1,0 +1,120 @@
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import type { ProviderCredentials } from "@t3tools/provider-core/server/ProviderHost";
+import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+export const mach = "0x20c000000000000000000000f37de3740adec032";
+const wallet = Schema.fromJsonString(
+  Schema.Struct({
+    account: Schema.TemplateLiteral(["0x", Schema.String]),
+    key: Schema.TemplateLiteral(["0x", Schema.String]),
+    expires: Schema.Number,
+    fee: Schema.Number,
+    registration: Schema.TemplateLiteral(["0x", Schema.String]),
+  }),
+);
+export type TempoWallet = typeof wallet.Type;
+
+export const readTempoWallet = (credentials: ProviderCredentials) =>
+  credentials.get.pipe(
+    Effect.map(
+      Option.flatMap((bytes) => Schema.decodeOption(wallet)(new TextDecoder().decode(bytes))),
+    ),
+    Effect.zipWith(Clock.currentTimeMillis, (result, now) =>
+      Option.getOrUndefined(Option.filter(result, (value) => value.expires > now)),
+    ),
+    Effect.orElseSucceed(() => undefined),
+  );
+
+export const makeTempoAuth = (
+  instanceId: ProviderInstanceId,
+  credentials: ProviderCredentials,
+  onChanged: Effect.Effect<void>,
+) =>
+  ProviderAuthFlow.make({
+    instanceId,
+    credentialBinding: credentials.binding,
+    defaultMethodId: "tempo",
+    methods: Effect.succeed([
+      {
+        id: "tempo",
+        name: "Tempo",
+        type: "agent",
+        description:
+          "Register a one-hour key. Registration costs up to 0.006 pathUSD. Model calls can lock up to 0.01 MACH in total.",
+      },
+    ]),
+    authenticate: Effect.fn("PiTempo.authenticate")(function* (_, context) {
+      const run = Effect.runPromiseWith(yield* Effect.context<never>());
+      const session = yield* Effect.tryPromise({
+        try: async (signal) => {
+          const { signIn } = await import("./tempoWallet.ts");
+          return signIn(signal, ({ verificationUri, userCode }) =>
+            run(
+              context.setInteraction({
+                id: "tempo",
+                type: "deviceCode",
+                url: verificationUri,
+                userCode,
+              }),
+            ),
+          );
+        },
+        catch: () =>
+          new ProviderSetupError({
+            instanceId,
+            operation: "authenticate",
+            detail: "Tempo sign-in failed or expired. Check your device approval.",
+          }),
+      });
+      const now = yield* Clock.currentTimeMillis;
+      if (!(session.expires > now && session.expires <= now + 3610000))
+        return yield* new ProviderSetupError({
+          instanceId,
+          operation: "authenticate",
+          detail: "Tempo returned an unexpected key expiry.",
+        });
+      yield* context.verifying;
+      const registered = yield* Effect.tryPromise({
+        try: session.register,
+        catch: () =>
+          new ProviderSetupError({
+            instanceId,
+            operation: "authenticate",
+            detail:
+              "Could not verify key registration within 0.006 pathUSD. Check your Tempo activity and balance before retrying.",
+          }),
+      });
+      const encoded = yield* Schema.encodeEffect(wallet)(registered).pipe(Effect.orDie);
+      yield* credentials.set(new TextEncoder().encode(encoded)).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderSetupError({
+              cause,
+              instanceId,
+              operation: "authenticate",
+              detail:
+                "Tempo registered the key, but T3 could not save it. Check your wallet before retrying.",
+            }),
+        ),
+      );
+      yield* onChanged;
+    }),
+    logout: credentials.remove.pipe(
+      Effect.andThen(onChanged),
+      Effect.mapError(
+        (cause) =>
+          new ProviderSetupError({
+            cause,
+            instanceId,
+            operation: "logout",
+            detail: "Could not remove the Tempo key.",
+          }),
+      ),
+      Effect.as("Tempo key removed from T3. You can also revoke it in Tempo ID."),
+    ),
+  });

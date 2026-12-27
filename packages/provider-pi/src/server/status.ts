@@ -46,6 +46,7 @@ import {
   enrichProviderSnapshotWithVersionAdvisory,
   type ProviderMaintenanceCapabilities,
 } from "@t3tools/provider-core/server/maintenanceResolver";
+import { tempoModel } from "./tempoModel.ts";
 import { EMPTY_PI_MODEL_CAPABILITIES, piModelCapabilities } from "./modelCapabilities.ts";
 import {
   parsePiDiscoveredCommands,
@@ -422,7 +423,7 @@ export const buildInitialPiProviderSnapshot = Effect.fn(
   "PiProviderStatus.buildInitialPiProviderSnapshot",
 )(function* (piSettings: PiSettings): Effect.fn.Return<ServerProviderDraft> {
   const checkedAt = yield* Effect.map(DateTime.now, DateTime.formatIso);
-  const models = piModelsFromSettings(piSettings.customModels);
+  const models = piSettings.tempo ? [tempoModel] : piModelsFromSettings(piSettings.customModels);
   if (!piSettings.enabled) {
     return buildServerProvider({
       presentation: PI_PRESENTATION,
@@ -460,7 +461,9 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  const fallbackModels = piModelsFromSettings(piSettings.customModels);
+  const fallbackModels = piSettings.tempo
+    ? [tempoModel]
+    : piModelsFromSettings(piSettings.customModels);
 
   if (!piSettings.enabled) {
     return buildServerProvider({
@@ -596,6 +599,23 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     });
   }
 
+  if (piSettings.tempo) {
+    return {
+      ...buildServerProvider({
+        presentation: PI_PRESENTATION,
+        enabled: true,
+        checkedAt,
+        models: [tempoModel],
+        probe: {
+          installed: true,
+          version,
+          status: "warning",
+          auth: { status: "unauthenticated", type: "Tempo" },
+        },
+      }),
+      supportsTextGeneration: false,
+    };
+  }
   const discoveryExit = yield* discoverPiViaRpc(
     piSettings,
     probeEnvironment,

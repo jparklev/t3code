@@ -1574,7 +1574,15 @@ export type OrchestrationV2ContextHandoff = typeof OrchestrationV2ContextHandoff
 
 export const OrchestrationV2PaymentReceipt = Schema.Struct({
   url: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
-  usd: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0)),
+  usd: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
+  /** Micro-MACH at settlement. Refunds restore the balance but not the access key allowance. */
+  tempo: Schema.optionalKey(
+    Schema.Struct({
+      deposit: Schema.Int,
+      remaining: Schema.Int,
+      allowance: Schema.optionalKey(Schema.Int),
+    }),
+  ),
   services: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(100))),
   transactionUrls: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
 });

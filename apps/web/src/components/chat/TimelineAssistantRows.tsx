@@ -14,10 +14,13 @@ import {
   agentGitDirectories,
   agentWorkingDirectories,
 } from "@t3tools/client-runtime/workspace-basename-lookup";
-import { formatCostUsd, formatTokens } from "@t3tools/shared/usageFormat";
+import { formatTokens } from "@t3tools/shared/usageFormat";
 import {
   formatTurnSpendCost,
   summarizeTurnSpend,
+  formatReceiptTotal,
+  formatReceiptAmount,
+  tempoDetails,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 import { T, useGT, useMessages } from "gt-react";
@@ -417,12 +420,12 @@ function AssistantSpend({
                 type="button"
                 size="xs"
                 variant="ghost-muted"
-                aria-label={`${m(turnSpendCopy.receiptsLabel)}, ${formatCostUsd(spend.receiptsUsd, locale)}`}
+                aria-label={`${m(turnSpendCopy.receiptsLabel)}, ${formatReceiptTotal(spend, locale)}`}
               />
             }
           >
             <ReceiptTextIcon className="size-3" />
-            <span className="tabular-nums">{formatCostUsd(spend.receiptsUsd, locale)}</span>
+            <span className="tabular-nums">{formatReceiptTotal(spend, locale)}</span>
           </PopoverTrigger>
           <PopoverPopup align="start" side="top" className="w-72">
             <div className="flex flex-col gap-2 text-xs">
@@ -440,9 +443,18 @@ function AssistantSpend({
                           "Mercator"}
                     </span>
                     <span className="shrink-0 text-muted-foreground tabular-nums">
-                      {formatCostUsd(receipt.usd, locale)}
+                      {formatReceiptAmount(receipt, locale)}
                     </span>
                   </div>
+                  {tempoDetails(receipt).map(({ label, value }) => (
+                    <div
+                      key={m(label)}
+                      className="flex justify-between gap-2 text-muted-foreground"
+                    >
+                      <span>{m(label)}</span>
+                      <span className="tabular-nums">{value}</span>
+                    </div>
+                  ))}
                   <div className="flex flex-wrap items-center gap-2">
                     <a
                       href={receipt.url}
@@ -450,7 +462,11 @@ function AssistantSpend({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
                     >
-                      <span>{m(turnSpendCopy.viewReceipt)}</span>
+                      <span>
+                        {m(
+                          receipt.tempo ? turnSpendCopy.viewTransaction : turnSpendCopy.viewReceipt,
+                        )}
+                      </span>
                       <ExternalLinkIcon className="size-3" />
                     </a>
                     {receipt.transactionUrls.map((txUrl, index) => (

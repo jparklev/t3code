@@ -33,6 +33,8 @@ import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/
 import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import type { TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import type { PiSettings } from "../settings.ts";
+import { readTempoWallet } from "./tempoAuth.ts";
+import { tempoLimits } from "./tempoModel.ts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -448,6 +450,23 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       ...(payload === undefined ? {} : { payload }),
     });
 
+  const openTempoBridge = Effect.fn("PiAdapter.openTempoBridge")(function* () {
+    const credentials = yield* host.credentials("pi-tempo", options.instanceId);
+    const run = Effect.runPromiseWith(yield* Effect.context<never>());
+    return yield* Effect.acquireRelease(
+      Effect.tryPromise({
+        try: async () => {
+          const { makeTempoBridge } = await import("./tempoBridge.ts");
+          return makeTempoBridge(path.join(host.paths.stateDir, "tempo-payments.sqlite"), () =>
+            run(readTempoWallet(credentials)),
+          );
+        },
+        catch: () => protocolError("Could not start the local Tempo connection."),
+      }),
+      (value) => Effect.promise(() => value.close()),
+    );
+  });
+
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: options.instanceId,
     driver: PI_PROVIDER,
@@ -465,8 +484,13 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
-      const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
-      const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
+      const bridge = options.settings.tempo ? yield* openTempoBridge() : undefined;
+      const backgroundCompactionEnabled = bridge
+        ? Effect.succeed(false)
+        : (input.backgroundCompaction ?? Effect.succeed(false));
+      const promptSuggestionsEnabled = bridge
+        ? Effect.succeed(false)
+        : (input.promptSuggestions ?? Effect.succeed(false));
       const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
         effect.pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -523,6 +547,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               ...options.environment,
               ...ProviderAdapter.runtimePolicyEnvironment(input.runtimePolicy),
               T3CODE_THREAD_ID: input.threadId,
+              ...bridge?.environment,
             },
             mcpSession,
             extensionPath,
@@ -1052,7 +1077,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           cacheCreationTokens: usage.cacheWrite,
           outputTokens: usage.output,
           hasSubagents: turn.usedSubagents,
-          ...(usage.unbilled || usage.billedUsd <= 0
+          ...(bridge || usage.unbilled || usage.billedUsd <= 0
             ? {}
             : { cost: { usd: usage.billedUsd, source: "billed" as const } }),
         };
@@ -2305,6 +2330,9 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         if (turn === null) return;
         state.activeTurn = null;
         state.settledTurn = turn;
+        const payment = bridge ? yield* Effect.promise(() => bridge.finish()) : undefined;
+        if (payment?.error)
+          turn.failure = makeProviderFailure({ message: payment.error, class: "provider_error" });
         const interrupted = turn.interrupted || turn.nativeAborted;
         const completedAt = yield* DateTime.now;
         yield* completeOpenStreamItems(turn);
@@ -2359,6 +2387,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             completedAt,
             ...(tokenUsage === undefined ? {} : { tokenUsage }),
             turnTokenUsage: turnTokenUsage(turn, status),
+            ...(payment?.receipts.length ? { paymentReceipts: payment.receipts } : {}),
             ...(turn.reportedModel === undefined ? {} : { model: turn.reportedModel }),
           },
         });
@@ -4375,6 +4404,11 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             const continuation =
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider";
+            const limits = bridge ? tempoLimits(turnInput.modelSelection) : undefined;
+            if (bridge && !limits)
+              return yield* protocolError(
+                "Select DeepSeek and a supported Tempo budget and output limit.",
+              );
             if (!continuation) yield* applySelection(turnInput.modelSelection);
             yield* syncBackgroundCompaction(continuation);
             if (turnInput.appThread.title !== appliedSessionName) {
@@ -4488,6 +4522,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                   nativeThreadRef: state.providerThread.nativeThreadRef,
                 };
                 state.activeTurn = activeTurn;
+                if (bridge && limits) bridge.start(turnInput.threadId, limits);
                 activeTurn.adoptedWake = wake !== null && !continuation;
                 yield* releaseAsyncCompletionWakeHolds();
                 if (compactCommand !== null) {
@@ -4539,8 +4574,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               }).pipe(
                 sessionEventPermit.withPermits(1),
                 Effect.tapError(() =>
-                  Effect.sync(() => {
-                    if (state.activeTurn === activeTurn) state.activeTurn = null;
+                  Effect.gen(function* () {
+                    if (state.activeTurn !== activeTurn) return;
+                    state.activeTurn = null;
+                    if (bridge) yield* Effect.promise(() => bridge.finish());
                   }),
                 ),
               );

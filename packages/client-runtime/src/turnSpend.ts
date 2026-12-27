@@ -110,6 +110,27 @@ export function formatTurnSpendCost(cost: TurnSpendCost, locale?: string): strin
   return `${cost.source === "estimated" ? "≈" : ""}${formatCostUsd(cost.usd, locale)}`;
 }
 
+export function formatReceiptTotal(spend: TurnSpendSummary, locale?: string) {
+  return spend.receipts.every((receipt) => receipt.tempo)
+    ? `${spend.receiptsUsd.toFixed(6)} MACH`
+    : formatCostUsd(spend.receiptsUsd, locale);
+}
+
+export function formatReceiptAmount(receipt: OrchestrationV2PaymentReceipt, locale?: string) {
+  return receipt.tempo ? `${receipt.usd.toFixed(6)} MACH` : formatCostUsd(receipt.usd, locale);
+}
+
+export function tempoDetails(receipt: OrchestrationV2PaymentReceipt) {
+  if (!receipt.tempo) return [];
+  const { deposit, remaining, allowance } = receipt.tempo;
+  return [
+    { label: msg("Initial deposit"), amount: deposit },
+    { label: msg("Refunded"), amount: deposit - Math.round(receipt.usd * 1e6) },
+    { label: msg("Thread budget left"), amount: remaining },
+    ...(allowance === undefined ? [] : [{ label: msg("Key allowance left"), amount: allowance }]),
+  ].map(({ label, amount }) => ({ label, value: `${(amount / 1e6).toFixed(6)} MACH` }));
+}
+
 export const turnSpendCopy = {
   billedLabel: msg("Billed by provider"),
   estimatedLabel: msg("Estimated from list price"),

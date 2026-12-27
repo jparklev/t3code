@@ -25,13 +25,23 @@ export const PiSettings = makeProviderSettingsSchema(
         providerSettingsForm: { clearWhenEmpty: "omit" },
       }),
     ),
+    tempo: Schema.optionalKey(
+      Schema.Boolean.pipe(
+        Schema.annotateKey({
+          providerSettingsForm: { control: "switch", signIn: true },
+          title: "Direct Tempo payments (experimental)",
+          description:
+            "Use Pi with DeepSeek via OpenRouter. Sign-in registers a one-hour key with limits of 0.006 pathUSD for fees and 0.01 MACH for deposits. Set the thread budget and output limit in the model picker.",
+        }),
+      ),
+    ),
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
   {
-    order: ["binaryPath", "launchArgs"],
+    order: ["tempo", "binaryPath", "launchArgs"],
   },
 );
 export type PiSettings = typeof PiSettings.Type;

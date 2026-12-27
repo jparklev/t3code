@@ -4,6 +4,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import { PiSettings } from "../settings.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -21,6 +22,7 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { PiMaintenanceResolver } from "./maintenance.ts";
 import type { PiAdapterDriverEnv } from "./adapter.ts";
+import { makeTempoAuth, readTempoWallet } from "./tempoAuth.ts";
 import { makePiAuthFlow, OPENROUTER_API_KEY_VAR } from "./auth.ts";
 import { PiProviderCapabilities } from "./capabilities.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -81,12 +83,15 @@ const withInstanceIdentity =
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     continuation: { groupKey: input.continuationGroupKey },
     setup: {
-      canAuthenticate: input.hasOpenRouterKey || snapshot.auth.status !== "authenticated",
+      canAuthenticate:
+        snapshot.auth.type === "Tempo" ||
+        input.hasOpenRouterKey ||
+        snapshot.auth.status !== "authenticated",
       canInstall: false,
     },
     auth: {
       ...snapshot.auth,
-      canLogout: input.hasOpenRouterKey,
+      canLogout: snapshot.auth.canLogout ?? input.hasOpenRouterKey,
     },
   });
 
@@ -118,9 +123,11 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
     // Pi runs extensions' session_start in its cwd; the server's cwd is $HOME on packaged desktop.
     const probeCwd = pathService.join(host.paths.providerStatusCacheDir, "pi-status-probe");
     const processEnv = yield* mergeProviderInstanceEnvironment(environment);
-    const hasOpenRouterKey = environment.some(
-      (entry) => entry.name === OPENROUTER_API_KEY_VAR && entry.value.trim().length > 0,
-    );
+    const hasOpenRouterKey =
+      !config.tempo &&
+      environment.some(
+        (entry) => entry.name === OPENROUTER_API_KEY_VAR && entry.value.trim().length > 0,
+      );
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -132,14 +139,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       continuationGroupKey: continuationIdentity.continuationKey,
       hasOpenRouterKey,
     });
-    const auth = yield* makePiAuthFlow({
-      instanceId,
-      displayName,
-      host,
-      httpClient,
-      random,
-      digest,
-    });
+    const wallet = config.tempo ? yield* host.credentials("pi-tempo", instanceId) : undefined;
     const effectiveConfig = {
       ...config,
       enabled,
@@ -182,16 +182,35 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       ),
     });
 
-    const checkProvider = fileSystem
-      .makeDirectory(probeCwd, { recursive: true })
-      .pipe(
-        Effect.ignore,
-        Effect.andThen(
-          checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, host.compatibility),
-        ),
-        Effect.map(stampIdentity),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
+    const checkProvider = fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
+      Effect.ignore,
+      Effect.andThen(
+        checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, host.compatibility),
+      ),
+      Effect.flatMap((snapshot) =>
+        Effect.gen(function* () {
+          if (!wallet || snapshot.auth.type !== "Tempo") return stampIdentity(snapshot);
+          const stored = yield* readTempoWallet(wallet);
+          if (!stored)
+            return stampIdentity({
+              ...snapshot,
+              message:
+                "Sign in with Tempo to use DeepSeek. Registration costs up to 0.006 pathUSD per one-hour key.",
+            });
+          return stampIdentity({
+            ...snapshot,
+            status: "ready",
+            auth: {
+              type: "Tempo",
+              status: "authenticated",
+              canLogout: true,
+              label: `Tempo · expires ${DateTime.formatIso(DateTime.makeUnsafe(stored.expires)).slice(11, 16)} UTC · ${(stored.fee / 1e6).toFixed(6)} pathUSD registration`,
+            },
+          });
+        }),
+      ),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
 
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<PiSettings>>({
@@ -228,6 +247,17 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       ),
     );
 
+    const auth = wallet
+      ? yield* makeTempoAuth(instanceId, wallet, snapshot.refresh.pipe(Effect.ignore))
+      : yield* makePiAuthFlow({
+          instanceId,
+          displayName,
+          host,
+          httpClient,
+          random,
+          digest,
+        });
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -237,7 +267,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       enabled,
       snapshot,
       snapshotForCwd: (workspaceCwd) =>
-        !effectiveConfig.enabled
+        !effectiveConfig.enabled || effectiveConfig.tempo
           ? snapshot.getSnapshot
           : Effect.all([
               snapshot.getSnapshot,

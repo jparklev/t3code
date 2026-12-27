@@ -333,6 +333,26 @@ function createMcpClient(endpoint: string, token: string) {
 }
 
 export default async function t3McpExtension(pi: ExtensionAPI) {
+  const tempoUrl = env("T3_PI_TEMPO_URL");
+  const tempoToken = env("T3_PI_TEMPO_TOKEN");
+  if (tempoUrl && tempoToken) {
+    pi.registerProvider("t3-tempo", {
+      baseUrl: tempoUrl,
+      apiKey: tempoToken,
+      api: "openai-completions",
+      models: [
+        {
+          id: piMcpConfig.TEMPO_MODEL,
+          name: "DeepSeek 4.1 Flash 1214 · Tempo",
+          reasoning: false,
+          input: ["text"],
+          contextWindow: 128000,
+          maxTokens: 4096,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        },
+      ],
+    });
+  }
   // RPC has no trust prompt, so Pi skips an untrusted folder's protected resources. Session
   // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
   // so check each session's first turn. An explicit --no-approve is deliberate and stays quiet.

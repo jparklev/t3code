@@ -188,6 +188,13 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Google account", msg("Google account")],
   ["Gemini API key", msg("Gemini API key")],
   ["Local command", msg("Local command")],
+  ["Direct Tempo payments (experimental)", msg("Direct Tempo payments (experimental)")],
+  [
+    "Use Pi with DeepSeek via OpenRouter. Sign-in registers a one-hour key with limits of 0.006 pathUSD for fees and 0.01 MACH for deposits. Set the thread budget and output limit in the model picker.",
+    msg(
+      "Use Pi with DeepSeek via OpenRouter. Sign-in registers a one-hour key with limits of 0.006 pathUSD for fees and 0.01 MACH for deposits. Set the thread budget and output limit in the model picker.",
+    ),
+  ],
 ]);
 
 /** The translated copy of a label, description or placeholder a provider package authored. */

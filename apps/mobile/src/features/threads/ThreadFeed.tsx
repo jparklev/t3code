@@ -23,6 +23,7 @@ import { blankCodexQuestionFences } from "@t3tools/shared/codexQuestionBlocks";
 import { formatWholeSecondsDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { Sheet } from "../../components/ui/Sheet";
 import { ListActionRow } from "../../components/ui/ListActionRow";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
 import { collectMobileAssistantTextSelectors } from "../../lib/assistantCitationSelection";
 import { Button } from "../../components/ui/Button";
@@ -188,9 +189,12 @@ import {
 import {
   formatTurnSpendCost,
   summarizeTurnSpend,
+  formatReceiptTotal,
+  formatReceiptAmount,
+  tempoDetails,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
-import { formatCostUsd } from "@t3tools/shared/usageFormat";
+
 import {
   Image,
   Linking,
@@ -631,7 +635,7 @@ function AssistantSpend(props: {
   const spend = summarizeTurnSpend(support.providerTurns);
   if (spend.cost === null && spend.receipts.length === 0) return null;
 
-  const formattedReceiptsTotal = formatCostUsd(spend.receiptsUsd, locale);
+  const formattedReceiptsTotal = formatReceiptTotal(spend, locale);
 
   return (
     <>
@@ -665,10 +669,15 @@ function AssistantSpend(props: {
               return (
                 <ListSection
                   key={receipt.url}
-                  title={`${serviceLabel} · ${formatCostUsd(receipt.usd, locale)}`}
+                  title={`${serviceLabel} · ${formatReceiptAmount(receipt, locale)}`}
                 >
+                  {tempoDetails(receipt).map(({ label, value }) => (
+                    <ListRowLayout key={m(label)} label={m(label)} detail={value} />
+                  ))}
                   <ListActionRow
-                    label={m(turnSpendCopy.viewReceipt)}
+                    label={m(
+                      receipt.tempo ? turnSpendCopy.viewTransaction : turnSpendCopy.viewReceipt,
+                    )}
                     onPress={() => {
                       setReceiptsOpen(false);
                       void Linking.openURL(receipt.url);

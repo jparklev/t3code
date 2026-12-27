@@ -104,9 +104,12 @@ import { resolveV2ItemSupport } from "@t3tools/client-runtime/state/item-support
 import {
   formatTurnSpendCost,
   summarizeTurnSpend,
+  formatReceiptTotal,
+  formatReceiptAmount,
+  tempoDetails,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
-import { formatCostUsd } from "@t3tools/shared/usageFormat";
+
 import { ForkButton } from "./ForkButton.tsx";
 import { showAlert } from "../../ui/uikit.ts";
 import { GuestBubbleTint, GuestMessageName } from "./guestMessageStyle.tsx";
@@ -1104,12 +1107,15 @@ const AssistantSpend = memo(function AssistantSpend(props: {
     const summary = spend.receipts
       .map((receipt) => {
         const label = receipt.services.length > 0 ? receipt.services.join(", ") : "Mercator";
-        return `${label}: ${formatCostUsd(receipt.usd)}`;
+        return [
+          `${label}: ${formatReceiptAmount(receipt)}`,
+          ...tempoDetails(receipt).map((detail) => `${m(detail.label)} · ${detail.value}`),
+        ].join("\n");
       })
       .join("\n");
     const urls: Array<string> = [firstReceipt.url];
     const actions: Array<{ readonly title: string; readonly style?: "default" | "cancel" }> = [
-      { title: m(turnSpendCopy.viewReceipt) },
+      { title: m(firstReceipt.tempo ? turnSpendCopy.viewTransaction : turnSpendCopy.viewReceipt) },
     ];
     const firstTx = firstReceipt.transactionUrls[0];
     if (firstTx) {
@@ -1123,7 +1129,7 @@ const AssistantSpend = memo(function AssistantSpend(props: {
     });
   };
 
-  const formattedReceiptsTotal = formatCostUsd(spend.receiptsUsd);
+  const formattedReceiptsTotal = formatReceiptTotal(spend);
 
   return (
     <>
