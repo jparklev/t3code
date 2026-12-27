@@ -10,6 +10,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -1627,4 +1628,93 @@ it.effect(
       assert.isUndefined(live.item.event.payload.paymentReceipts);
       assert.isUndefined(live.item.event.payload.turnTokenUsage?.cost);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
+
+it.effect("strips paid-tool approval details from guest snapshots and live events", () =>
+  Effect.gen(function* () {
+    const { guestShares, session } = yield* joinedGuest;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const makePaidApprovalItem = (id: string, requestId: string, ordinal: number) => ({
+      id: TurnItemId.make(id),
+      threadId,
+      runId: null,
+      nodeId: NodeId.make(`node:guest-paid:${ordinal}`),
+      providerThreadId: ProviderThreadId.make("pthread:guest-paid"),
+      providerTurnId: ProviderTurnId.make("pturn:guest-paid"),
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal,
+      status: "waiting" as const,
+      title: null,
+      heading: "Paid tools · up to $0.18",
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      type: "approval_request" as const,
+      requestId: RuntimeRequestId.make(requestId),
+      requestKind: "mcp-elicitation" as const,
+      appName: "Mercator",
+      prompt: 'openrouter · POST /v1/chat/completions\n\nRequest\n{"secret":"input"}',
+      options: [
+        { decision: "decline" as const, label: "Decline" },
+        { decision: "accept" as const, label: "Approve · up to $0.18" },
+      ],
+    });
+
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("event:guest-paid:item-1"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: makePaidApprovalItem("item:guest-paid:1", "runtime-request:paid:one", 1),
+        },
+      ],
+    });
+
+    const liveStream = yield* guestShares.stream(session);
+    const fiber = yield* Effect.forkChild(Stream.runCollect(Stream.take(liveStream, 3)));
+    yield* Effect.yieldNow;
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("event:guest-paid:item-2"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: makePaidApprovalItem("item:guest-paid:2", "runtime-request:paid:two", 2),
+        },
+      ],
+    });
+
+    const events = Array.from(yield* Fiber.join(fiber));
+    const opening = events[1];
+    if (opening?.type !== "thread" || opening.item.kind !== "snapshot") {
+      return assert.fail("Expected guest snapshot.");
+    }
+    const snapshotItem = opening.item.projection.turnItems.find(
+      (item) => item.type === "approval_request" && item.requestId === "runtime-request:paid:one",
+    );
+    if (snapshotItem?.type !== "approval_request") {
+      return assert.fail("Expected paid approval item in guest snapshot.");
+    }
+    assert.isUndefined(snapshotItem.heading);
+    assert.isUndefined(snapshotItem.prompt);
+    assert.isUndefined(snapshotItem.options);
+
+    const live = events[2];
+    if (
+      live?.type !== "thread" ||
+      live.item.kind !== "event" ||
+      live.item.event.type !== "turn-item.updated" ||
+      live.item.event.payload.type !== "approval_request"
+    ) {
+      return assert.fail("Expected live turn-item.updated approval event.");
+    }
+    assert.isUndefined(live.item.event.payload.heading);
+    assert.isUndefined(live.item.event.payload.prompt);
+    assert.isUndefined(live.item.event.payload.options);
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );

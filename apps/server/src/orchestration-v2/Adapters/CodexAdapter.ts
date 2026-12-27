@@ -2122,6 +2122,9 @@ function codexUserMcpServers(
           }
         : {
             url: server.transport.url,
+            ...(server.approvalGated === true
+              ? { tool_timeout_sec: CODEX_T3_MCP_TOOL_TIMEOUT_SEC }
+              : {}),
             http_headers: mcpServerVariableRecord(server.transport.headers),
             ...(server.transport.oauth === undefined
               ? {}

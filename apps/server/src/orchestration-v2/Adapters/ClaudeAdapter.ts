@@ -3442,7 +3442,7 @@ function claudeUserMcpServers(
             args: [...server.transport.args],
             env: mcpServerVariableRecord(server.transport.env),
           }
-        : claudeHttpMcpServer(server.transport),
+        : claudeHttpMcpServer(server.transport, server.approvalGated === true),
     ]),
   );
 }
@@ -3456,12 +3456,16 @@ type ClaudeHttpMcpServer = Extract<
  * The CLI reads a pre-registered OAuth client from `oauth` (`claude mcp add --client-id` writes
  * the same shape), though the SDK's config type does not list it yet.
  */
-function claudeHttpMcpServer(transport: Extract<ResolvedMcpServer["transport"], { type: "http" }>) {
+function claudeHttpMcpServer(
+  transport: Extract<ResolvedMcpServer["transport"], { type: "http" }>,
+  approvalGated: boolean,
+) {
   const { oauth } = transport;
   return {
     type: "http" as const,
     url: transport.url,
     headers: mcpServerVariableRecord(transport.headers),
+    ...(approvalGated ? { timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS } : {}),
     ...(oauth === undefined
       ? {}
       : {

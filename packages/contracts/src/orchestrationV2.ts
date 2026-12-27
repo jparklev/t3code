@@ -2397,6 +2397,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       type: Schema.Literal("approval_request"),
       requestId: RuntimeRequestId,
       requestKind: ProviderRequestKind,
+      heading: Schema.optional(Schema.String),
       prompt: Schema.optional(Schema.String),
       reason: Schema.optional(Schema.String),
       fullAccessOverride: Schema.optional(ProviderApprovalFullAccessOverride),

@@ -164,6 +164,8 @@ export interface ResolvedMcpServer {
   readonly transport: McpServerTransport;
   /** A command server that starts with every session, not on first use. */
   readonly eager?: boolean;
+  /** A gateway-routed server whose calls may block waiting on human spend approval. */
+  readonly approvalGated?: boolean;
 }
 
 /** Variables as a provider needs them; a redacted value that never materialized is dropped. */
