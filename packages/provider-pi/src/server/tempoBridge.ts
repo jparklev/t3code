@@ -89,6 +89,7 @@ export async function makeTempoBridge(
       if (!res.writableEnded) turn.abort.abort();
     });
     let held = false;
+    let settled: number | undefined;
     try {
       const chunks: Buffer[] = [];
       let size = 0;
@@ -126,6 +127,7 @@ export async function makeTempoBridge(
         settle(channel, paid, tx, deposit, allowance) {
           const spent = ledger.settle(channel, paid, tx);
           held = false;
+          settled = paid;
           turn.receipts.push({
             url: `https://explore.tempo.xyz/tx/${tx}`,
             usd: paid / 1e6,
@@ -150,11 +152,12 @@ export async function makeTempoBridge(
       if (held) throw new TempoError({ message: "Unverified payment" });
       res.end("data: [DONE]\n\n");
     } catch (error) {
-      const message = held
-        ? "Tempo settlement unconfirmed. This thread is paused. Check your wallet before retrying."
-        : isTempoError(error)
-          ? error.message
-          : "Tempo request failed. Check your wallet before retrying.";
+      let message = isTempoError(error) ? error.message : "Tempo request failed.";
+      if (held)
+        message =
+          "Tempo settlement unconfirmed. This thread is paused. Check your wallet before retrying.";
+      else if (settled !== undefined)
+        message += ` Tempo settled ${(settled / 1e6).toFixed(6)} MACH. Retrying may charge again.`;
       turn.error = message;
       const json = JSON.stringify({ error: { message } });
       if (res.headersSent) res.end("data: " + json + "\n\n");

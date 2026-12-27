@@ -37,14 +37,38 @@ interface TempoCall {
   readonly emit: (data: string) => void;
 }
 
+export function tempoDeposit(amount: number, cap: number, remaining: bigint, balance: bigint) {
+  if (!Number.isSafeInteger(amount) || amount <= 0)
+    throw new TempoError({ message: "OpenRouter returned an invalid deposit amount." });
+  if (amount > cap)
+    throw new TempoError({
+      message: `OpenRouter needs a ${(amount / 1e6).toFixed(6)} MACH deposit. This thread has ${(cap / 1e6).toFixed(6)} MACH left. Raise the budget in the model picker to continue.`,
+    });
+  if (BigInt(amount) > remaining)
+    throw new TempoError({
+      message:
+        "The quote exceeds your Tempo key allowance. Refunded deposits still count against this limit.",
+    });
+  if (BigInt(amount) > balance)
+    throw new TempoError({
+      message: "Insufficient MACH for the OpenRouter quote. No payment sent.",
+    });
+  // The final voucher can exceed the quote. The key permits opening but not topping up,
+  // and even refunded deposits consume its daily limit, so reserve at most one extra quote.
+  return Math.min(amount * 2, cap, Number(remaining), Number(balance));
+}
+
 export async function payForStream(body: Record<string, unknown>, call: TempoCall) {
   const { wallet, signal } = call;
   const { client, pending } = await connect(wallet);
   const { account } = client;
   const key = { account: wallet.account, accessKey: account.accessKeyAddress };
-  const remaining = pending
-    ? BigInt(wallet.daily ?? 0)
-    : (await Actions.accessKey.getRemainingLimit(rpc, { ...key, token: mach })).remaining;
+  const [{ remaining }, { amount: balance }] = await Promise.all([
+    pending
+      ? { remaining: BigInt(wallet.daily ?? 0) }
+      : Actions.accessKey.getRemainingLimit(rpc, { ...key, token: mach }),
+    Actions.token.getBalance(rpc, { account: wallet.account, token: mach, decimals: 6 }),
+  ]);
   if (remaining === 0n)
     throw new TempoError({
       message: wallet.daily
@@ -92,18 +116,8 @@ export async function payForStream(body: Record<string, unknown>, call: TempoCal
     throw new TempoError({
       message: "OpenRouter did not offer a supported Tempo session. No payment sent.",
     });
-  const deposit = Number(offer.request.amount);
-  if (!Number.isSafeInteger(deposit) || deposit <= 0)
-    throw new TempoError({ message: "OpenRouter returned an invalid deposit amount." });
-  if (deposit > call.cap)
-    throw new TempoError({
-      message: `OpenRouter needs a ${(deposit / 1e6).toFixed(6)} MACH deposit. This thread has ${(call.cap / 1e6).toFixed(6)} MACH left. Raise the budget in the model picker to continue.`,
-    });
-  if (BigInt(deposit) > remaining)
-    throw new TempoError({
-      message:
-        "The quote exceeds your Tempo key allowance. Refunded deposits still count against this limit.",
-    });
+  const amount = Number(offer.request.amount);
+  const deposit = tempoDeposit(amount, call.cap, remaining, balance);
   let channel: Hex | undefined;
   let probe = true;
   const manager = payment.session.manager({
@@ -113,9 +127,11 @@ export async function payForStream(body: Record<string, unknown>, call: TempoCal
     currencies: [mach],
     bootstrap: false,
     autoSwap: false,
+    credentialContext: { depositRaw: String(deposit) },
     maxDeposit: formatUnits(BigInt(deposit), 6),
     fetch: async (input, options) => {
-      if (input !== endpoint) throw new TempoError({ message: "Unexpected Tempo endpoint." });
+      if (String(input) !== endpoint)
+        throw new TempoError({ message: "Unexpected Tempo endpoint." });
       if (probe) {
         probe = false;
         return new Response(null, {
@@ -131,7 +147,7 @@ export async function payForStream(body: Record<string, unknown>, call: TempoCal
       if (
         payload.action === "open" &&
         !channel &&
-        BigInt(payload.cumulativeAmount) === BigInt(deposit) &&
+        BigInt(payload.cumulativeAmount) === BigInt(amount) &&
         payload.descriptor.payer.toLowerCase() === wallet.account.toLowerCase() &&
         payload.descriptor.token.toLowerCase() === mach &&
         payload.descriptor.payee.toLowerCase() === payee
@@ -163,9 +179,10 @@ export async function payForStream(body: Record<string, unknown>, call: TempoCal
         }
         return response;
       }
-      // Never replay a paid prompt. Only a bodyless cooperative close may follow it.
+      // Never replay the prompt or fund another channel.
       if (
-        payload.action === "close" &&
+        (payload.action === "voucher" || payload.action === "close") &&
+        options?.body == null &&
         channel &&
         payload.channelId === channel &&
         BigInt(payload.cumulativeAmount) <= BigInt(deposit)
@@ -174,7 +191,8 @@ export async function payForStream(body: Record<string, unknown>, call: TempoCal
           headers,
           method: "POST",
           redirect: "error",
-          signal: AbortSignal.timeout(15000),
+          signal:
+            payload.action === "close" ? AbortSignal.timeout(15000) : (options?.signal ?? signal),
         });
       }
       throw new TempoError({ message: "Tempo blocked an additional payment." });
@@ -218,26 +236,28 @@ export async function payForStream(body: Record<string, unknown>, call: TempoCal
   }
   let done = false;
   try {
-    const stream = await manager.sse(endpoint, init);
+    const stream = await manager.sse(endpoint, { ...init, signal });
     for await (const data of stream) {
+      if (!data.trim() || data.startsWith(":")) continue;
       if (data === "[DONE]") done = true;
       else {
         const chunk: unknown = JSON.parse(data);
         if (!Predicate.isObject(chunk) || chunk.error)
-          throw new TempoError({
-            message: "OpenRouter returned a stream error. Check payment receipts before retrying.",
-          });
+          throw new TempoError({ message: "OpenRouter returned a stream error." });
         // mppx omits the OpenAI [DONE] sentinel when wrapping an SSE response.
         const first: unknown = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
         if (Predicate.isObject(first) && typeof first.finish_reason === "string") done = true;
         call.emit(data);
       }
     }
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("requested voucher amount "))
+      throw new TempoError({
+        message: `OpenRouter requested more than the ${(deposit / 1e6).toFixed(6)} MACH deposit.`,
+      });
+    throw error;
   } finally {
     await settle();
   }
-  if (!done)
-    throw new TempoError({
-      message: "The model stream ended early. Check payment receipts before retrying.",
-    });
+  if (!done) throw new TempoError({ message: "The model stream ended early." });
 }

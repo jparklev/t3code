@@ -4201,6 +4201,15 @@ describe("PiRpc teardown", () => {
   );
 });
 
+it("Tempo leaves room for streaming vouchers within the thread, key and wallet limits", async () => {
+  const { tempoDeposit } = await import("./tempoPayments.ts");
+  assert.equal(tempoDeposit(331, 1000, 10000n, 5000n), 662);
+  assert.equal(tempoDeposit(331, 500, 10000n, 5000n), 500);
+  assert.equal(tempoDeposit(331, 500, 450n, 5000n), 450);
+  assert.equal(tempoDeposit(331, 500, 450n, 400n), 400);
+  assert.throws(() => tempoDeposit(331, 330, 10000n, 5000n), /budget/);
+});
+
 it("Tempo holds a thread's deposit until settlement and charges only its net cost", async () => {
   const { tempoLedger } = await import("./tempoBridge.ts");
   const ledger = tempoLedger(":memory:");
