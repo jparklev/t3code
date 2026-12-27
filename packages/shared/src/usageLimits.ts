@@ -195,6 +195,7 @@ export function resolveNewThreadModelSelection(input: {
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/#settings/Usage";
 export const CHATGPT_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
 export const OPENROUTER_CREDITS_CODE = "openrouter_credits";
+export const TEMPO_DAILY_LIMIT_CODE = "tempo_daily_deposits";
 export const OPENROUTER_CREDITS_URL = "https://openrouter.ai/settings/credits";
 /** A ChatGPT Business admin caps plan use in other apps; only the admin can raise it. */
 export const CHATGPT_WORKSPACE_USAGE_LIMIT_CODE =
@@ -1296,6 +1297,12 @@ export function collectProviderUsageLimits(
       ? hubCredits.account.usageLimits.resetCredits
       : credits?.limits.resetCredits;
     const orderedLimits = withOrderedWindows(provider.driver, limits);
+    const driverName = PROVIDER_DISPLAY_NAMES[provider.driver];
+    const planName = provider.auth.label?.split(" · ", 1)[0];
+    const displayName =
+      driverName && planName && provider.displayName === `${driverName} · ${planName}`
+        ? driverName
+        : provider.displayName;
     accounts.push({
       id: provider.instanceId,
       driver: provider.driver,
@@ -1310,7 +1317,7 @@ export function collectProviderUsageLimits(
               creditId: hubCreditId,
             }
           : { instanceId: credits?.provider.instanceId ?? provider.instanceId },
-      ...(provider.displayName ? { displayName: provider.displayName } : {}),
+      ...(displayName ? { displayName } : {}),
       ...(provider.accentColor ? { accentColor: provider.accentColor } : {}),
       ...(provider.auth.email ? { email: provider.auth.email } : {}),
       limits: shownCredits ? { ...orderedLimits, resetCredits: shownCredits } : orderedLimits,

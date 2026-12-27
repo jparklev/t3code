@@ -22,7 +22,7 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { PiMaintenanceResolver } from "./maintenance.ts";
 import type { PiAdapterDriverEnv } from "./adapter.ts";
-import { makeTempoAuth, readTempoWallet } from "./tempoAuth.ts";
+import { makeTempoAuth, readTempoWallet, type TempoWallet } from "./tempoAuth.ts";
 import { makePiAuthFlow, OPENROUTER_API_KEY_VAR } from "./auth.ts";
 import { PiProviderCapabilities } from "./capabilities.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -33,6 +33,7 @@ import {
   enrichPiSnapshot,
 } from "./status.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -157,22 +158,24 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       ),
     );
 
-    const orchestrationAdapter = yield* makeLazyProviderAdapter({
-      instanceId,
-      driver: DRIVER_KIND,
-      getCapabilities: () => Effect.succeed(PiProviderCapabilities),
-      planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
-      loadModule: () => import("./adapter.ts"),
-      create: ({ PiAdapterDriver }) =>
-        PiAdapterDriver.create({
-          instanceId,
-          displayName,
-          accentColor,
-          environment,
-          enabled,
-          config: effectiveConfig,
-        }),
-    });
+    const orchestrationAdapter: ProviderInstance["orchestrationAdapter"] =
+      yield* makeLazyProviderAdapter({
+        instanceId,
+        driver: DRIVER_KIND,
+        getCapabilities: () => Effect.succeed(PiProviderCapabilities),
+        planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+        loadModule: () => import("./adapter.ts"),
+        create: ({ PiAdapterDriver }) =>
+          PiAdapterDriver.create({
+            onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+            instanceId,
+            displayName,
+            accentColor,
+            environment,
+            enabled,
+            config: effectiveConfig,
+          }),
+      });
     const textGeneration = yield* makeLazyProviderTextGeneration({
       driver: DRIVER_KIND,
       load: Effect.promise(() => import("./textGeneration.ts")).pipe(
@@ -182,6 +185,20 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       ),
     });
 
+    const tempoUsage = Effect.fnUntraced(function* (stored: TempoWallet | undefined) {
+      if (!stored?.daily) return;
+      const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      return yield* Effect.tryPromise({
+        try: async () => {
+          const { readDailyWindow } = await import("./tempoWallet.ts");
+          const window = await readDailyWindow(stored);
+          return { checkedAt, windows: window ? [window] : [] };
+        },
+        catch: () => makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" }),
+      }).pipe(Effect.catch(Effect.succeed));
+    });
+
+    const checkUsageLimits = wallet && readTempoWallet(wallet).pipe(Effect.flatMap(tempoUsage));
     const checkProvider = fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
       Effect.ignore,
       Effect.andThen(
@@ -200,6 +217,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
           return stampIdentity({
             ...snapshot,
             status: "ready",
+            usageLimits: yield* tempoUsage(stored),
             auth: {
               type: "Tempo",
               status: "authenticated",
@@ -228,6 +246,11 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       initialSnapshot: (settings) =>
         buildInitialPiProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider,
+      ...(checkUsageLimits && {
+        checkUsageLimits,
+        refreshUsageOnInterval: checkUsageLimits,
+        recoverUsageOnInterval: true,
+      }),
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(

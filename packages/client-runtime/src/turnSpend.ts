@@ -2,9 +2,11 @@ import type {
   OrchestrationV2PaymentReceipt,
   OrchestrationV2ProviderTurn,
 } from "@t3tools/contracts/orchestrationV2";
-import type { ServerProviderModel } from "@t3tools/contracts/server";
+import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
+import { TEMPO_DAILY_LIMIT_CODE } from "@t3tools/shared/usageLimits";
 import { formatCostUsd } from "@t3tools/shared/usageFormat";
 import { msg } from "gt-i18n";
+import type { EnvironmentThreadShell } from "./state/shell.ts";
 
 export interface TurnSpendCost {
   readonly usd: number;
@@ -130,6 +132,42 @@ export function tempoDetails(receipt: OrchestrationV2PaymentReceipt) {
     ...(allowance === undefined ? [] : [{ label: msg("Key allowance left"), amount: allowance }]),
   ].map(({ label, amount }) => ({ label, value: `${(amount / 1e6).toFixed(6)} MACH` }));
 }
+
+export function tempoDepositReset(
+  provider: Pick<ServerProvider, "usageLimits"> | null | undefined,
+) {
+  const reset = provider?.usageLimits?.windows.find(
+    (window) => window.id === TEMPO_DAILY_LIMIT_CODE && window.usedPercent >= 100,
+  )?.resetsAt;
+  return reset ? Date.parse(reset) : null;
+}
+
+export function tempoDepositRecovery(
+  runtime:
+    | Pick<NonNullable<EnvironmentThreadShell["runtime"]>, "status" | "lastErrorCode" | "lastError">
+    | null
+    | undefined,
+) {
+  return runtime?.status === "failed" && runtime.lastErrorCode === TEMPO_DAILY_LIMIT_CODE
+    ? runtime.lastError
+    : null;
+}
+
+export const formatResetDate = (date: string | number) =>
+  new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(typeof date === "number" ? date : Date.parse(date));
+
+export const tempoLimitCopy = {
+  reached: msg("Tempo daily deposit limit reached"),
+  explanation: msg("Refunds return to your wallet but still count toward the daily limit."),
+  switchModel: msg("Switch model"),
+  manage: msg("Manage limit"),
+  resets: (time: string) => msg`Resets ${{ time }}`,
+};
 
 export const turnSpendCopy = {
   billedLabel: msg("Billed by provider"),

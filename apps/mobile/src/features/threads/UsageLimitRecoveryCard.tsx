@@ -1,3 +1,4 @@
+import { formatResetDate, tempoDepositRecovery } from "@t3tools/client-runtime/turn-spend";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -83,14 +84,7 @@ export function UsageLimitRecoveryCard({
   const isRetry = resetAt !== (thread.runtime.usageLimitResetAt ?? null);
   const retryPending = displayPassed && isRetry;
   const shownAt = resumesUpcoming ? displayAt : resetAt;
-  const resetDate = shownAt
-    ? new Date(shownAt).toLocaleString(undefined, {
-        month: "short",
-        day: "numeric",
-        hour: "numeric",
-        minute: "2-digit",
-      })
-    : null;
+  const resetDate = shownAt ? formatResetDate(shownAt) : null;
   const resetText = retryPending
     ? gt`Waiting to retry.`
     : resetDate === null
@@ -100,6 +94,7 @@ export function UsageLimitRecoveryCard({
         : resetPassed
           ? gt`Reset ${{ date: resetDate }}.`
           : gt`Resets ${{ date: resetDate }}.`;
+  const tempo = tempoDepositRecovery(thread.runtime);
   const snoozed =
     limitRecoveryOwnsSnooze({
       runId,
@@ -203,23 +198,25 @@ export function UsageLimitRecoveryCard({
             namedNotice ? "text-sm text-foreground-muted" : "text-sm text-warning-foreground"
           }
         >
-          {openRouterCredits
-            ? gt`Add credits, then try again.`
-            : workspaceLimit
-              ? copied
-                ? gt`Request copied. Send it to your workspace admin.`
-                : gt`You've reached your workspace's limit for using your ChatGPT plan in other apps. Copy a request to ask your workspace admin for increased usage limits.`
-              : chatGptLimit
-                ? (resetText ?? gt`Review your usage settings in ChatGPT.`)
-                : retryPending
-                  ? gt`Usage limit reached. Waiting to retry.`
-                  : resetDate !== null
-                    ? resumesUpcoming
-                      ? gt`Usage limit reached. Resumes ${{ date: resetDate }}.`
-                      : resetPassed
-                        ? gt`Usage limit reached. Reset ${{ date: resetDate }}.`
-                        : gt`Usage limit reached. Resets ${{ date: resetDate }}.`
-                    : gt`Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.`}
+          {tempo
+            ? [tempo, resetText].join(" ")
+            : openRouterCredits
+              ? gt`Add credits, then try again.`
+              : workspaceLimit
+                ? copied
+                  ? gt`Request copied. Send it to your workspace admin.`
+                  : gt`You've reached your workspace's limit for using your ChatGPT plan in other apps. Copy a request to ask your workspace admin for increased usage limits.`
+                : chatGptLimit
+                  ? (resetText ?? gt`Review your usage settings in ChatGPT.`)
+                  : retryPending
+                    ? gt`Usage limit reached. Waiting to retry.`
+                    : resetDate !== null
+                      ? resumesUpcoming
+                        ? gt`Usage limit reached. Resumes ${{ date: resetDate }}.`
+                        : resetPassed
+                          ? gt`Usage limit reached. Reset ${{ date: resetDate }}.`
+                          : gt`Usage limit reached. Resets ${{ date: resetDate }}.`
+                      : gt`Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.`}
         </Text>
         {workspaceLimit && isRetry && resumes && resetText !== null ? (
           <Text className="text-sm text-foreground-muted">{resetText}</Text>

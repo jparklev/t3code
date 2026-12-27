@@ -1,4 +1,7 @@
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { TEMPO_DAILY_LIMIT_CODE } from "@t3tools/shared/usageLimits";
+import * as DateTime from "effect/DateTime";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ProviderCredentials } from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
@@ -20,6 +23,23 @@ const wallet = Schema.fromJsonString(
   }),
 );
 export type TempoWallet = typeof wallet.Type;
+
+export function tempoDailyWindow(
+  daily: number,
+  { remaining, periodEnd }: { remaining: bigint; periodEnd?: bigint | undefined },
+): ServerProviderUsageWindow {
+  const left = Number(remaining);
+  return {
+    id: TEMPO_DAILY_LIMIT_CODE,
+    kind: "other",
+    label: `Daily deposits · ${(left / 1e6).toFixed(6)} MACH left`,
+    windowDurationMins: 1440,
+    usedPercent: Math.max(0, ((daily - left) * 100) / daily),
+    ...(periodEnd
+      ? { resetsAt: DateTime.formatIso(DateTime.makeUnsafe(Number(periodEnd) * 1000)) }
+      : {}),
+  };
+}
 
 export const readTempoWallet = (credentials: ProviderCredentials) =>
   credentials.get.pipe(

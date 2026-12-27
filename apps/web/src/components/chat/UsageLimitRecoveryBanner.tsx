@@ -8,6 +8,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import { deadlineStore } from "@t3tools/client-runtime/clock";
+import { tempoLimitCopy } from "@t3tools/client-runtime/turn-spend";
 import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-execution";
 import {
   CHATGPT_USAGE_LIMIT_CODE,
@@ -25,11 +26,53 @@ import { Button, InlineButton } from "../ui/button";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { toastManager } from "../ui/toast";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+import { ComposerBanner } from "./ComposerBanner";
 import { copyAdminRequest } from "./ThreadErrorBanner";
+
+export function tempoLimitBanner(
+  reset: number,
+  format: TimestampFormat,
+  onSwitch: () => void,
+  onManage: (() => void) | null,
+  resolve: MessageResolver,
+): ComposerBannerStackItem {
+  const time = formatUpcomingTimestamp(
+    new Date(reset).toISOString(),
+    format,
+    undefined,
+    undefined,
+    resolve,
+  );
+  return {
+    id: "tempo-deposits",
+    group: "environment",
+    variant: "warning",
+    icon: <CoinsIcon />,
+    title: resolve(tempoLimitCopy.reached),
+    actions: (
+      <>
+        {onManage && (
+          <Button size="xs" variant="ghost" onClick={onManage}>
+            {resolve(tempoLimitCopy.manage)}
+          </Button>
+        )}
+        <Button size="xs" variant="ghost" onClick={onSwitch}>
+          {resolve(tempoLimitCopy.switchModel)}
+        </Button>
+      </>
+    ),
+    children: (
+      <ComposerBanner.Body>
+        {resolve(tempoLimitCopy.resets(time))} · {resolve(tempoLimitCopy.explanation)}
+      </ComposerBanner.Body>
+    ),
+  };
+}
 
 type RecoveryProps = {
   runId: RunId;
   errorCode: string | null;
+  tempoDetail?: string | null;
   resetAt: string | null;
   isRetry: boolean;
   stoppedAt: string;
@@ -158,8 +201,11 @@ function usageLimitRecoveryBannerItem(
       id: `usage-limit-recovery:${runId}`,
       variant: "warning",
       group: "environment",
-      icon: <GaugeIcon />,
+      icon: props.tempoDetail ? <CoinsIcon /> : <GaugeIcon />,
       title: resolve(msg("Usage limit reached")),
+      children: props.tempoDetail ? (
+        <ComposerBanner.Body>{props.tempoDetail}</ComposerBanner.Body>
+      ) : null,
       description: resetDescription,
       actions: recoveryActions,
     };

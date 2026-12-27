@@ -33,7 +33,13 @@ import {
   PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES,
 } from "@t3tools/client-runtime/text-paste";
 import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { AuthOrchestrationOperateScope, AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import {
+  formatResetDate,
+  tempoDepositReset,
+  tempoLimitCopy,
+} from "@t3tools/client-runtime/turn-spend";
+import { useDeadlinePassed } from "../../state/threadList.ts";
 import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -90,7 +96,7 @@ import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
 import { Text, View, type ViewRef } from "nitro-ui-renderer";
 
 import { useIsSplitExpanded } from "../../navigation/splitView.ts";
-import { openAppLink } from "../../navigation/rootNavigation.ts";
+import { openAppLink, openTabDetail } from "../../navigation/rootNavigation.ts";
 import { useIOSChromePosture, usesLargeIOSComposerControls } from "../../ui/chromePosture.ts";
 
 import { openModelPicker, useModelSummary, useThreadPicks } from "../modelPicker/ModelPicker.tsx";
@@ -624,6 +630,7 @@ export const Composer = memo(function Composer(props: {
   /** An existing thread's run: Stop, Resume, the send-mode menu and approvals a send declines. */
   readonly run?: {
     readonly controls: ThreadRunControls;
+    readonly hasTempoRecovery?: boolean;
     readonly userInput: ThreadPendingUserInput | null;
     /** Approvals a send declines first (none while a question is open). */
     readonly approvals: ReadonlyArray<ThreadPendingApproval>;
@@ -1181,13 +1188,6 @@ export const Composer = memo(function Composer(props: {
     keptAttachments.length > 0 ||
     (queuedEdit === null && reviewCommentCount > 0);
   const workspaceBlocked = props.workspaceMissing === true && queuedEdit === null;
-  const sendBlocked =
-    workspaceBlocked || attachmentBlock !== null || operateDenied || modelUnavailable;
-  const sendOpen = !sendBlocked && !importsPending && canEdit && !sendInFlight && !savingPaste;
-  const canSend = hasContent && sendOpen && !dictating;
-  // Send stops the microphone. Check the draft again once the recording or transcript lands.
-  const canSendDictation =
-    sendOpen && (recording || (transcribing && !dictation.rawAudio)) && !dictation.sendQueued;
   const controls = props.run?.controls;
   const redirectsApproval = (props.run?.approvals.length ?? 0) > 0;
   // Local commands never queue or steer.
@@ -1200,6 +1200,26 @@ export const Composer = memo(function Composer(props: {
     fork: local.handlesFork,
     freshSession: local.offersFreshSession && !redirectsApproval,
   });
+  const tempoReset = tempoDepositReset(local.provider);
+  const resetPassed = useDeadlinePassed(tempoReset);
+  const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const tempoBlocked =
+    tempoReset !== null &&
+    !resetPassed &&
+    queuedEdit === null &&
+    !redirectsApproval &&
+    !props.run?.userInput;
+  const sendBlocked =
+    workspaceBlocked ||
+    attachmentBlock !== null ||
+    operateDenied ||
+    modelUnavailable ||
+    (tempoBlocked && !draftRunsLocally);
+  const sendOpen = !sendBlocked && !importsPending && canEdit && !sendInFlight && !savingPaste;
+  const canSend = hasContent && sendOpen && !dictating;
+  // Send stops the microphone. Check the draft again once the recording or transcript lands.
+  const canSendDictation =
+    sendOpen && (recording || (transcribing && !dictation.rawAudio)) && !dictation.sendQueued;
   const presentation = resolveComposerSendPresentation(
     {
       editingQueuedMessage: queuedEdit !== null,
@@ -1982,6 +2002,46 @@ export const Composer = memo(function Composer(props: {
         >
           {advisory.message}
         </Text>
+      ) : null}
+      {tempoBlocked ? (
+        <View layout={{ paddingLeft: 16, paddingRight: 16, gap: 4 }}>
+          {props.run?.hasTempoRecovery ? null : (
+            <>
+              <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+                {m(tempoLimitCopy.reached)}
+              </Text>
+              <Text fontSize={13} color={theme.muted}>
+                {m(tempoLimitCopy.resets(formatResetDate(tempoReset)))} ·{" "}
+                {m(tempoLimitCopy.explanation)}
+              </Text>
+            </>
+          )}
+          <View layout={{ flexDirection: "row", gap: 16 }}>
+            {canManageProviders && local.provider && (
+              <Pressable
+                onPress={() =>
+                  openTabDetail("SettingsTab", "Provider", {
+                    environmentId,
+                    instanceId: local.provider?.instanceId,
+                  })
+                }
+                layout={{ minHeight: 44, justifyContent: "center" }}
+              >
+                <Text fontSize={13} fontWeight="medium" color={theme.primaryText}>
+                  {m(tempoLimitCopy.manage)}
+                </Text>
+              </Pressable>
+            )}
+            <Pressable
+              onPress={() => openModelPicker(props.threadRef)}
+              layout={{ minHeight: 44, justifyContent: "center" }}
+            >
+              <Text fontSize={13} fontWeight="medium" color={theme.primaryText}>
+                {m(tempoLimitCopy.switchModel)}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
       ) : null}
       {modelUnavailable ? (
         <Pressable

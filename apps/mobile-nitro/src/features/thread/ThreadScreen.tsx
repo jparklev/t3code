@@ -12,6 +12,7 @@ import {
   threadHandoffClosesComposer,
 } from "@t3tools/client-runtime/state/peerLinks";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { tempoDepositRecovery } from "@t3tools/client-runtime/turn-spend";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   finishThreadMessageJump,
@@ -1270,9 +1271,11 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
   const stableResume = useCallback(() => runHandlersRef.current.resume(), []);
   const composerApprovals =
     userInput === null ? (requests?.approvals ?? NO_APPROVALS) : NO_APPROVALS;
+  const hasTempoRecovery = Boolean(tempoDepositRecovery(shell?.runtime));
   const composerRun = useMemo(
     () => ({
       controls: runControls,
+      hasTempoRecovery,
       userInput: approval === null ? userInput : null,
       approvals: composerApprovals,
       promptSuggestion: approval === null && userInput === null ? promptSuggestion : null,
@@ -1283,6 +1286,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
     [
       approval,
       composerApprovals,
+      hasTempoRecovery,
       promptSuggestion,
       runControls,
       showBackgroundWork,

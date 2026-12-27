@@ -5,7 +5,7 @@ import { createClient, http, zeroAddress } from "viem";
 import { getGasPrice } from "viem/actions";
 import { tempo } from "viem/chains";
 import { Account, Actions, Addresses, Scopes, Selectors } from "viem/tempo";
-import { mach, type TempoWallet } from "./tempoAuth.ts";
+import { mach, tempoDailyWindow, type TempoWallet } from "./tempoAuth.ts";
 
 const feeToken = Addresses.pathUsd;
 const reserve = Scopes.contract(Addresses.tip20ChannelReserve, Selectors.tip20ChannelReserve);
@@ -82,6 +82,19 @@ export async function connect(wallet: TempoWallet) {
     keyAuthorization: { ...auth, signature: auth.signature },
   });
   return { client: createClient({ account: signer, chain: tempo, transport }), pending: true };
+}
+
+export async function readDailyWindow(wallet: TempoWallet) {
+  if (!wallet.daily) return;
+  const { client, pending } = await connect(wallet);
+  const limit = pending
+    ? { remaining: BigInt(wallet.daily) }
+    : await Actions.accessKey.getRemainingLimit(client, {
+        account: wallet.account,
+        accessKey: client.account.accessKeyAddress,
+        token: mach,
+      });
+  return tempoDailyWindow(wallet.daily, limit);
 }
 
 export async function register(wallet: TempoWallet, abort: AbortSignal): Promise<TempoWallet> {

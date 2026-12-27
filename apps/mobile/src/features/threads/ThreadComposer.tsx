@@ -13,7 +13,15 @@ import { saveMobilePreferences } from "../../state/preferences";
 import { useAtomValue } from "@effect/atom-react";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { pastedTextDisposition, replaceTextSelection } from "@t3tools/client-runtime/text-paste";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { AuthOrchestrationOperateScope, AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import {
+  formatResetDate,
+  tempoDepositReset,
+  tempoLimitCopy,
+  tempoDepositRecovery,
+} from "@t3tools/client-runtime/turn-spend";
+import { useDeadlinePassed } from "../../lib/clock";
+import { pushSettingsPage } from "../settings/settings-navigation";
 import type { EnvironmentId, MessageId } from "@t3tools/contracts/baseSchemas";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -85,7 +93,7 @@ import type { ComposerDocumentAttachment } from "../../lib/composerContext";
 import { useProject, useProjects, useVisibleThreadShells } from "../../state/entities";
 import { useMentionableEnvironments } from "../../state/environments";
 import { useLinkedEnvironments } from "../../state/peerLinks";
-import { useEnvironmentScopeDenied } from "../../state/session";
+import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -707,11 +715,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     messages,
   );
   const contextImports = useAtomValue(composerContextImportsAtom);
+  const tempoReset = tempoDepositReset(selectedProviderStatus);
+  const resetPassed = useDeadlinePassed(tempoReset);
+  const canManageProviders = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
+  const tempoBlocked =
+    tempoReset !== null && !resetPassed && queuedEdit === null && !props.redirectsApproval;
   const sendBlockedReason =
     (queuedEdit?.saving === true ? gt`Saving…` : null) ??
     props.sendBlockedReason ??
     (pendingPastedTextAttachmentCount > 0 ? gt`Attaching pasted text` : null) ??
-    attachmentBlockReason;
+    attachmentBlockReason ??
+    (tempoBlocked && !draftRunsLocally ? messages(tempoLimitCopy.reached) : null);
   // Dictation adds the content and lifts its own lock before the queued send runs.
   const canSendAfterDictation =
     (props.canOperateThread || props.connectionState !== "connected") &&
@@ -1078,6 +1092,42 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
           <ComposerPopoverAnchor passthrough={voiceInput.state.errorCode === "no-speech"}>
             {dictationError}
           </ComposerPopoverAnchor>
+        ) : null}
+        {tempoBlocked ? (
+          <View accessibilityRole="alert" className="gap-1 px-2">
+            {tempoDepositRecovery(props.selectedThread.runtime) ? null : (
+              <>
+                <Text className="text-sm font-t3-medium text-foreground">
+                  {messages(tempoLimitCopy.reached)}
+                </Text>
+                <Text className="text-sm text-foreground-muted">
+                  {messages(tempoLimitCopy.resets(formatResetDate(tempoReset)))} ·{" "}
+                  {messages(tempoLimitCopy.explanation)}
+                </Text>
+              </>
+            )}
+            <View className="flex-row flex-wrap gap-2">
+              {canManageProviders && (
+                <Button
+                  size="compact"
+                  tone="text"
+                  label={messages(tempoLimitCopy.manage)}
+                  onPress={() =>
+                    pushSettingsPage(navigation, "SettingsProvider", {
+                      environmentId: props.environmentId,
+                      instanceId: currentModelSelection.instanceId,
+                    })
+                  }
+                />
+              )}
+              <Button
+                size="compact"
+                tone="text"
+                label={messages(tempoLimitCopy.switchModel)}
+                onPress={openSettings}
+              />
+            </View>
+          </View>
         ) : null}
         {modelUnavailable ? (
           <Button

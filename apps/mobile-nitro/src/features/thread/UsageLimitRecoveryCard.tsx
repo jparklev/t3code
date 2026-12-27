@@ -1,3 +1,4 @@
+import { formatResetDate, tempoDepositRecovery } from "@t3tools/client-runtime/turn-spend";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -26,14 +27,6 @@ import { threadEnvironment } from "../../state/threads.ts";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { colorWithAlpha, useTheme } from "../../ui/theme.ts";
 import { ProviderIcon } from "../modelPicker/ProviderIcon.tsx";
-
-const formatResetDate = (iso: string) =>
-  new Date(iso).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
 
 /**
  * apps/mobile's UsageLimitRecoveryCard above the composer: a failed run's usage limit, with
@@ -109,6 +102,7 @@ function UsageLimitRecoveryCardContent(props: {
         : resetPassed
           ? m(msg`Reset ${{ date: resetDate }}.`)
           : m(msg`Resets ${{ date: resetDate }}.`);
+  const tempo = tempoDepositRecovery(thread.runtime);
   const snoozed =
     limitRecoveryOwnsSnooze({ runId, resetAt, recovery, snoozedUntil: thread.snoozedUntil }) &&
     !resetPassed;
@@ -232,7 +226,7 @@ function UsageLimitRecoveryCardContent(props: {
           </Text>
         ) : null}
         <Text fontSize={14} color={namedNotice ? theme.muted : theme.warningForeground}>
-          {message}
+          {tempo ? [tempo, resetText].join(" ") : message}
         </Text>
         {workspaceLimit && isRetry && resumes && resetText !== null ? (
           <Text fontSize={14} color={theme.muted}>

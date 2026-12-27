@@ -7,7 +7,8 @@ import { Session } from "mppx/tempo";
 import { createPublicClient, formatUnits, http, parseEventLogs, type Hex } from "viem";
 import { tempo } from "viem/chains";
 import { Actions } from "viem/tempo";
-import { mach, type TempoWallet } from "./tempoAuth.ts";
+import { mach, tempoDailyWindow, type TempoWallet } from "./tempoAuth.ts";
+import { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import { connect } from "./tempoWallet.ts";
 import { tempoModelId } from "./tempoModel.ts";
 
@@ -18,6 +19,7 @@ const rpc = createPublicClient({ chain: tempo, transport: http(undefined, { retr
 
 export class TempoError extends Schema.TaggedError<TempoError>()("TempoError", {
   message: Schema.String,
+  dailyLimit: Schema.optional(ServerProviderUsageWindow),
 }) {}
 
 interface TempoCall {
@@ -32,7 +34,7 @@ interface TempoCall {
     paid: number,
     tx: Hex,
     deposit: number,
-    allowance: number | undefined,
+    allowance: Awaited<ReturnType<typeof Actions.accessKey.getRemainingLimit>> | undefined,
   ) => void;
   readonly emit: (data: string) => void;
 }
@@ -229,10 +231,7 @@ function openSession(
           token: mach,
           blockNumber: receipt.blockNumber,
         })
-        .then(
-          (limit) => Number(limit.remaining),
-          () => undefined,
-        );
+        .catch(() => undefined);
       record(channel, Number(args.settledToPayee), closed.txHash, deposit, allowance);
     }
   }
@@ -335,12 +334,19 @@ export function tempoPayments() {
     if (!session?.fits(wallet, quote.amount)) {
       await close();
       const available = cap ?? call.available();
-      const [{ remaining }, { amount: balance }] = initial ?? (await funds());
+      const [limit, { amount: balance }] = initial ?? (await funds());
+      const { remaining } = limit;
+      if (wallet.daily && remaining < BigInt(quote.amount))
+        throw new TempoError({
+          dailyLimit: tempoDailyWindow(wallet.daily, limit),
+          message:
+            remaining === 0n
+              ? "Tempo daily deposit limit reached. Refunds return to your wallet but still count toward the daily limit."
+              : `Tempo needs a ${(quote.amount / 1e6).toFixed(6)} MACH deposit. You have ${(Number(remaining) / 1e6).toFixed(6)} MACH left today. Try a lower output limit.`,
+        });
       if (remaining === 0n)
         throw new TempoError({
-          message: wallet.daily
-            ? "Tempo daily deposit limit reached. Wait for the next daily reset."
-            : "Tempo key allowance exhausted. Sign in again to authorize a new key.",
+          message: "Tempo key allowance exhausted. Sign in again to authorize a new key.",
         });
 
       const deposit = tempoDeposit(

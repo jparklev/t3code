@@ -106,7 +106,10 @@ import {
 import { wslImagePasteReader } from "./composerFocusRedirect";
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
-import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
+import { USAGE_LIMITS_COMMAND, isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
+import { tempoDepositReset, tempoLimitCopy } from "@t3tools/client-runtime/turn-spend";
+import { useDeadlinePassed } from "../../hooks/useDeadline";
+import { tempoLimitBanner } from "./UsageLimitRecoveryBanner";
 import {
   lazy,
   memo,
@@ -1372,11 +1375,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? undefined
       : clampManagedRuntimeMode(managedPolicy, compatibleRuntimeMode, compatibleRuntimeModes);
 
-  const providerSendBlockReason = getAntigravitySendBlockReason(
-    selectedProviderEntry?.snapshot,
-    selectedModel,
-    m,
-  );
+  const tempoReset = tempoDepositReset(selectedProviderEntry?.snapshot);
+  const tempoResetPassed = useDeadlinePassed(tempoReset);
+  const tempoBlocked =
+    tempoReset !== null &&
+    !tempoResetPassed &&
+    !isEditingQueuedMessage &&
+    multipleModelSelections === null &&
+    !activePendingProgress;
+  const providerSendBlockReason =
+    tempoBlocked &&
+    !(
+      props.onUsageLimitsCommand &&
+      isUsageLimitsCommand(prompt) &&
+      !composerDraftHasNonPromptContent(composerDraft)
+    )
+      ? m(tempoLimitCopy.reached)
+      : getAntigravitySendBlockReason(selectedProviderEntry?.snapshot, selectedModel, m);
   const sendDisabledReason =
     externalSendDisabledReason ??
     (multipleModelSelections?.length === 0 ? gt`Select at least one model.` : null) ??
@@ -3615,7 +3630,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         },
       ]
     : [];
-  const bannerItems: readonly ComposerBannerStackItem[] =
+  const openModelPickerStable = useStableCallback(() => {
+    if (composerControlsHidden) {
+      if (composerBlurFrameRef.current !== null) {
+        window.cancelAnimationFrame(composerBlurFrameRef.current);
+        composerBlurFrameRef.current = null;
+      }
+      setIsComposerFocused(true);
+    }
+    setIsComposerModelPickerOpen(true);
+  });
+
+  const bannerItems: ComposerBannerStackItem[] =
     runtimeModeCeilingDenial === undefined || activePendingProgress
       ? [...props.bannerItems, ...replyBannerItems]
       : [
@@ -3644,6 +3670,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 }),
           },
         ];
+  if (
+    tempoBlocked &&
+    !props.bannerItems.some((item) => item.id.startsWith("usage-limit-recovery:"))
+  ) {
+    bannerItems.push(
+      tempoLimitBanner(
+        tempoReset,
+        settings.timestampFormat,
+        openModelPickerStable,
+        canManageProviders
+          ? () =>
+              void navigate({
+                to: "/settings/providers",
+                search: { environmentId, instanceId: selectedInstanceId },
+              })
+          : null,
+        m,
+      ),
+    );
+  }
   const shelfItems = hasBlockingComposerTopDrawer
     ? bannerItems.filter(
         (item) =>
@@ -4609,18 +4655,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
     };
   }, []);
-
-  const openModelPicker = () => {
-    if (composerControlsHidden) {
-      if (composerBlurFrameRef.current !== null) {
-        window.cancelAnimationFrame(composerBlurFrameRef.current);
-        composerBlurFrameRef.current = null;
-      }
-      setIsComposerFocused(true);
-    }
-    setIsComposerModelPickerOpen(true);
-  };
-  const openModelPickerStable = useStableCallback(openModelPicker);
 
   const composerBelongsToThread = (threadRef: ScopedThreadRef) =>
     threadRef.environmentId === environmentId && threadRef.threadId === activeThreadId;

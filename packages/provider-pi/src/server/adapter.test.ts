@@ -4201,6 +4201,14 @@ describe("PiRpc teardown", () => {
   );
 });
 
+it("Tempo blocks only at zero deposits and uses the key's own reset time", async () => {
+  const { tempoDailyWindow } = await import("./tempoAuth.ts");
+  const exhausted = tempoDailyWindow(10_000, { remaining: 0n, periodEnd: 1798442112n });
+  assert.equal(exhausted.usedPercent, 100);
+  assert.equal(exhausted.resetsAt, "2026-12-28T07:15:12.000Z");
+  assert.isBelow(tempoDailyWindow(10_000, { remaining: 1n }).usedPercent, 100);
+});
+
 it("Tempo leaves room for streaming vouchers within the thread, key and wallet limits", async () => {
   const { tempoDeposit } = await import("./tempoPayments.ts");
   assert.equal(tempoDeposit(331, 1000, 10000n, 5000n), 662);

@@ -1,3 +1,4 @@
+import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
@@ -140,6 +141,7 @@ const PI_ASYNC_COMPLETION_WAKE_GRACE = Duration.seconds(5);
 const SETTLE_PROBE_RETRY_DELAY = Duration.millis(100);
 
 export interface PiAdapterOptions {
+  readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   readonly instanceId: ProviderInstanceId;
   readonly settings: PiSettings;
   readonly environment: NodeJS.ProcessEnv;
@@ -2331,8 +2333,13 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         state.activeTurn = null;
         state.settledTurn = turn;
         const payment = bridge ? yield* Effect.promise(() => bridge.finish()) : undefined;
-        if (payment?.error)
-          turn.failure = makeProviderFailure({ message: payment.error, class: "provider_error" });
+        if (payment?.failure) turn.failure = payment.failure;
+        if (payment?.daily && options.onUsageLimits)
+          yield* options.onUsageLimits({
+            windows: [payment.daily],
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+            complete: true,
+          });
         const interrupted = turn.interrupted || turn.nativeAborted;
         const completedAt = yield* DateTime.now;
         yield* completeOpenStreamItems(turn);
@@ -5839,14 +5846,17 @@ export type PiAdapterDriverEnv =
   | McpProviderSessions.McpProviderSessions
   | ProviderHost.ProviderHost;
 
-export const PiAdapterDriver: ProviderAdapterDriver<PiSettings, PiAdapterDriverEnv> = {
+export const PiAdapterDriver = {
   create: Effect.fn("PiAdapterDriver.create")(
-    function* (input: ProviderAdapterDriverCreateInput<PiSettings>) {
+    function* (
+      input: ProviderAdapterDriverCreateInput<PiSettings> & Pick<PiAdapterOptions, "onUsageLimits">,
+    ) {
       const hostEnvironment = yield* HostProcess.Environment;
       const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
       return yield* makePiAdapter({
         instanceId: input.instanceId,
         settings: { ...input.config, enabled: input.enabled },
+        ...(input.onUsageLimits && { onUsageLimits: input.onUsageLimits }),
         environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
         continuationRequests,
       });
@@ -5864,4 +5874,4 @@ export const PiAdapterDriver: ProviderAdapterDriver<PiSettings, PiAdapterDriverE
         ),
       ),
   ),
-};
+} satisfies ProviderAdapterDriver<PiSettings, PiAdapterDriverEnv>;
