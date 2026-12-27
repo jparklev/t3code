@@ -9866,7 +9866,7 @@
   "acb057fb20f6832a": "Gemini-API-Schlüssel",
   "100e50358fc96dc1": "Lokaler Befehl",
   "1763b114d27a3e7c": "Direkte Tempo-Zahlungen (experimentell)",
-  "e1cafaabfda09713": "Verwende Pi mit DeepSeek über OpenRouter. Bei der Anmeldung wird für eine Stunde ein Schlüssel mit Limits von 0,006 pathUSD für Gebühren und 0,01 MACH für Einzahlungen registriert. Lege das Thread-Budget und das Ausgabelimit in der Modellauswahl fest.",
+  "4d7ccdf4afe64c22": "Nutze DeepSeek über OpenRouter für 30 Tage mit einem täglichen Limit für MACH-Einzahlungen. T3 versucht zuerst, die Registrierung sponsern zu lassen. Eine einmalige Zahlung von bis zu 0,006 pathUSD erfordert deine Zustimmung.",
   "3c7a5cdba2f0ac13": "Auszuführendes Programm, als Name oder vollständiger Pfad.",
   "04e7b762ed2c5c71": "Hier speichert Codex Einstellungen, Anmeldung und Sitzungen. Setzt CODEX_HOME.",
   "742e4ad73b370b2e": "Hier speichert Claude Einstellungen, Anmeldung und Sitzungen. Setzt CLAUDE_CONFIG_DIR.",

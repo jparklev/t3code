@@ -13,8 +13,10 @@ const wallet = Schema.fromJsonString(
     account: Schema.TemplateLiteral(["0x", Schema.String]),
     key: Schema.TemplateLiteral(["0x", Schema.String]),
     expires: Schema.Number,
-    fee: Schema.Number,
-    registration: Schema.TemplateLiteral(["0x", Schema.String]),
+    daily: Schema.optional(Schema.Number),
+    authorization: Schema.optionalKey(Schema.TemplateLiteral(["0x", Schema.String])),
+    fee: Schema.optionalKey(Schema.Number),
+    registration: Schema.optionalKey(Schema.TemplateLiteral(["0x", Schema.String])),
   }),
 );
 export type TempoWallet = typeof wallet.Type;
@@ -30,6 +32,14 @@ export const readTempoWallet = (credentials: ProviderCredentials) =>
     Effect.orElseSucceed(() => undefined),
   );
 
+const limits = [10000, 1000, 100000];
+const signIns = limits.map((daily) => ({
+  id: String(daily),
+  name: `Tempo · ${daily / 1e6} MACH per day`,
+  type: "agent" as const,
+  description: "30 days across all threads. Refunded deposits count toward the daily limit.",
+}));
+
 export const makeTempoAuth = (
   instanceId: ProviderInstanceId,
   credentials: ProviderCredentials,
@@ -38,22 +48,49 @@ export const makeTempoAuth = (
   ProviderAuthFlow.make({
     instanceId,
     credentialBinding: credentials.binding,
-    defaultMethodId: "tempo",
-    methods: Effect.succeed([
-      {
-        id: "tempo",
-        name: "Tempo",
-        type: "agent",
-        description:
-          "Register a one-hour key. Registration costs up to 0.006 pathUSD. Model calls can lock up to 0.01 MACH in total.",
-      },
-    ]),
-    authenticate: Effect.fn("PiTempo.authenticate")(function* (_, context) {
+    defaultMethodId: signIns[0]!.id,
+    sameCredentialMethodId: "register",
+    refreshMethodsAfterAuth: true,
+    methods: Effect.gen(function* () {
+      const current = yield* readTempoWallet(credentials);
+      if (!current?.authorization) return signIns;
+      const pending = yield* Effect.tryPromise({
+        try: async () => {
+          const { connect } = await import("./tempoWallet.ts");
+          return (await connect(current)).pending;
+        },
+        catch: () =>
+          new ProviderSetupError({
+            instanceId,
+            operation: "authenticate",
+            detail: "Could not check Tempo registration.",
+          }),
+      }).pipe(Effect.orElseSucceed(() => false));
+      if (!pending) return signIns;
+      return [
+        ...signIns,
+        {
+          id: "register",
+          name: "Pay up to 0.006 pathUSD once",
+          description:
+            "Register the current key if OpenRouter declined sponsorship. No new key or prompt.",
+          type: "agent" as const,
+        },
+      ];
+    }),
+    authenticate: Effect.fn("PiTempo.authenticate")(function* (method, context) {
       const run = Effect.runPromiseWith(yield* Effect.context<never>());
+      const current = yield* readTempoWallet(credentials);
+      const paid = method === "register";
       const session = yield* Effect.tryPromise({
         try: async (signal) => {
-          const { signIn } = await import("./tempoWallet.ts");
-          return signIn(signal, ({ verificationUri, userCode }) =>
+          const { signIn, register } = await import("./tempoWallet.ts");
+          if (paid) {
+            if (!current?.authorization) throw new Error("Missing Tempo authorization");
+            await run(context.verifying);
+            return register(current, signal);
+          }
+          return signIn(Number(method), signal, ({ verificationUri, userCode }) =>
             run(
               context.setInteraction({
                 id: "tempo",
@@ -68,28 +105,19 @@ export const makeTempoAuth = (
           new ProviderSetupError({
             instanceId,
             operation: "authenticate",
-            detail: "Tempo sign-in failed or expired. Check your device approval.",
+            detail: paid
+              ? "Could not verify key registration within 0.006 pathUSD. Check your Tempo activity and balance before retrying."
+              : "Tempo sign-in failed or expired. Check your device approval.",
           }),
       });
       const now = yield* Clock.currentTimeMillis;
-      if (!(session.expires > now && session.expires <= now + 3610000))
+      if (!(session.expires > now && session.expires <= now + 30 * 86400000 + 10000))
         return yield* new ProviderSetupError({
           instanceId,
           operation: "authenticate",
           detail: "Tempo returned an unexpected key expiry.",
         });
-      yield* context.verifying;
-      const registered = yield* Effect.tryPromise({
-        try: session.register,
-        catch: () =>
-          new ProviderSetupError({
-            instanceId,
-            operation: "authenticate",
-            detail:
-              "Could not verify key registration within 0.006 pathUSD. Check your Tempo activity and balance before retrying.",
-          }),
-      });
-      const encoded = yield* Schema.encodeEffect(wallet)(registered).pipe(Effect.orDie);
+      const encoded = yield* Schema.encodeEffect(wallet)(session).pipe(Effect.orDie);
       yield* credentials.set(new TextEncoder().encode(encoded)).pipe(
         Effect.mapError(
           (cause) =>
@@ -97,8 +125,7 @@ export const makeTempoAuth = (
               cause,
               instanceId,
               operation: "authenticate",
-              detail:
-                "Tempo registered the key, but T3 could not save it. Check your wallet before retrying.",
+              detail: "T3 could not save the Tempo key. Check your wallet before retrying.",
             }),
         ),
       );

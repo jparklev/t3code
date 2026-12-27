@@ -9580,7 +9580,7 @@
   "acb057fb20f6832a": "Chave de API do Gemini",
   "100e50358fc96dc1": "Comando local",
   "1763b114d27a3e7c": "Pagamentos diretos com Tempo (experimental)",
-  "e1cafaabfda09713": "Use o Pi com o DeepSeek via OpenRouter. Ao entrar, você registra uma chave válida por uma hora com limites de 0,006 pathUSD para taxas e 0,01 MACH para depósitos. Defina o orçamento da conversa e o limite de saída no seletor de modelos.",
+  "4d7ccdf4afe64c22": "Use o DeepSeek via OpenRouter com um limite diário de depósitos em MACH por 30 dias. O T3 tenta primeiro o registro patrocinado. Um pagamento único de até 0,006 pathUSD exige sua aprovação.",
   "3c7a5cdba2f0ac13": "Programa a executar, como nome ou caminho completo.",
   "04e7b762ed2c5c71": "Onde o Codex guarda as configurações, o login e as sessões. Define CODEX_HOME.",
   "742e4ad73b370b2e": "Onde o Claude guarda as configurações, o login e as sessões. Define CLAUDE_CONFIG_DIR.",

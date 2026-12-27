@@ -195,7 +195,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
             return stampIdentity({
               ...snapshot,
               message:
-                "Sign in with Tempo to use DeepSeek. Registration costs up to 0.006 pathUSD per one-hour key.",
+                "Sign in with Tempo to use DeepSeek. Choose a daily deposit limit for 30 days.",
             });
           return stampIdentity({
             ...snapshot,
@@ -204,7 +204,14 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
               type: "Tempo",
               status: "authenticated",
               canLogout: true,
-              label: `Tempo · expires ${DateTime.formatIso(DateTime.makeUnsafe(stored.expires)).slice(11, 16)} UTC · ${(stored.fee / 1e6).toFixed(6)} pathUSD registration`,
+              label: [
+                "Tempo",
+                stored.daily && `${stored.daily / 1e6} MACH/day`,
+                `expires ${DateTime.formatIso(DateTime.makeUnsafe(stored.expires)).slice(0, 16).replace("T", " ")} UTC`,
+                stored.fee !== undefined && `${(stored.fee / 1e6).toFixed(6)} pathUSD registration`,
+              ]
+                .filter(Boolean)
+                .join(" · "),
             },
           });
         }),

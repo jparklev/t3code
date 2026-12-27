@@ -9360,7 +9360,7 @@
   "acb057fb20f6832a": "Gemini API-nyckel",
   "100e50358fc96dc1": "Lokalt kommando",
   "1763b114d27a3e7c": "Direktbetalningar med Tempo (experimentellt)",
-  "e1cafaabfda09713": "Använd Pi med DeepSeek via OpenRouter. Vid inloggning registreras en nyckel som gäller i en timme med gränser på 0,006 pathUSD för avgifter och 0,01 MACH för insättningar. Ställ in trådens budget och svarsgräns i modellväljaren.",
+  "4d7ccdf4afe64c22": "Använd DeepSeek via OpenRouter med en daglig insättningsgräns i MACH i 30 dagar. T3 försöker först registrera nyckeln med sponsring. En engångsbetalning på högst 0,006 pathUSD kräver ditt godkännande.",
   "3c7a5cdba2f0ac13": "Program att köra, som namn eller fullständig sökväg.",
   "04e7b762ed2c5c71": "Här sparar Codex sina inställningar, sin inloggning och sina sessioner. Anger CODEX_HOME.",
   "742e4ad73b370b2e": "Här sparar Claude sina inställningar, sin inloggning och sina sessioner. Anger CLAUDE_CONFIG_DIR.",

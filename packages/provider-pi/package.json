@@ -16,6 +16,7 @@
     "accounts": "1.43.20261223042657",
     "effect": "catalog:",
     "mppx": "0.24.2",
+    "ox": "0.16.9",
     "viem": "2.58.15"
   },
   "devDependencies": {

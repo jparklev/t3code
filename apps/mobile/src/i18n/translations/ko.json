@@ -7245,7 +7245,7 @@
   "acb057fb20f6832a": "Gemini API 키",
   "100e50358fc96dc1": "로컬 명령",
   "1763b114d27a3e7c": "Tempo 직접 결제(실험적 기능)",
-  "e1cafaabfda09713": "OpenRouter를 통해 Pi에서 DeepSeek를 사용합니다. 로그인하면 수수료 한도 0.006 pathUSD, 예치 한도 0.01 MACH로 1시간 동안 유효한 키를 등록합니다. 모델 선택기에서 스레드 예산과 출력 한도를 설정하세요.",
+  "4d7ccdf4afe64c22": "30일 동안 일일 MACH 예치 한도를 설정해 OpenRouter를 통해 DeepSeek을 사용합니다. T3는 먼저 후원 등록을 시도합니다. 최대 0.006 pathUSD의 일회성 결제에는 승인이 필요합니다.",
   "3c7a5cdba2f0ac13": "실행할 프로그램의 이름 또는 전체 경로입니다.",
   "04e7b762ed2c5c71": "Codex가 설정, 로그인 정보, 세션을 저장하는 위치입니다. CODEX_HOME를 설정합니다.",
   "742e4ad73b370b2e": "Claude가 설정, 로그인 정보, 세션을 저장하는 위치입니다. CLAUDE_CONFIG_DIR를 설정합니다.",

@@ -8659,7 +8659,7 @@
   "acb057fb20f6832a": "Gemini API 密钥",
   "100e50358fc96dc1": "本地命令",
   "1763b114d27a3e7c": "Tempo 直接支付（实验性功能）",
-  "e1cafaabfda09713": "在 Pi 中通过 OpenRouter 使用 DeepSeek。登录时将注册一把有效期为一小时的密钥，手续费上限为 0.006 pathUSD，押金上限为 0.01 MACH。请在模型选择器中设置对话预算和输出上限。",
+  "4d7ccdf4afe64c22": "通过 OpenRouter 使用 DeepSeek，设置为期 30 天的每日 MACH 存款上限。T3 会先尝试由赞助方支付注册费。一次性支付最多 0.006 pathUSD 需要你批准。",
   "3c7a5cdba2f0ac13": "要运行的程序，可填写名称或完整路径。",
   "04e7b762ed2c5c71": "Codex 保存设置、登录信息和会话的位置。会设置 CODEX_HOME。",
   "742e4ad73b370b2e": "Claude 保存设置、登录信息和会话的位置。会设置 CLAUDE_CONFIG_DIR。",

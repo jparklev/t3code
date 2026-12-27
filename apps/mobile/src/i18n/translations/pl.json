@@ -8572,7 +8572,7 @@
   "acb057fb20f6832a": "Klucz API Gemini",
   "100e50358fc96dc1": "Lokalne polecenie",
   "1763b114d27a3e7c": "Bezpośrednie płatności Tempo (eksperymentalne)",
-  "e1cafaabfda09713": "Korzystaj z Pi i DeepSeek przez OpenRouter. Podczas logowania rejestrowany jest klucz ważny przez godzinę z limitami 0,006 pathUSD na opłaty i 0,01 MACH na depozyty. Ustaw budżet wątku i limit odpowiedzi w menu wyboru modelu.",
+  "4d7ccdf4afe64c22": "Korzystaj z DeepSeek przez OpenRouter przez 30 dni z dziennym limitem depozytów w MACH. T3 najpierw próbuje rejestracji sponsorowanej. Jednorazowa opłata do 0,006 pathUSD wymaga Twojej zgody.",
   "3c7a5cdba2f0ac13": "Program do uruchomienia: nazwa lub pełna ścieżka.",
   "04e7b762ed2c5c71": "Tu Codex przechowuje ustawienia, dane logowania i sesje. Ustawia CODEX_HOME.",
   "742e4ad73b370b2e": "Tu Claude przechowuje ustawienia, dane logowania i sesje. Ustawia CLAUDE_CONFIG_DIR.",

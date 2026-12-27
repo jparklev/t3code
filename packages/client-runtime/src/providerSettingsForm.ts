@@ -190,9 +190,9 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Local command", msg("Local command")],
   ["Direct Tempo payments (experimental)", msg("Direct Tempo payments (experimental)")],
   [
-    "Use Pi with DeepSeek via OpenRouter. Sign-in registers a one-hour key with limits of 0.006 pathUSD for fees and 0.01 MACH for deposits. Set the thread budget and output limit in the model picker.",
+    "Use DeepSeek via OpenRouter with a daily MACH deposit limit for 30 days. T3 tries sponsored registration first. Paying up to 0.006 pathUSD once requires your approval.",
     msg(
-      "Use Pi with DeepSeek via OpenRouter. Sign-in registers a one-hour key with limits of 0.006 pathUSD for fees and 0.01 MACH for deposits. Set the thread budget and output limit in the model picker.",
+      "Use DeepSeek via OpenRouter with a daily MACH deposit limit for 30 days. T3 tries sponsored registration first. Paying up to 0.006 pathUSD once requires your approval.",
     ),
   ],
 ]);

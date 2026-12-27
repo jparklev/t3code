@@ -49,6 +49,9 @@ export function tempoLedger(path: string) {
             "Tempo payment pending or thread budget too low. Check your wallet and thread budget before retrying.",
         });
     },
+    decline(channel: string) {
+      db.prepare("DELETE FROM payments WHERE channel=? AND paid IS NULL").run(channel);
+    },
     settle(channel: string, paid: number, tx: string) {
       if (!settle.run(paid, tx, channel, paid).changes)
         throw new TempoError({ message: "Could not reconcile Tempo payment." });
@@ -115,6 +118,10 @@ export async function makeTempoBridge(
         reserve(channel, deposit) {
           ledger.reserve(turn.thread, channel, deposit, turn.cap);
           held = true;
+        },
+        decline(channel) {
+          ledger.decline(channel);
+          held = false;
         },
         settle(channel, paid, tx, deposit, allowance) {
           const spent = ledger.settle(channel, paid, tx);

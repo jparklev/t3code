@@ -4205,10 +4205,13 @@ it("Tempo holds a thread's deposit until settlement and charges only its net cos
   const { tempoLedger } = await import("./tempoBridge.ts");
   const ledger = tempoLedger(":memory:");
   try {
+    ledger.reserve("a", "declined", 120, 120);
+    ledger.decline("declined");
     ledger.reserve("a", "first", 120, 120);
     assert.throws(() => ledger.reserve("a", "second", 120, 240), /pending/);
     ledger.reserve("b", "other", 120, 120);
     assert.equal(ledger.settle("first", 1, "tx1"), 1);
+    ledger.decline("first");
     assert.throws(() => ledger.reserve("a", "second", 120, 120), /budget/);
     ledger.reserve("a", "second", 119, 120);
     assert.throws(() => ledger.settle("second", 119, "tx1"));

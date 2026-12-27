@@ -6,8 +6,9 @@ import { tempo as payment } from "mppx/client";
 import { Session } from "mppx/tempo";
 import { createPublicClient, formatUnits, http, parseEventLogs, type Hex } from "viem";
 import { tempo } from "viem/chains";
-import { Account, Actions } from "viem/tempo";
+import { Actions } from "viem/tempo";
 import { mach, type TempoWallet } from "./tempoAuth.ts";
+import { connect } from "./tempoWallet.ts";
 import { tempoModelId } from "./tempoModel.ts";
 
 const endpoint = "https://openrouter.mpp.tempo.xyz/v1/chat/completions";
@@ -25,6 +26,7 @@ interface TempoCall {
   readonly cap: number;
   readonly signal: AbortSignal;
   readonly reserve: (channel: Hex, deposit: number) => void;
+  readonly decline: (channel: Hex) => void;
   readonly settle: (
     channel: Hex,
     paid: number,
@@ -37,12 +39,17 @@ interface TempoCall {
 
 export async function payForStream(body: Record<string, unknown>, call: TempoCall) {
   const { wallet, signal } = call;
-  const account = Account.fromSecp256k1(wallet.key, { access: wallet.account });
+  const { client, pending } = await connect(wallet);
+  const { account } = client;
   const key = { account: wallet.account, accessKey: account.accessKeyAddress };
-  const { remaining } = await Actions.accessKey.getRemainingLimit(rpc, { ...key, token: mach });
+  const remaining = pending
+    ? BigInt(wallet.daily ?? 0)
+    : (await Actions.accessKey.getRemainingLimit(rpc, { ...key, token: mach })).remaining;
   if (remaining === 0n)
     throw new TempoError({
-      message: "Tempo key allowance exhausted. Sign in again to authorize a new key.",
+      message: wallet.daily
+        ? "Tempo daily deposit limit reached. Wait for the next daily reset."
+        : "Tempo key allowance exhausted. Sign in again to authorize a new key.",
     });
   const init = {
     method: "POST",
@@ -101,7 +108,7 @@ export async function payForStream(body: Record<string, unknown>, call: TempoCal
   let probe = true;
   const manager = payment.session.manager({
     account,
-    client: rpc,
+    client,
     allowedChainIds: [tempo.id],
     currencies: [mach],
     bootstrap: false,
@@ -132,7 +139,29 @@ export async function payForStream(body: Record<string, unknown>, call: TempoCal
         signal.throwIfAborted();
         call.reserve(payload.channelId, deposit);
         channel = payload.channelId;
-        return fetch(endpoint, { ...init, headers, redirect: "error", signal });
+        const response = await fetch(endpoint, { ...init, headers, redirect: "error", signal });
+        if (pending && response.status === 402) {
+          const problem: unknown = await response
+            .clone()
+            .json()
+            .catch(() => undefined);
+          if (
+            Predicate.isObject(problem) &&
+            problem.detail ===
+              "Payment verification failed: credential source is not authenticated by transaction signature."
+          ) {
+            const state = await Session.Precompile.Chain.getChannelState(rpc, channel);
+            if (state.deposit === 0n && (await connect(wallet)).pending) {
+              call.decline(channel);
+              channel = undefined;
+              throw new TempoError({
+                message:
+                  "OpenRouter declined sponsored registration. In Settings → Providers, open the Pi account menu and choose “Pay up to 0.006 pathUSD once”, then resend your prompt.",
+              });
+            }
+          }
+        }
+        return response;
       }
       // Never replay a paid prompt. Only a bodyless cooperative close may follow it.
       if (

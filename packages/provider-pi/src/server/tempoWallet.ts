@@ -1,35 +1,38 @@
 import { Accounts, Permissions, Store } from "accounts/lite";
-import { device, viem } from "accounts/plugins";
-import { http } from "viem";
+import { device } from "accounts/plugins";
+import { KeyAuthorization } from "ox/tempo";
+import { createClient, http, zeroAddress } from "viem";
 import { getGasPrice } from "viem/actions";
 import { tempo } from "viem/chains";
-import { Actions, Addresses, Scopes, Selectors } from "viem/tempo";
+import { Account, Actions, Addresses, Scopes, Selectors } from "viem/tempo";
 import { mach, type TempoWallet } from "./tempoAuth.ts";
 
 const feeToken = Addresses.pathUsd;
 const reserve = Scopes.contract(Addresses.tip20ChannelReserve, Selectors.tip20ChannelReserve);
 
 const feeCap = 6000n;
-const limits = [
-  { token: mach, limit: 10000n },
-  { token: feeToken, limit: feeCap },
-] as const;
+
 const scopes = [Scopes.tip20(feeToken).transfer(), reserve.open()];
 
-export async function signIn(signal: AbortSignal, onCode: NonNullable<device.Options["onCode"]>) {
+export async function signIn(
+  daily: number,
+  signal: AbortSignal,
+  onCode: NonNullable<device.Options["onCode"]>,
+) {
+  const limits = [
+    { token: mach, limit: BigInt(daily), period: 86400 },
+    { token: feeToken, limit: feeCap, period: undefined },
+  ] as const;
   const accounts = Accounts.create({
     chain: tempo.id,
     clientId: "cli:t3-code",
     store: Store.memory(),
-    plugins: [
-      device({ onCode }),
-      viem({ chain: tempo, transport: http(undefined, { retryCount: 0 }) }),
-    ],
+    plugins: [device({ onCode })],
   });
   const session = await accounts.device.signIn({
     signal,
     device: "T3 Code · Pi",
-    accessKey: { expiry: "1h", limits, scopes },
+    accessKey: { expiry: "30d", limits, scopes },
   });
   const access = session.accessKey;
   if (!access?.privateKey || access.chainId !== tempo.id) throw new Error("Missing Tempo key");
@@ -40,9 +43,10 @@ export async function signIn(signal: AbortSignal, onCode: NonNullable<device.Opt
   if (
     approved.chainId !== tempo.id ||
     approved.limits?.length !== limits.length ||
-    !limits.every(({ token, limit }) =>
+    !limits.every(({ token, limit, period }) =>
       approved.limits?.some(
-        (l) => l.token.toLowerCase() === token.toLowerCase() && l.limit === limit && !l.period,
+        (l) =>
+          l.token.toLowerCase() === token.toLowerCase() && l.limit === limit && l.period === period,
       ),
     ) ||
     !calls ||
@@ -56,36 +60,56 @@ export async function signIn(signal: AbortSignal, onCode: NonNullable<device.Opt
     )
   )
     throw new Error("Unexpected Tempo authorization");
-  return {
-    expires,
-    async register(abort: AbortSignal): Promise<TempoWallet> {
-      const client = accounts.viem({ retry: false, session });
-      const args = { token: feeToken, to: account, feeToken, amount: 0n } as const;
-      const gas = (await Actions.token.transfer.estimateGas(client, args)) + 100000n;
-      const maxFeePerGas = (await getGasPrice(client)) + 100000000n;
-      if (gas * maxFeePerGas > feeCap * 10n ** 12n) throw new Error("Registration exceeds limit");
-      abort.throwIfAborted();
-      const { receipt } = await Actions.token.transferSync(client, {
-        ...args,
-        gas,
-        maxFeePerGas,
-        maxPriorityFeePerGas: 0n,
-      });
-      if (receipt.status !== "success") throw new Error("Registration failed");
-      const { args: authorized } = Actions.accessKey.authorize.extractEvent(
-        receipt.logs.filter(
-          (log) => log.address.toLowerCase() === Addresses.accountKeychain.toLowerCase(),
-        ),
-      );
-      if (
-        authorized.account.toLowerCase() !== account.toLowerCase() ||
-        authorized.publicKey.toLowerCase() !== keyAuthorization.keyId.toLowerCase()
-      )
-        throw new Error("Registration mismatch");
-      const fee = Number(
-        (receipt.gasUsed * receipt.effectiveGasPrice + 10n ** 12n - 1n) / 10n ** 12n,
-      );
-      return { account, key, expires, fee, registration: receipt.transactionHash };
-    },
-  };
+  const authorization = KeyAuthorization.serialize(KeyAuthorization.fromRpc(keyAuthorization));
+  return { account, key, expires, daily, authorization };
+}
+
+export async function connect(wallet: TempoWallet) {
+  const account = Account.fromSecp256k1(wallet.key, { access: wallet.account });
+  const transport = http(undefined, { retryCount: 0 });
+  const client = createClient({ account, chain: tempo, transport });
+  const accessKey = account.accessKeyAddress;
+  const metadata = await Actions.accessKey.getMetadata(client, { accessKey });
+  if (metadata.isRevoked) throw new Error("Tempo key revoked");
+  if (metadata.address.toLowerCase() === accessKey.toLowerCase()) return { client, pending: false };
+  if (metadata.address !== zeroAddress || !wallet.authorization)
+    throw new Error("Unknown Tempo key");
+  const auth = KeyAuthorization.deserialize(wallet.authorization);
+  if (!auth.signature || auth.address.toLowerCase() !== accessKey.toLowerCase())
+    throw new Error("Invalid Tempo authorization");
+  const signer = Account.fromSecp256k1(wallet.key, {
+    access: wallet.account,
+    keyAuthorization: { ...auth, signature: auth.signature },
+  });
+  return { client: createClient({ account: signer, chain: tempo, transport }), pending: true };
+}
+
+export async function register(wallet: TempoWallet, abort: AbortSignal): Promise<TempoWallet> {
+  const { client, pending } = await connect(wallet);
+  if (!pending) return wallet;
+  const { account, key, expires, daily } = wallet;
+  const args = { token: feeToken, to: account, feeToken, amount: 0n } as const;
+  const gas = (await Actions.token.transfer.estimateGas(client, args)) + 100000n;
+  const maxFeePerGas = (await getGasPrice(client)) + 100000000n;
+  if (gas * maxFeePerGas > feeCap * 10n ** 12n) throw new Error("Registration exceeds limit");
+  abort.throwIfAborted();
+  const { receipt } = await Actions.token.transferSync(client, {
+    ...args,
+    gas,
+    maxFeePerGas,
+    maxPriorityFeePerGas: 0n,
+  });
+  if (receipt.status !== "success") throw new Error("Registration failed");
+  const { args: authorized } = Actions.accessKey.authorize.extractEvent(
+    receipt.logs.filter(
+      (log) => log.address.toLowerCase() === Addresses.accountKeychain.toLowerCase(),
+    ),
+  );
+  if (
+    authorized.account.toLowerCase() !== account.toLowerCase() ||
+    authorized.publicKey.toLowerCase() !== client.account.accessKeyAddress.toLowerCase()
+  )
+    throw new Error("Registration mismatch");
+  const fee = Number((receipt.gasUsed * receipt.effectiveGasPrice + 10n ** 12n - 1n) / 10n ** 12n);
+  return { account, key, expires, daily, fee, registration: receipt.transactionHash };
 }

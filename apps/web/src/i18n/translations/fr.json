@@ -9675,7 +9675,7 @@
   "acb057fb20f6832a": "Clé d’API Gemini",
   "100e50358fc96dc1": "Commande locale",
   "1763b114d27a3e7c": "Paiements directs avec Tempo (expérimental)",
-  "e1cafaabfda09713": "Utilisez Pi avec DeepSeek via OpenRouter. La connexion enregistre une clé valable une heure, avec des plafonds de 0,006 pathUSD pour les frais et de 0,01 MACH pour les dépôts. Réglez le budget du fil et la limite de sortie dans le sélecteur de modèle.",
+  "4d7ccdf4afe64c22": "Utilisez DeepSeek via OpenRouter avec un plafond quotidien de dépôts en MACH pendant 30 jours. T3 essaie d’abord une inscription sponsorisée. Un paiement unique de 0,006 pathUSD maximum nécessite votre accord.",
   "3c7a5cdba2f0ac13": "Programme à exécuter : nom ou chemin complet.",
   "04e7b762ed2c5c71": "Où Codex conserve ses paramètres, sa connexion et ses sessions. Définit CODEX_HOME.",
   "742e4ad73b370b2e": "Où Claude conserve ses paramètres, sa connexion et ses sessions. Définit CLAUDE_CONFIG_DIR.",

@@ -9088,7 +9088,7 @@
   "acb057fb20f6832a": "Gemini API key",
   "100e50358fc96dc1": "Local command",
   "1763b114d27a3e7c": "Direct Tempo payments (experimental)",
-  "e1cafaabfda09713": "Use Pi with DeepSeek via OpenRouter. Sign-in registers a one-hour key with limits of 0.006 pathUSD for fees and 0.01 MACH for deposits. Set the thread budget and output limit in the model picker.",
+  "4d7ccdf4afe64c22": "Use DeepSeek via OpenRouter with a daily MACH deposit limit for 30 days. T3 tries sponsored registration first. Paying up to 0.006 pathUSD once requires your approval.",
   "3c7a5cdba2f0ac13": "Program to run, as a name or a full path.",
   "04e7b762ed2c5c71": "Where Codex keeps its settings, sign-in and sessions. Sets CODEX_HOME.",
   "742e4ad73b370b2e": "Where Claude keeps its settings, sign-in and sessions. Sets CLAUDE_CONFIG_DIR.",

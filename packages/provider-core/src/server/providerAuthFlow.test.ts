@@ -30,7 +30,8 @@ const makeHarness = Effect.gen(function* () {
   const controller = yield* ProviderAuthFlow.make({
     instanceId,
     credentialBinding: { owner: "provider", key: "shared-agent" },
-    methods: Effect.succeed([method]),
+    methods: Effect.succeed([method, { ...method, id: "register" }]),
+    sameCredentialMethodId: "register",
     authenticate: (_, context) =>
       Effect.gen(function* () {
         attempts++;
@@ -113,24 +114,26 @@ it.effect("cancellation rejects late consent and permits another login", () =>
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
-it.effect("closes admitted provider processes and blocks new ones while login is pending", () =>
-  Effect.gen(function* () {
-    const { controller, started } = yield* makeHarness;
-    let closed = false;
-    yield* controller.withAccess!(
-      Effect.addFinalizer(() =>
-        Effect.sync(() => {
-          closed = true;
-        }),
-      ),
-    );
-    yield* controller.start("owner");
-    yield* Deferred.await(started);
-    assert.isTrue(closed);
-    assert.isTrue(
-      (yield* controller.withAccess!(Effect.void).pipe(Effect.result))._tag === "Failure",
-    );
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+it.effect.each(["browser", "register"])(
+  "keeps sessions only for same-credential setup (%s)",
+  (methodId) =>
+    Effect.gen(function* () {
+      const { controller, started } = yield* makeHarness;
+      let closed = false;
+      yield* controller.withAccess!(
+        Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            closed = true;
+          }),
+        ),
+      );
+      yield* controller.start("owner", undefined, methodId);
+      yield* Deferred.await(started);
+      assert.strictEqual(closed, methodId === "browser");
+      assert.isTrue(
+        (yield* controller.withAccess!(Effect.void).pipe(Effect.result))._tag === "Failure",
+      );
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect("shared credential invalidation closes admitted processes before permitting reuse", () =>
