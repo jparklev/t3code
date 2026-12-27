@@ -4224,13 +4224,18 @@ it("Tempo blocks only at zero deposits and uses the key's own reset time", async
 
 it("queues simultaneous channel opens on one Tempo wallet but releases before streaming", async () => {
   const { acquireTempoWallet } = await import("./tempoWallet.ts");
-  const release = await acquireTempoWallet("0x1");
+  const { signal } = new AbortController();
+  const release = await acquireTempoWallet("0x1", signal);
+  const stop = new AbortController();
+  const cancelled = acquireTempoWallet("0x1", stop.signal).catch((error: unknown) => error);
+  stop.abort();
+  assert.equal(await cancelled, stop.signal.reason);
   const order: string[] = [];
-  const second = acquireTempoWallet("0x1").then((unlock) => {
+  const second = acquireTempoWallet("0x1", signal).then((unlock) => {
     order.push("second");
     unlock();
   });
-  const other = await acquireTempoWallet("0x2");
+  const other = await acquireTempoWallet("0x2", signal);
   other();
   order.push("first");
   release();

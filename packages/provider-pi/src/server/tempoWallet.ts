@@ -14,15 +14,26 @@ const feeCap = 6000n;
 
 // Bridges are per thread, but registration and new deposits share the wallet's allowance.
 const opening = new Map<string, Promise<void>>();
-export async function acquireTempoWallet(account: string) {
+export async function acquireTempoWallet(account: string, signal: AbortSignal) {
+  signal.throwIfAborted();
   const previous = opening.get(account);
   const { promise, resolve } = Promise.withResolvers<void>();
   opening.set(account, promise);
-  await previous;
-  return () => {
+  const release = () => {
     if (opening.get(account) === promise) opening.delete(account);
     resolve();
   };
+  if (!previous) return release;
+  const ready = Promise.withResolvers<void>();
+  const cancel = () => ready.reject(signal.reason);
+  signal.addEventListener("abort", cancel, { once: true });
+  void previous.then(() => {
+    signal.removeEventListener("abort", cancel);
+    if (signal.aborted) release();
+    else ready.resolve();
+  });
+  await ready.promise;
+  return release;
 }
 
 const scopes = [Scopes.tip20(feeToken).transfer(), reserve.open()];
@@ -116,7 +127,7 @@ export async function readDailyWindow(wallet: TempoWallet) {
 }
 
 export async function register(wallet: TempoWallet, abort: AbortSignal): Promise<TempoWallet> {
-  const release = await acquireTempoWallet(wallet.account);
+  const release = await acquireTempoWallet(wallet.account, abort);
   try {
     return await registerKey(wallet, abort);
   } finally {

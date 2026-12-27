@@ -349,7 +349,7 @@ export function tempoPayments() {
       await close();
     }
     const available = call.available();
-    const release = await acquireTempoWallet(wallet.account);
+    const release = await acquireTempoWallet(wallet.account, signal);
     try {
       signal.throwIfAborted();
       const [quote, { amount: balance }, { connection, limit }] = await Promise.all([
