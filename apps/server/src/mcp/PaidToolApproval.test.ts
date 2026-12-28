@@ -45,6 +45,7 @@ import type { McpThreadInvocationScope } from "./McpInvocationContext.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as McpSignInNotices from "./McpSignInNotices.ts";
 import * as PaidToolApproval from "./PaidToolApproval.ts";
+import * as SpendApprovalCard from "./SpendApprovalCard.ts";
 import { agentTools } from "./resolveAgentTools.ts";
 
 interface UpstreamHit {
@@ -268,6 +269,7 @@ const setupHarness = Effect.gen(function* () {
           Layer.provide(McpSignInNotices.layer.pipe(Layer.provide(layerServices))),
           Layer.provide(
             PaidToolApproval.layer.pipe(
+              Layer.provide(SpendApprovalCard.layer.pipe(Layer.provide(layerServices))),
               Layer.provide(layerServices),
               Layer.provide(NodeCrypto.layer),
             ),

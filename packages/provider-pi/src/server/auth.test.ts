@@ -68,6 +68,7 @@ it.effect(
         callbackKind: "code",
       });
       expect(waiting.value.authorizationUrl).toContain("https://openrouter.ai/auth?");
+      expect(new URL(waiting.value.authorizationUrl!).searchParams.get("limit")).toBe("20");
 
       // Bad code fails without ending the flow so the user can paste again.
       const badResult = yield* auth

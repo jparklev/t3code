@@ -25,6 +25,7 @@ export interface OpenRouterPkceAuthorization {
 export const authorizeOpenRouter = Effect.fn("openRouterPkce.authorize")(function* (input: {
   readonly callbackUrl: string | null;
   readonly label: string;
+  readonly limit?: number;
 }): Effect.fn.Return<
   OpenRouterPkceAuthorization,
   never,
@@ -43,6 +44,7 @@ export const authorizeOpenRouter = Effect.fn("openRouterPkce.authorize")(functio
     code_challenge: challenge,
     code_challenge_method: "S256",
     key_label: input.label,
+    ...(input.limit !== undefined ? { limit: String(input.limit) } : {}),
     state,
   }).toString();
   return { authorizationUrl: url.toString(), state, verifier };

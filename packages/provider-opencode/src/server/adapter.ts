@@ -1636,7 +1636,24 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
             completedAt,
             ...(promptDropped ? { promptDropped: true } : {}),
             ...(completedAt === null
-              ? {}
+              ? turn.usage.costUsd > 0 && turn.usage.partIds.size > 0
+                ? {
+                    turnTokenUsage: {
+                      usageScope: "main_agent" as const,
+                      usageStatus: "partial" as const,
+                      inputTokens: turn.usage.inputTokens,
+                      cachedInputTokens: turn.usage.cachedInputTokens,
+                      cacheCreationTokens: turn.usage.cacheCreationTokens,
+                      outputTokens: turn.usage.outputTokens,
+                      reasoningTokens: turn.usage.reasoningTokens,
+                      hasSubagents: turn.usage.hasSubagents,
+                      cost: {
+                        usd: turn.usage.costUsd,
+                        source: "estimated" as const,
+                      },
+                    },
+                  }
+                : {}
               : {
                   turnTokenUsage:
                     turn.usage.partIds.size === 0

@@ -133,7 +133,9 @@ import * as McpGateway from "./mcp/McpGateway.ts";
 import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
 import * as McpServerIcons from "./mcp/McpServerIcons.ts";
 import * as McpSignInNotices from "./mcp/McpSignInNotices.ts";
+import * as SpendApprovalCard from "./mcp/SpendApprovalCard.ts";
 import * as PaidToolApproval from "./mcp/PaidToolApproval.ts";
+import * as PaidSubagents from "./mcp/PaidSubagents.ts";
 import * as McpGatewayHttp from "./mcp/McpGatewayHttp.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as DeviceService from "./device/DeviceService.ts";
@@ -1034,6 +1036,16 @@ const layerCommandReadiness = HttpRouter.middleware(
   { global: true },
 );
 
+const layerSpendApprovalCard = SpendApprovalCard.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(ProjectionStoreV2.layer, RuntimeLayer.layerEventSink, IdAllocator.layer),
+  ),
+);
+
+const layerPaidSubagents = PaidSubagents.layer.pipe(
+  Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, layerSpendApprovalCard)),
+);
+
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -1075,9 +1087,7 @@ const layerMakeRoutes = Layer.mergeAll(
           ),
         ),
         PaidToolApproval.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(ProjectionStoreV2.layer, RuntimeLayer.layerEventSink, IdAllocator.layer),
-          ),
+          Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, layerSpendApprovalCard)),
         ),
       ),
     ),
@@ -1086,7 +1096,11 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
     Layer.provide(ProjectionStoreV2.layer),
+    Layer.provide(layerPaidSubagents),
   ),
+  Layer.effectDiscard(
+    PaidSubagents.PaidSubagents.pipe(Effect.flatMap((service) => service.start())),
+  ).pipe(Layer.provide(layerPaidSubagents)),
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),

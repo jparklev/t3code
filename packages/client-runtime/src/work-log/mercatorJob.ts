@@ -48,11 +48,23 @@ function formatStatus(status: string): string {
   return status.replaceAll("_", " ").replace(/^[a-z]/u, (char) => char.toUpperCase());
 }
 
+function parseNonNegativeAmount(raw: unknown): number | undefined {
+  const text = trimmedString(raw);
+  if (text === undefined) return undefined;
+  const parsed = Number(text);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 function formatUsd(raw: unknown): string | undefined {
   const text = trimmedString(raw);
   if (text === undefined) return undefined;
   const parsed = Number(text);
   return Number.isFinite(parsed) && parsed >= 0 ? `$${text}` : undefined;
+}
+
+function formatSummedUsd(amount: number): string {
+  const fixed = amount.toFixed(6).replace(/\.?0+$/, "");
+  return `$${fixed}`;
 }
 
 /** Formats a Mercator plan (`plan.nodes`) as a compact per-node list for tool details. */
@@ -89,9 +101,11 @@ export function formatMercatorPlanInput(args: unknown): string | null {
     parsedNodes.push({ id, serviceId, method, path, inputPreview });
   }
 
-  const header = [...counts.entries()]
+  const servicesHeader = [...counts.entries()]
     .map(([serviceId, count]) => (count > 1 ? `${serviceId} ×${count}` : serviceId))
     .join(", ");
+  const maxTotal = formatUsd(args.max_total ?? args.approved_total);
+  const header = maxTotal ? `${servicesHeader} · up to ${maxTotal}` : servicesHeader;
   const maxIdWidth = Math.min(20, Math.max(...parsedNodes.map((node) => node.id.length)));
   const lines = [header];
   for (const node of parsedNodes) {
@@ -133,7 +147,10 @@ export function formatMercatorJobOutput(
   }
   if (totalCost !== undefined) headerParts.push(totalCost);
 
-  const legByNode = new Map<string, { readonly serviceId?: string; readonly cost?: string }>();
+  const legByNode = new Map<
+    string,
+    { serviceId?: string; totalAmount: number; hasAmount: boolean }
+  >();
   const payments = isRecord(job.payments) ? job.payments : undefined;
   if (Array.isArray(payments?.legs)) {
     for (const leg of payments.legs) {
@@ -141,21 +158,28 @@ export function formatMercatorJobOutput(
       const nodeId = trimmedString(leg.nodeId);
       if (!nodeId) continue;
       const serviceId = trimmedString(leg.serviceId);
-      const cost = formatUsd(leg.amount);
-      legByNode.set(nodeId, {
-        ...(serviceId ? { serviceId } : {}),
-        ...(cost ? { cost } : {}),
-      });
+      const amount = parseNonNegativeAmount(leg.amount);
+      const existing = legByNode.get(nodeId) ?? { totalAmount: 0, hasAmount: false };
+      if (serviceId && !existing.serviceId) existing.serviceId = serviceId;
+      if (amount !== undefined) {
+        existing.totalAmount += amount;
+        existing.hasAmount = true;
+      }
+      legByNode.set(nodeId, existing);
     }
   }
 
   const failureByNode = new Map<string, string>();
+  const jobErrors: Array<string> = [];
+  const topError = trimmedString(job.error);
+  if (topError !== undefined) jobErrors.push(truncateInline(topError, MAX_NODE_PREVIEW_CHARS));
   if (Array.isArray(job.failures)) {
     for (const failure of job.failures) {
       if (!isRecord(failure)) continue;
       const nodeId = trimmedString(failure.nodeId ?? failure.id);
       const message = trimmedString(failure.message) ?? trimmedString(failure.error) ?? "Failed";
       if (nodeId) failureByNode.set(nodeId, truncateInline(message, MAX_NODE_PREVIEW_CHARS));
+      else jobErrors.push(truncateInline(message, MAX_NODE_PREVIEW_CHARS));
     }
   }
 
@@ -165,22 +189,33 @@ export function formatMercatorJobOutput(
     ...failureByNode.keys(),
     ...legByNode.keys(),
   ]);
-  if (nodeIds.size === 0 && total === undefined && totalCost === undefined) return null;
+  if (
+    nodeIds.size === 0 &&
+    total === undefined &&
+    totalCost === undefined &&
+    jobErrors.length === 0
+  ) {
+    return null;
+  }
 
   const lines = [headerParts.join(" · ")];
+  for (const err of jobErrors) lines.push(`  ✗ ${err}`);
+
   const ids = [...nodeIds];
-  if (ids.length === 0) return lines[0]!;
+  if (ids.length === 0) return lines.join("\n");
 
   const maxIdWidth = Math.min(20, Math.max(...ids.map((id) => id.length)));
   for (const nodeId of ids) {
     const leg = legByNode.get(nodeId);
     const error = failureByNode.get(nodeId);
-    const marker = error !== undefined ? "✗" : "✓";
-    const meta = [leg?.serviceId, leg?.cost].filter(Boolean).join(" · ");
+    const hasResult = resultRecord !== undefined && Object.hasOwn(resultRecord, nodeId);
+    const marker = error !== undefined ? "✗" : hasResult ? "✓" : "•";
+    const costLabel = leg?.hasAmount ? formatSummedUsd(leg.totalAmount) : undefined;
+    const meta = [leg?.serviceId, costLabel].filter(Boolean).join(" · ");
     lines.push(
       meta ? `  ${marker} ${nodeId.padEnd(maxIdWidth)}  ${meta}` : `  ${marker} ${nodeId}`,
     );
-    const preview = error ?? (resultRecord ? extractNodePreview(resultRecord[nodeId]) : undefined);
+    const preview = error ?? (hasResult ? extractNodePreview(resultRecord[nodeId]) : undefined);
     if (preview) {
       lines.push(`    ${" ".repeat(maxIdWidth)}  ${preview}`);
     }

@@ -933,6 +933,19 @@ export interface ProjectionStoreV2Shape {
   readonly listAppOwnedChildThreadIds: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
+  /** Approved paid-subagent grants, highest approved cap, cumulative paid spend, and running paid children. */
+  readonly getPaidSubagentBudgetState: (ownerThreadId: ThreadId) => Effect.Effect<
+    {
+      readonly approvedGrants: number;
+      readonly approvedCapUsd: number;
+      readonly spentUsd: number;
+      readonly runningPaidChildren: ReadonlyArray<{
+        readonly threadId: ThreadId;
+        readonly runId: RunId;
+      }>;
+    },
+    ProjectionStoreV2Error
+  >;
   /** The app-owned child threads that Stop can skip: no work of their own and no subagents. */
   readonly listIdleAppOwnedChildThreadIds: (
     threadId: ThreadId,
@@ -10347,6 +10360,101 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => [...new Set(rows.map((row) => ThreadId.make(row.child_thread_id)))]),
         Effect.mapError(controlReadError(threadId)),
       );
+    const getPaidSubagentBudgetState: ProjectionStoreV2Shape["getPaidSubagentBudgetState"] = (
+      ownerThreadId,
+    ) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const grantRows = yield* sql<{ readonly runtime_request_id: string }>`
+              SELECT runtime_request_id
+              FROM orchestration_v2_projection_runtime_requests
+              WHERE thread_id = ${ownerThreadId}
+                AND runtime_request_id LIKE 'runtime-request:paid:agents:%'
+                AND status = 'resolved'
+                AND json_extract(payload_json, '$.decision') IN ('accept', 'acceptForSession', 'acceptAlways')
+            `;
+            let approvedCapUsd = 0;
+            for (const row of grantRows) {
+              // Format: runtime-request:paid:agents:<grantIndex>:<capMicroUsd>:<hash>
+              const match = /^runtime-request:paid:agents:\d+:(\d+):/.exec(row.runtime_request_id);
+              const parsedUsd = match ? Number(match[1]) / 1_000_000 : 0;
+              if (Number.isFinite(parsedUsd) && parsedUsd > approvedCapUsd) {
+                approvedCapUsd = parsedUsd;
+              }
+            }
+            if (grantRows.length > 0 && approvedCapUsd === 0) {
+              approvedCapUsd = grantRows.length * 2;
+            }
+            const spendRows = yield* sql<{ readonly total: number | null }>`
+              WITH RECURSIVE descendants(thread_id) AS (
+                SELECT child_thread_id
+                FROM orchestration_v2_projection_subagents
+                WHERE thread_id = ${ownerThreadId}
+                  AND origin = 'app_owned'
+                  AND child_thread_id IS NOT NULL
+                UNION
+                SELECT s.child_thread_id
+                FROM orchestration_v2_projection_subagents AS s
+                JOIN descendants AS d ON s.thread_id = d.thread_id
+                WHERE s.origin = 'app_owned'
+                  AND s.child_thread_id IS NOT NULL
+              )
+              SELECT COALESCE(SUM(CAST(json_extract(pt.payload_json, '$.turnTokenUsage.cost.usd') AS REAL)), 0) AS total
+              FROM orchestration_v2_projection_provider_turns AS pt
+              JOIN descendants AS d ON pt.thread_id = d.thread_id
+              WHERE json_extract(pt.payload_json, '$.turnTokenUsage.cost.usd') > 0
+                AND (
+                  json_extract(pt.payload_json, '$.turnTokenUsage.cost.source') = 'billed'
+                  OR (
+                    json_extract(pt.payload_json, '$.model') LIKE 'openrouter/%'
+                    AND json_extract(pt.payload_json, '$.model') NOT LIKE '%:free'
+                    AND json_extract(pt.payload_json, '$.model') NOT IN ('openrouter/free', 'openrouter/openrouter/free')
+                  )
+                )
+            `;
+            const runningRows = yield* sql<{ readonly thread_id: string; readonly run_id: string }>`
+              WITH RECURSIVE descendants(thread_id) AS (
+                SELECT child_thread_id
+                FROM orchestration_v2_projection_subagents
+                WHERE thread_id = ${ownerThreadId}
+                  AND origin = 'app_owned'
+                  AND child_thread_id IS NOT NULL
+                UNION
+                SELECT s.child_thread_id
+                FROM orchestration_v2_projection_subagents AS s
+                JOIN descendants AS d ON s.thread_id = d.thread_id
+                WHERE s.origin = 'app_owned'
+                  AND s.child_thread_id IS NOT NULL
+              )
+              SELECT r.thread_id, r.run_id
+              FROM orchestration_v2_projection_runs AS r
+              JOIN descendants AS d ON r.thread_id = d.thread_id
+              WHERE r.status = 'running'
+                AND (
+                  (
+                    json_extract(r.payload_json, '$.modelSelection.model') LIKE 'openrouter/%'
+                    AND json_extract(r.payload_json, '$.modelSelection.model') NOT LIKE '%:free'
+                    AND json_extract(r.payload_json, '$.modelSelection.model') NOT IN ('openrouter/free', 'openrouter/openrouter/free')
+                  )
+                  OR (
+                    r.provider = 'pi'
+                    AND json_extract(r.payload_json, '$.modelSelection.model') = 'default'
+                  )
+                )
+            `;
+            return {
+              approvedGrants: grantRows.length,
+              approvedCapUsd,
+              spentUsd: Number(spendRows[0]?.total ?? 0),
+              runningPaidChildren: runningRows.map((row) => ({
+                threadId: ThreadId.make(row.thread_id),
+                runId: RunId.make(row.run_id),
+              })),
+            };
+          }),
+        )
+        .pipe(Effect.mapError(controlReadError(ownerThreadId)));
     // Stricter than Stop's own check, which still decides for every child this leaves out. A child
     // with a missing or unreadable thread row is left out too.
     const listIdleAppOwnedChildThreadIds: ProjectionStoreV2Shape["listIdleAppOwnedChildThreadIds"] =
@@ -15347,6 +15455,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getSubagentCount: readOnReader(getSubagentCount),
       getRunCount: readOnReader(getRunCount),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
+      getPaidSubagentBudgetState: readOnReader(getPaidSubagentBudgetState),
       listIdleAppOwnedChildThreadIds: readOnReader(listIdleAppOwnedChildThreadIds),
       findAppOwnedTaskThreadId: readOnReader(findAppOwnedTaskThreadId),
       listLiveNestedThreads: readOnReader(listLiveNestedThreads),

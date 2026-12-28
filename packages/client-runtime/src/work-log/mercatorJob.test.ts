@@ -33,13 +33,13 @@ describe("mercatorJob formatting", () => {
         ],
       },
     });
-    expect(formatted).toContain("glyphcall ×2, exa");
+    expect(formatted).toContain("glyphcall ×2, exa · up to $0.009");
     expect(formatted).toContain("battle  glyphcall · GET /ai/model/deepseek-flash");
     expect(formatted).toContain('{"prompt":"Summarize the Battle of Brooklyn"}');
     expect(formatted).toContain("search  exa · POST /search");
   });
 
-  it("formats a real Mercator job response with per-node cost, previews, and failures", () => {
+  it("formats a real Mercator job response with per-node cost, previews, skipped/pending markers, and failures", () => {
     const output = {
       content: [
         {
@@ -47,12 +47,14 @@ describe("mercatorJob formatting", () => {
           text: JSON.stringify({
             job: {
               status: "partially_succeeded",
-              summary: { succeeded: 1, failed: 1, skipped: 0 },
-              usage: { netCharged: "0.003" },
+              summary: { succeeded: 1, failed: 1, skipped: 1 },
+              usage: { netCharged: "0.006" },
               payments: {
                 legs: [
                   { nodeId: "battle", serviceId: "glyphcall", amount: "0.003" },
+                  { nodeId: "battle", serviceId: "glyphcall", amount: "0.003" },
                   { nodeId: "park", serviceId: "glyphcall", amount: "0" },
+                  { nodeId: "skipped_node", serviceId: "exa", amount: "0" },
                 ],
               },
               failures: [{ nodeId: "park", message: "Upstream timed out" }],
@@ -68,11 +70,25 @@ describe("mercatorJob formatting", () => {
     };
 
     const formatted = formatMercatorJobOutput("mcp__mercator__get_job", output);
-    expect(formatted).toContain("Partially succeeded · 1 of 2 · $0.003");
-    expect(formatted).toContain("✓ battle  glyphcall · $0.003");
+    expect(formatted).toContain("Partially succeeded · 1 of 3 · $0.006");
+    expect(formatted).toContain("✓ battle        glyphcall · $0.006");
     expect(formatted).toContain("On August 27, 1776, the Battle of Brooklyn took place.");
-    expect(formatted).toContain("✗ park    glyphcall · $0");
+    expect(formatted).toContain("✗ park          glyphcall · $0");
     expect(formatted).toContain("Upstream timed out");
+    expect(formatted).toContain("• skipped_node  exa · $0");
+  });
+
+  it("shows top-level job errors when a job fails without per-node results", () => {
+    const formatted = formatMercatorJobOutput("mercator.create_job", {
+      job: {
+        status: "failed",
+        summary: { succeeded: 0, failed: 1, skipped: 0 },
+        usage: { netCharged: "0.003" },
+        error: "Insufficient wallet balance",
+      },
+    });
+    expect(formatted).toContain("Failed · 0 of 1 · $0.003");
+    expect(formatted).toContain("✗ Insufficient wallet balance");
   });
 
   it("handles summary mode with no node payloads", () => {

@@ -57,6 +57,7 @@ export const makePiAuthFlow = Effect.fn("PiAuth.make")(function* (input: {
       const { authorizationUrl, verifier } = yield* authorizeOpenRouter({
         callbackUrl: null,
         label: keyLabel,
+        limit: 20,
       }).pipe(
         Effect.provideService(SecureRandom.SecureRandom, input.random),
         Effect.provideService(Digest.Digest, input.digest),

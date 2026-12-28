@@ -2310,13 +2310,15 @@ describe("PiAdapter", () => {
         { usage: { input: 100, output: 50, cost: { total: 0.0012, totalFromProvider: true } } },
         { usage: {} },
       ]);
-      assert.isUndefined(missingTokens);
+      assert.strictEqual(missingTokens?.source, "estimated");
+      assert.closeTo(missingTokens?.usd ?? 0, 0.0012, 1e-9);
 
       const mixed = yield* runCase([
         { usage: { input: 100, output: 50, cost: { total: 0.0012, totalFromProvider: true } } },
         { usage: { input: 200, output: 80, cost: { total: 0.0018 } } },
       ]);
-      assert.isUndefined(mixed);
+      assert.strictEqual(mixed?.source, "estimated");
+      assert.closeTo(mixed?.usd ?? 0, 0.003, 1e-9);
 
       const listPriceOnly = yield* runCase([
         { usage: { input: 100, output: 50, cost: { total: 0.015, totalFromProvider: false } } },
