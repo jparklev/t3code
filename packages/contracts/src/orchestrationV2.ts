@@ -1011,6 +1011,8 @@ export const OrchestrationV2Run = Schema.Struct({
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
+  /** One-shot Boost: allows paid tools on this run and its sub-agents. */
+  boost: Schema.optional(Schema.Boolean),
   /** The JSON Schema of the result this run was asked to return as data. */
   outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
   /**
@@ -3734,6 +3736,7 @@ export const OrchestrationV2Command = Schema.Union([
         senderThreadId: Schema.optional(ThreadId),
         linkedSender: Schema.optional(OrchestrationV2LinkedSender),
         outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
+        boost: Schema.optional(Schema.Boolean),
         workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
       }),
     ),
@@ -4011,6 +4014,8 @@ export const OrchestrationV2Command = Schema.Union([
     idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
     /** Start a new provider session without the thread's earlier context. Never steers. */
     freshContext: Schema.optional(Schema.Boolean),
+    /** One-shot Boost: allows paid tools on this run and its sub-agents. */
+    boost: Schema.optional(Schema.Boolean),
     /** Asks the run for a result as data matching this JSON Schema. Never steers. */
     outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
     commandId: CommandId,
@@ -4685,6 +4690,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
       text: Schema.String,
       context: Schema.optional(OrchestrationMessageContext),
       attachments: Schema.Array(ChatAttachment),
+      boost: Schema.optional(Schema.Boolean),
     }),
   ),
 });

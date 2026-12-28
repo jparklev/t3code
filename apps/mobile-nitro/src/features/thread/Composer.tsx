@@ -158,6 +158,7 @@ import {
   useQueuedRunEditSaving,
 } from "../../state/threadRun.ts";
 import { pendingReviewCommentsAtom, takeReviewComments } from "../../state/reviewComments.ts";
+import { disarmNitroBoost, readNitroBoostArm } from "./ThreadSpendBar.tsx";
 import { environmentThreadDetails, sendMessage } from "../../state/threads.ts";
 import {
   ComposerEditor,
@@ -1452,6 +1453,7 @@ export const Composer = memo(function Composer(props: {
     }
     // A redirect belongs to the approval it answers; the armed session waits for the next message.
     const freshContext = freshSession && local.offersFreshSession && approvals.length === 0;
+    const boostArm = approvals.length === 0 ? readNitroBoostArm(composerKey) : undefined;
     const keptFullHistory = compaction.readKeepFullHistory();
     // A fresh session drops what a compaction would summarize; a picked follow-up mode sends as is.
     const compactFirst =
@@ -1468,10 +1470,14 @@ export const Composer = memo(function Composer(props: {
       ...(approvals.length > 0 ? { followUp: "steer" as const } : followUp ? { followUp } : {}),
       ...(controls ? { canSteer: controls.canSteer } : {}),
       ...(freshContext ? { freshContext: true } : {}),
+      ...(boostArm !== undefined ? { boost: true } : {}),
       ...(compactFirst ? { compactFirst: true } : {}),
       modelSelection: picks.selection,
       onSent: messageSent,
     });
+    if (boostArm !== undefined && result !== null && result._tag === "Success") {
+      disarmNitroBoost(composerKey, boostArm);
+    }
     const failure =
       result === null
         ? appAtomRegistry.get(environmentThreadDetails.errorAtom(props.threadRef)) === null

@@ -38,7 +38,8 @@ import * as ThreadHandoff from "../src/peer/handoff/ThreadHandoff.ts";
 import * as PeerForwarding from "../src/peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../src/peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../src/peer/PeerLinks.ts";
-import * as PaidSubagents from "../src/mcp/PaidSubagents.ts";
+import * as SpendReactor from "../src/spend/SpendReactor.ts";
+import * as TempoChannel from "../src/spend/TempoChannel.ts";
 import * as PeerMcpClient from "../src/peer/PeerMcpClient.ts";
 import * as RemoteDelegation from "../src/peer/RemoteDelegation.ts";
 import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
@@ -163,7 +164,8 @@ const layerLaunch = ThreadLaunch.layer.pipe(Layer.provideMerge(layerProjectOrche
  */
 export const layerMcpToolkitSupport = Layer.mergeAll(
   ScheduledTaskService.layer.pipe(Layer.provideMerge(layerLaunch)),
-  PaidSubagents.layerNoop,
+  SpendReactor.layerNoop,
+  TempoChannel.layerNoop,
 );
 
 const defaultEnvironmentDescriptor: ExecutionEnvironmentDescriptor = {

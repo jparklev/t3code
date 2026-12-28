@@ -115,6 +115,8 @@ export interface ThreadLaunchInitialMessage {
     | undefined;
   /** Ask the first run for a result as data matching this JSON Schema. */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
+  /** Whether one-shot Boost is enabled for this opening message. */
+  readonly boost?: boolean | undefined;
 }
 
 export interface ThreadLaunchInput {
@@ -1725,6 +1727,9 @@ const make = Effect.gen(function* () {
               ...(input.initialMessage.outputSchema === undefined
                 ? {}
                 : { outputSchema: input.initialMessage.outputSchema }),
+              ...(input.initialMessage.boost === undefined
+                ? {}
+                : { boost: input.initialMessage.boost }),
               ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
             };
       const claimDispatch =

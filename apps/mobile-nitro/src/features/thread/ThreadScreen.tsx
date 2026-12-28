@@ -188,6 +188,7 @@ import {
 } from "./threadInspectorContext.ts";
 import { BackgroundWorkLines } from "./ThreadBackgroundWorkScreen.tsx";
 import { ThreadGuestShareBar, useThreadGuestShare } from "./ThreadGuestShareBar.tsx";
+import { ThreadSpendBar } from "./ThreadSpendBar.tsx";
 import { useCanShareWithGuest } from "./ThreadGuestShareScreen.tsx";
 import { ThreadHandoffCard } from "./ThreadHandoffCard.tsx";
 import {
@@ -1309,6 +1310,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
         {guestShare !== null ? (
           <ThreadGuestShareBar threadRef={threadRef} canOperateThread={canOperate} />
         ) : null}
+        <ThreadSpendBar threadRef={threadRef} canOperateThread={canOperate} />
         {sideChatsShown.length > 0 ? (
           <ThreadSideChatsRow
             sideChats={sideChatsShown}

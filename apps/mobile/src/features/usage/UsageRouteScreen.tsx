@@ -70,6 +70,7 @@ import { UsageDailyChart } from "./UsageDailyChart";
 import { toggleUsageEnvironment } from "./usageEnvironmentSelection";
 import { useRefreshLimits } from "./UsageLimitsSection";
 import { UsageLimitsSection } from "./UsageLimitsPooled";
+import { UsageWalletSection } from "../threads/ThreadSpendBar";
 import type { UsageChartMetric } from "./usageChartData";
 import {
   PROVIDER_LABEL,
@@ -390,12 +391,20 @@ function UsageScreen(props: {
               {accessPrompts.length > 0 ? (
                 <UsageAccessCard prompts={accessPrompts} />
               ) : showingLimits ? (
-                <UsageLimitsSection
-                  now={limits.now}
-                  failedLabels={limits.failedLabels}
-                  selectedEnvironmentIds={selectedEnvironmentIds}
-                  wide={wide}
-                />
+                <>
+                  <UsageLimitsSection
+                    now={limits.now}
+                    failedLabels={limits.failedLabels}
+                    selectedEnvironmentIds={selectedEnvironmentIds}
+                    wide={wide}
+                  />
+                  {selectedEnvironments.map((environment) => (
+                    <UsageWalletSection
+                      key={environment.environmentId}
+                      environmentId={environment.environmentId}
+                    />
+                  ))}
+                </>
               ) : (
                 <>
                   {wide ? null : (

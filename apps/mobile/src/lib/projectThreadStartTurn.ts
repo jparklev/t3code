@@ -37,6 +37,8 @@ export interface ProjectThreadStartTurnSpec {
   readonly worktreeRepositories?: ReadonlyArray<string>;
   /** The group the new thread starts in. */
   readonly group?: ThreadGroup;
+  /** Whether one-shot Boost is armed on the opening message. */
+  readonly boost?: boolean;
 }
 
 export function buildProjectThreadStartTurnInput(
@@ -63,6 +65,7 @@ export function buildProjectThreadStartTurnInput(
     titleSeed: title,
     runtimeMode: spec.runtimeMode,
     interactionMode: spec.interactionMode,
+    ...(spec.boost ? { boost: true } : {}),
     bootstrap: {
       createThread: {
         projectId: spec.projectId,

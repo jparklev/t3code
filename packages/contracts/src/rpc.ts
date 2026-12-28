@@ -1,4 +1,12 @@
 import {
+  SpendConnectTempoInput,
+  SpendError,
+  SpendSetThreadIncludedOnlyInput,
+  SpendSnapshot,
+  SpendSubscribeInput,
+  SpendTempoPendingConnect,
+} from "./spend.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -824,6 +832,11 @@ export const WS_METHODS = {
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
   subscribeResourceTelemetry: "subscribeResourceTelemetry",
+  spendSubscribe: "spend.subscribe",
+  spendSetThreadIncludedOnly: "spend.setThreadIncludedOnly",
+  spendConnectTempo: "spend.connectTempo",
+  spendCancelConnectTempo: "spend.cancelConnectTempo",
+  spendDisconnectTempo: "spend.disconnectTempo",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2798,6 +2811,37 @@ const WsSubscribeResourceTelemetryRpc = Rpc.make(WS_METHODS.subscribeResourceTel
   stream: true,
 });
 
+const WsSpendSubscribeRpc = Rpc.make(WS_METHODS.spendSubscribe, {
+  payload: SpendSubscribeInput,
+  success: SpendSnapshot,
+  error: Schema.Union([SpendError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsSpendSetThreadIncludedOnlyRpc = Rpc.make(WS_METHODS.spendSetThreadIncludedOnly, {
+  payload: SpendSetThreadIncludedOnlyInput,
+  success: Schema.Void,
+  error: Schema.Union([SpendError, EnvironmentAuthorizationError]),
+});
+
+const WsSpendConnectTempoRpc = Rpc.make(WS_METHODS.spendConnectTempo, {
+  payload: SpendConnectTempoInput,
+  success: SpendTempoPendingConnect,
+  error: Schema.Union([SpendError, EnvironmentAuthorizationError]),
+});
+
+const WsSpendCancelConnectTempoRpc = Rpc.make(WS_METHODS.spendCancelConnectTempo, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+  error: Schema.Union([SpendError, EnvironmentAuthorizationError]),
+});
+
+const WsSpendDisconnectTempoRpc = Rpc.make(WS_METHODS.spendDisconnectTempo, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+  error: Schema.Union([SpendError, EnvironmentAuthorizationError]),
+});
+
 export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthorization>()(
   "t3/contracts/RpcScopeAuthorization",
   { error: EnvironmentAuthorizationError },
@@ -3088,4 +3132,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SubscribeThreadRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
+  WsSpendSubscribeRpc,
+  WsSpendSetThreadIncludedOnlyRpc,
+  WsSpendConnectTempoRpc,
+  WsSpendCancelConnectTempoRpc,
+  WsSpendDisconnectTempoRpc,
 ).middleware(RpcScopeAuthorization);

@@ -197,7 +197,7 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
-import * as PaidSubagents from "./PaidSubagents.ts";
+import * as SpendReactor from "../spend/SpendReactor.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -1787,7 +1787,12 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
-  const paidSubagents = yield* PaidSubagents.PaidSubagents;
+  const spendReactor = yield* SpendReactor.SpendReactor;
+  const gatePaidSubagent = (input: {
+    readonly callerThreadId: ThreadId;
+    readonly target: SpendReactor.PaidModelTarget;
+    readonly title?: string;
+  }) => spendReactor.gatePaidSubagent(input);
 
   const driverForInstance = (
     providers: ReadonlyArray<ServerProvider>,
@@ -3551,7 +3556,7 @@ const make = Effect.gen(function* () {
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
         if (
-          PaidSubagents.isPaidSubagentTarget({
+          SpendReactor.isPaidSubagentTarget({
             driver: input.target.driverKind ?? "",
             model: input.target.model ?? "",
           })
@@ -3613,16 +3618,14 @@ const make = Effect.gen(function* () {
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
       if (!isRetryOfAcceptedDelegation) {
-        yield* paidSubagents
-          .gate({
-            callerThreadId: scope.thread.threadId,
-            target: {
-              driver: driverForInstance(providers, target.modelSelection.instanceId),
-              model: target.modelSelection.model,
-            },
-            ...(title === undefined ? {} : { title }),
-          })
-          .pipe(Effect.mapError((message) => failure("invalid_request", message)));
+        yield* gatePaidSubagent({
+          callerThreadId: scope.thread.threadId,
+          target: {
+            driver: driverForInstance(providers, target.modelSelection.instanceId),
+            model: target.modelSelection.model,
+          },
+          ...(title === undefined ? {} : { title }),
+        }).pipe(Effect.mapError((message) => failure("invalid_request", message)));
       }
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
@@ -4074,16 +4077,14 @@ const make = Effect.gen(function* () {
                 skipAgentModeRefusal: isRetryOfAcceptedCreation,
               });
               if (!isRetryOfAcceptedCreation) {
-                yield* paidSubagents
-                  .gate({
-                    callerThreadId: scope.thread.threadId,
-                    target: {
-                      driver: driverForInstance(providers, target.modelSelection.instanceId),
-                      model: target.modelSelection.model,
-                    },
-                    ...(request.title === undefined ? {} : { title: request.title }),
-                  })
-                  .pipe(Effect.mapError((message) => failure("invalid_request", message)));
+                yield* gatePaidSubagent({
+                  callerThreadId: scope.thread.threadId,
+                  target: {
+                    driver: driverForInstance(providers, target.modelSelection.instanceId),
+                    model: target.modelSelection.model,
+                  },
+                  ...(request.title === undefined ? {} : { title: request.title }),
+                }).pipe(Effect.mapError((message) => failure("invalid_request", message)));
               }
               const runtimeMode = yield* resolveRuntimeMode(
                 parent.thread.runtimeMode,
@@ -4611,16 +4612,14 @@ const make = Effect.gen(function* () {
         !(yield* threadManagement.hasReceipt(sendCommandId))
       ) {
         const providers = yield* loadProviders;
-        yield* paidSubagents
-          .gate({
-            callerThreadId: parent.thread.id,
-            target: {
-              driver: driverForInstance(providers, target.thread.modelSelection.instanceId),
-              model: target.thread.modelSelection.model,
-            },
-            title: target.thread.title,
-          })
-          .pipe(Effect.mapError((message) => failure("invalid_request", message)));
+        yield* gatePaidSubagent({
+          callerThreadId: parent.thread.id,
+          target: {
+            driver: driverForInstance(providers, target.thread.modelSelection.instanceId),
+            model: target.thread.modelSelection.model,
+          },
+          title: target.thread.title,
+        }).pipe(Effect.mapError((message) => failure("invalid_request", message)));
       }
       const messageId = stableOperationMessageId({
         scope,
@@ -4942,5 +4941,5 @@ export const layer: Layer.Layer<
   | SecretRequests.SecretRequests
   | ServerSettings.ServerSettingsService
   | RemoteDelegation.RemoteDelegation
-  | PaidSubagents.PaidSubagents
+  | SpendReactor.SpendReactor
 > = Layer.effect(OrchestratorMcpService, make);

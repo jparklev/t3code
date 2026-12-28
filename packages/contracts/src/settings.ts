@@ -27,6 +27,7 @@ import {
   TrimmedString,
 } from "./baseSchemas.ts";
 import { canonicalJsonDigest } from "./canonicalDigest.ts";
+import { SpendApprovalMode } from "./spend.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 import { UsageModelFilter } from "./usage.ts";
 import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
@@ -1576,10 +1577,18 @@ export const ServerSettings = Schema.Struct({
   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
   ),
-  /** Standing per-thread budget (USD) auto-approved for paid sub-agents; null always asks. */
-  paidSubagentAutoApproveUsd: Schema.NullOr(
-    Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(50)),
-  ).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  /** Monthly account-wide allowance (USD) across Tempo, OpenRouter, and Mercator. */
+  monthlySpendAllowanceUsd: Schema.Number.check(
+    Schema.isFinite(),
+    Schema.isGreaterThanOrEqualTo(0),
+    Schema.isLessThanOrEqualTo(10_000),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed(20))),
+  /** When agents may use paid tools: included-first, Boost-only, or ask every time. */
+  spendApprovalMode: SpendApprovalMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("included_first")),
+  ),
+  /** Global emergency switch that blocks new paid work and stops active paid runs. */
+  spendingPaused: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Holds an OS sleep inhibitor while any run is active; closing a laptop lid still sleeps it. */
   keepAwakeWhileAgentsWork: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** New T3 Connect device keys wait for approval from someone already trusted here. */
@@ -2398,15 +2407,15 @@ export const ServerSettingsPatch = Schema.Struct({
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
   autoUpdateProviders: Schema.optionalKey(Schema.Boolean),
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
-  paidSubagentAutoApproveUsd: Schema.optionalKey(
-    Schema.NullOr(
-      Schema.Number.check(
-        Schema.isFinite(),
-        Schema.isGreaterThan(0),
-        Schema.isLessThanOrEqualTo(50),
-      ),
+  monthlySpendAllowanceUsd: Schema.optionalKey(
+    Schema.Number.check(
+      Schema.isFinite(),
+      Schema.isGreaterThanOrEqualTo(0),
+      Schema.isLessThanOrEqualTo(10_000),
     ),
   ),
+  spendApprovalMode: Schema.optionalKey(SpendApprovalMode),
+  spendingPaused: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   requireConnectDeviceApproval: Schema.optionalKey(Schema.Boolean),
   enableAgentBrowserAccess: Schema.optionalKey(Schema.Boolean),

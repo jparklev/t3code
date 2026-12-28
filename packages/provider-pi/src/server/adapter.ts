@@ -132,12 +132,6 @@ const PI_UNSOLICITED_ACTIVITY_ERROR =
   "Pi started agent work outside an active T3 turn. The session was stopped to prevent invisible tool execution.";
 const SETTLE_PROBE_MAX_ATTEMPTS = 3;
 import { PiProviderCapabilities } from "./capabilities.ts";
-import {
-  extractPiTempoConfig,
-  openPiTempoBridge,
-  stripPiTempoEnv,
-  type PiTempoConfig,
-} from "./tempoBridge.ts";
 /** pi-subagents batches an idle parent's completion wake for up to 1 s by default. */
 const PI_ASYNC_COMPLETION_WAKE_GRACE = Duration.seconds(5);
 
@@ -147,7 +141,6 @@ export interface PiAdapterOptions {
   readonly instanceId: ProviderInstanceId;
   readonly settings: PiSettings;
   readonly environment: NodeJS.ProcessEnv;
-  readonly tempoConfig?: PiTempoConfig;
   readonly continuationRequests?: {
     readonly offer: (
       request: ProviderContinuationRequests.ProviderContinuationRequest,
@@ -474,31 +467,26 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
-      const tempoBridge =
-        options.tempoConfig === undefined
-          ? undefined
-          : yield* Effect.acquireRelease(
-              openPiTempoBridge(options.tempoConfig).pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterOpenSessionError({
-                      driver: PI_PROVIDER,
-                      providerSessionId: input.providerSessionId,
-                      cause,
-                    }),
-                ),
-              ),
-              (bridge) =>
-                bridge
-                  .settle()
-                  .pipe(Effect.ignore, Effect.andThen(Effect.sync(() => bridge.close()))),
-            );
+      let getActiveProviderTurnId: () => OrchestrationV2ProviderTurn["id"] | undefined = () =>
+        undefined;
+      const shouldUseWalletGateway =
+        !options.environment.T3_PI_OPENROUTER_URL?.trim() && host.inferenceEndpoint !== undefined;
+      const walletEndpoint =
+        shouldUseWalletGateway && host.inferenceEndpoint !== undefined
+          ? yield* Effect.acquireRelease(
+              host.inferenceEndpoint({
+                threadId: input.threadId,
+                getProviderTurnId: () => getActiveProviderTurnId(),
+              }),
+              (endpoint) => (endpoint ? endpoint.revoke : Effect.void),
+            )
+          : undefined;
       const backgroundCompactionEnabled =
-        tempoBridge !== undefined
+        walletEndpoint !== undefined
           ? Effect.succeed(false)
           : (input.backgroundCompaction ?? Effect.succeed(false));
       const promptSuggestionsEnabled =
-        tempoBridge !== undefined
+        walletEndpoint !== undefined
           ? Effect.succeed(false)
           : (input.promptSuggestions ?? Effect.succeed(false));
       const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
@@ -557,7 +545,12 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               ...options.environment,
               ...ProviderAdapter.runtimePolicyEnvironment(input.runtimePolicy),
               T3CODE_THREAD_ID: input.threadId,
-              ...tempoBridge?.environment,
+              ...(walletEndpoint === undefined
+                ? {}
+                : {
+                    T3_PI_OPENROUTER_URL: walletEndpoint.baseUrl,
+                    OPENROUTER_API_KEY: walletEndpoint.token,
+                  }),
             },
             mcpSession,
             extensionPath,
@@ -694,6 +687,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       // Pi can settle immediately after dialog response; serialize so terminal cannot overtake request resolution.
       const sessionEventPermit = yield* Semaphore.make(1);
       let threadState: PiThreadState | null = null;
+      getActiveProviderTurnId = () => threadState?.activeTurn?.providerTurn.id;
       let registrationAttempted = initialSessionPath !== undefined;
       let registrationInProgress = false;
       let lastNativeThreadId: string | null = initialSessionPath ?? null;
@@ -2397,18 +2391,6 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             ? turn.stopTreeRefs
             : yield* captureTurnTreeRefs(stopRequested ? 2_000 : PI_REQUEST_TIMEOUT_MS);
         const tokenUsage = readUsage ? yield* readTokenUsage(turn, completedAt) : undefined;
-        const tempoReceipt =
-          tempoBridge === undefined
-            ? undefined
-            : yield* tempoBridge
-                .settle()
-                .pipe(
-                  Effect.catch((cause) =>
-                    Effect.logWarning("pi tempo settle failed", { cause }).pipe(
-                      Effect.as(undefined),
-                    ),
-                  ),
-                );
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
         const status = interrupted ? "interrupted" : failure !== null ? "failed" : "completed";
         yield* emit({
@@ -2427,7 +2409,6 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             completedAt,
             ...(tokenUsage === undefined ? {} : { tokenUsage }),
             turnTokenUsage: turnTokenUsage(turn, status),
-            ...(tempoReceipt === undefined ? {} : { paymentReceipts: [tempoReceipt] }),
             ...(turn.reportedModel === undefined ? {} : { model: turn.reportedModel }),
           },
         });
@@ -5883,12 +5864,15 @@ export const PiAdapterDriver: ProviderAdapterDriver<PiSettings, PiAdapterDriverE
         input.environment,
         hostEnvironment,
       );
-      const tempoConfig = extractPiTempoConfig(mergedEnvironment);
+      const cleanEnvironment: NodeJS.ProcessEnv = { ...mergedEnvironment };
+      delete cleanEnvironment.T3_TEMPO_URL;
+      delete cleanEnvironment.T3_TEMPO_PAYER_KEY;
+      delete cleanEnvironment.T3_TEMPO_MAX_DEPOSIT;
+      delete cleanEnvironment.T3_TEMPO_RPC_URL;
       return yield* makePiAdapter({
         instanceId: input.instanceId,
         settings: { ...input.config, enabled: input.enabled },
-        environment: stripPiTempoEnv(mergedEnvironment),
-        ...(tempoConfig === undefined ? {} : { tempoConfig }),
+        environment: cleanEnvironment,
         continuationRequests,
       });
     },

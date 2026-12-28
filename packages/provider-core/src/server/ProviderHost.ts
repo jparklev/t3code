@@ -33,6 +33,12 @@ export interface ProviderCredentials {
   readonly remove: Effect.Effect<void, ProviderCredentialError>;
 }
 
+export interface ProviderInferenceEndpoint {
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly revoke: Effect.Effect<void>;
+}
+
 export class ProviderHost extends Context.Service<
   ProviderHost,
   {
@@ -78,5 +84,12 @@ export class ProviderHost extends Context.Service<
     ) => Effect.Effect<void, ServerSettingsError>;
     /** A driver declares its minimum version in the policy and asks here, not in a constant. */
     readonly compatibility: ProviderCompatibilityLookup;
+    /** Whether the server-owned inference gateway currently has a connected wallet or API key. */
+    readonly hasInferenceFunding?: () => Effect.Effect<boolean>;
+    /** Issues a thread-scoped credential for T3's server-owned /inference/v1 wallet gateway. */
+    readonly inferenceEndpoint?: (input: {
+      readonly threadId: ThreadId;
+      readonly getProviderTurnId?: () => string | undefined;
+    }) => Effect.Effect<ProviderInferenceEndpoint | undefined>;
   }
 >()("@t3tools/provider-core/server/ProviderHost") {}

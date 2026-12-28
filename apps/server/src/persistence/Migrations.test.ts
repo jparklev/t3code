@@ -282,6 +282,60 @@ describe("runMigrations", () => {
       assert.deepStrictEqual(JSON.parse(event!.payload_json), JSON.parse(row!.payload_json));
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it.effect("upgrades legacy 187 spend_ledger tables to the monthly-allowance schema", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 186 });
+      yield* sql.unsafe(`
+        CREATE TABLE spend_ledger (
+          id TEXT PRIMARY KEY,
+          root_thread_id TEXT NOT NULL,
+          thread_id TEXT NOT NULL,
+          provider_turn_id TEXT,
+          kind TEXT NOT NULL,
+          source TEXT NOT NULL,
+          label TEXT NOT NULL,
+          granted_micro INTEGER NOT NULL DEFAULT 0,
+          held_micro INTEGER NOT NULL DEFAULT 0,
+          spent_micro INTEGER NOT NULL DEFAULT 0,
+          confirmed INTEGER NOT NULL DEFAULT 1,
+          external_id TEXT,
+          url TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+      `);
+      yield* sql`
+        INSERT INTO spend_ledger (
+          id, root_thread_id, thread_id, kind, source, label,
+          granted_micro, held_micro, spent_micro, confirmed, created_at, updated_at
+        ) VALUES (
+          'legacy-charge', 'thread-1', 'thread-1', 'charge', 'mercator', 'Exa search',
+          0, 0, 5000, 1, '2026-12-28T17:00:00.000Z', '2026-12-28T17:00:00.000Z'
+        )
+      `;
+      yield* sql`
+        INSERT INTO effect_sql_migrations (migration_id, name) VALUES (187, 'SpendLedger')
+      `;
+
+      yield* runMigrations();
+
+      const cols = (yield* sql<{ readonly name: string }>`PRAGMA table_info(spend_ledger)`).map(
+        (c) => c.name,
+      );
+      assert.includeMembers(cols, ["reason", "accounting_month", "input_tokens", "output_tokens"]);
+      assert.notInclude(cols, "kind");
+      const rows = yield* sql<{
+        readonly id: string;
+        readonly accounting_month: string;
+        readonly spent_micro: number;
+      }>`SELECT id, accounting_month, spent_micro FROM spend_ledger`;
+      assert.deepStrictEqual(rows, [
+        { id: "legacy-charge", accounting_month: "2026-12", spent_micro: 5000 },
+      ]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });
 
 // The npm launcher reads the highest migration id from these file names.

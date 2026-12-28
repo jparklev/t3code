@@ -56,6 +56,7 @@ import {
   useUsageLimitBlocks,
 } from "./UsageLimits.tsx";
 import { UsageAccessCard } from "./UsageAccessCard.tsx";
+import { UsageWalletRow } from "../thread/ThreadSpendBar.tsx";
 import { buildChartDays, type UsageChartMetric } from "./usageChartData.ts";
 import { UsageDailyChart } from "./UsageDailyChart.tsx";
 import { useProviderColors, useUsageMixColors } from "./usageColors.ts";
@@ -353,6 +354,13 @@ export function UsageScreen() {
     add("access", <UsageAccessCard prompts={accessPrompts} />, JSON.stringify(accessPrompts));
   } else if (showingLimits) {
     for (const block of limitBlocks) blocks.push(block);
+    for (const environment of selectedEnvironments) {
+      add(
+        `wallet:${environment.environmentId}`,
+        <UsageWalletRow environmentId={environment.environmentId} />,
+        `wallet:${environment.environmentId}`,
+      );
+    }
   } else if (window !== null) {
     add(
       "window",

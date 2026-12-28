@@ -132,6 +132,11 @@ import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
+import { ModelToolkit } from "./toolkits/model/tools.ts";
+import * as ModelHandlers from "./toolkits/model/handlers.ts";
+import { resolveBudgetOwner } from "../spend/budgetOwner.ts";
+import * as SpendLedger from "../spend/SpendLedger.ts";
+import * as TempoWallet from "../spend/TempoWallet.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -344,16 +349,21 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       agentFeedback: settings.agentFeedback.mode,
       workflows: settings.workflowsEnabled,
       threadGroups: settings.threadGroupsEnabled,
+      paidAllowanceEnabled:
+        settings.spendingPaused !== true && settings.monthlySpendAllowanceUsd > 0,
     })),
     Effect.orElseSucceed(() => ({
       agentFeedback: "off" as const,
       workflows: false,
       threadGroups: false,
+      paidAllowanceEnabled: true,
     })),
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+  const spendLedgerOpt = yield* Effect.serviceOption(SpendLedger.SpendLedger);
+  const tempoWalletOpt = yield* Effect.serviceOption(TempoWallet.TempoWallet);
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -473,13 +483,31 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     );
     if (asked === undefined) return invalidModeLimit;
     const limited = McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling);
-    const { agentFeedback, workflows, threadGroups } = yield* settingsFlags;
+    const { agentFeedback, workflows, threadGroups, paidAllowanceEnabled } = yield* settingsFlags;
     if (limited.client?.linked === true && linksDisabled !== undefined) {
       return linkedEnvironmentsOff;
     }
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
+    const paidModels =
+      limited.thread !== undefined && paidAllowanceEnabled
+        ? yield* Effect.gen(function* () {
+            if (Option.isNone(tempoWalletOpt)) return false;
+            const [hasTempo, openRouterKey] = yield* Effect.all([
+              tempoWalletOpt.value.isConnected().pipe(Effect.orElseSucceed(() => false)),
+              tempoWalletOpt.value
+                .getOpenRouterApiKey()
+                .pipe(Effect.orElseSucceed(() => undefined)),
+            ]);
+            if (!hasTempo && !openRouterKey) return false;
+            if (Option.isNone(spendLedgerOpt)) return true;
+            const rootThreadId = Option.isSome(projections)
+              ? yield* resolveBudgetOwner(projections.value, limited.thread!.threadId)
+              : limited.thread!.threadId;
+            return !(yield* spendLedgerOpt.value.isThreadIncludedOnly(rootThreadId));
+          }).pipe(Effect.orElseSucceed(() => false))
+        : false;
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -491,6 +519,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       agentFeedback,
       workflows,
       threadGroups,
+      paidModels,
       origin,
       ...(forge === undefined ? {} : { forge }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
@@ -1666,6 +1695,8 @@ const layerWorkflowToolkit = servedToolkitRegistration(WorkflowToolkit, Workflow
 
 export const layerMessageToolkit = servedToolkitRegistration(MessageToolkit, MessageHandlers.layer);
 
+const layerModelToolkit = servedToolkitRegistration(ModelToolkit, ModelHandlers.layer);
+
 const layerWorktreeToolkitRegistration = servedToolkitRegistration(
   WorktreeToolkit,
   WorktreeHandlers.layer,
@@ -1788,6 +1819,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
+  layerModelToolkit,
 );
 
 const enabledWhenFallbackClient = {

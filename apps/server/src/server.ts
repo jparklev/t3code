@@ -135,7 +135,11 @@ import * as McpServerIcons from "./mcp/McpServerIcons.ts";
 import * as McpSignInNotices from "./mcp/McpSignInNotices.ts";
 import * as SpendApprovalCard from "./mcp/SpendApprovalCard.ts";
 import * as PaidToolApproval from "./mcp/PaidToolApproval.ts";
-import * as PaidSubagents from "./mcp/PaidSubagents.ts";
+import * as InferenceGatewayHttp from "./spend/InferenceGatewayHttp.ts";
+import * as SpendLedger from "./spend/SpendLedger.ts";
+import * as SpendReactor from "./spend/SpendReactor.ts";
+import * as TempoChannel from "./spend/TempoChannel.ts";
+import * as TempoWallet from "./spend/TempoWallet.ts";
 import * as McpGatewayHttp from "./mcp/McpGatewayHttp.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as DeviceService from "./device/DeviceService.ts";
@@ -805,6 +809,24 @@ const layerServerRestart = Layer.effect(
   }),
 );
 
+const layerSpendLedger = SpendLedger.layer.pipe(
+  Layer.provide(layerServerSettings),
+  Layer.provide(layerPersistence),
+);
+
+const layerTempoWallet = TempoWallet.layer.pipe(
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(layerServerSettings),
+  Layer.provide(layerSpendLedger),
+);
+
+const layerTempoChannel = TempoChannel.layer.pipe(
+  Layer.provide(layerSpendLedger),
+  Layer.provide(layerTempoWallet),
+);
+
+const layerSpendServices = Layer.mergeAll(layerSpendLedger, layerTempoWallet, layerTempoChannel);
+
 const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   AgentAwarenessRelay.layer,
   ProviderHostPathWatcher.layer.pipe(Layer.provide(layerDesktopTelemetryReceiver)),
@@ -924,9 +946,9 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       Layer.provide(layerNativeTelemetry),
     ),
   ),
-  // One gate for the server, below hydration so the Claude adapter sees it: layers memoize by
-  // reference, so the runtime layer shares it.
-  Layer.provideMerge(ProviderInstallationGate.layer),
+  // Below hydration so all routes, MCP tools, and providers share one SpendLedger + TempoWallet.
+  // Grouped with ProviderInstallationGate so `.pipe` stays within its 20-step overload limit.
+  Layer.provideMerge(Layer.merge(layerSpendServices, ProviderInstallationGate.layer)),
   // Provider hydration builds the Claude runner, which reports agents to the same scanner the
   // terminal and preview layers share.
   Layer.provideMerge(layerPortScanner),
@@ -1042,7 +1064,7 @@ const layerSpendApprovalCard = SpendApprovalCard.layer.pipe(
   ),
 );
 
-const layerPaidSubagents = PaidSubagents.layer.pipe(
+const layerSpendReactor = SpendReactor.layer.pipe(
   Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, layerSpendApprovalCard)),
   Layer.provide(layerServerSettings),
 );
@@ -1078,6 +1100,7 @@ const layerMakeRoutes = Layer.mergeAll(
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
   ),
+  InferenceGatewayHttp.layerRoutes.pipe(Layer.provide(ProjectionStoreV2.layer)),
   McpGatewayHttp.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -1097,11 +1120,11 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
     Layer.provide(ProjectionStoreV2.layer),
-    Layer.provide(layerPaidSubagents),
+    Layer.provide(layerSpendReactor),
   ),
   Layer.effectDiscard(
-    PaidSubagents.PaidSubagents.pipe(Effect.flatMap((service) => service.start())),
-  ).pipe(Layer.provide(layerPaidSubagents)),
+    SpendReactor.SpendReactor.pipe(Effect.flatMap((service) => service.start())),
+  ).pipe(Layer.provide(layerSpendReactor)),
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
@@ -1167,6 +1190,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
   ),
   Layer.provide(layerServerSettings),
+  Layer.provide(layerSpendReactor),
   Layer.provide(PreviewAutomationBroker.layer),
   Layer.provide(
     ServerSelfUpdate.layer.pipe(
@@ -1549,6 +1573,7 @@ export const layerApplication = Layer.unwrap(
       Layer.provideMerge(AgentMcpServers.layer.pipe(Layer.provide(layerServerSettings))),
       Layer.provideMerge(McpServerIcons.layer),
       Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
+      Layer.provideMerge(InferenceGatewayHttp.layerGateway.pipe(Layer.provide(layerTempoWallet))),
       Layer.provide(layerActivation),
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(

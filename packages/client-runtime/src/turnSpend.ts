@@ -1,69 +1,386 @@
-import type {
-  OrchestrationV2PaymentReceipt,
-  OrchestrationV2ProviderTurn,
-} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProviderTurn } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
+import type {
+  SpendCharge,
+  SpendSnapshot,
+  SpendSource,
+  SpendThreadBudget,
+  SpendWalletBalance,
+} from "@t3tools/contracts/spend";
 import { formatCostUsd } from "@t3tools/shared/usageFormat";
 import { msg } from "gt-i18n";
 
-export interface TurnSpendCost {
+const TEMPO_KEY_EXPIRY_WARN_MS = 5 * 24 * 60 * 60 * 1000;
+
+export const SPEND_ALLOWANCE_PRESETS = [10, 20, 50, 100] as const;
+
+export const SPEND_APPROVAL_MODES = ["included_first", "boost_only", "ask"] as const;
+
+const wholeDollarFormatters = new Map<string, Intl.NumberFormat>();
+const tokenAmountFormatters = new Map<string, Intl.NumberFormat>();
+
+function wholeDollarFormatter(locale: string): Intl.NumberFormat {
+  let formatter = wholeDollarFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 0,
+    });
+    wholeDollarFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
+
+function tokenAmountFormatter(locale: string): Intl.NumberFormat {
+  let formatter = tokenAmountFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    tokenAmountFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
+
+/** Locale-aware compact USD display for allowance headers and presets ($0, $20, $1.42, $0.0015). */
+export function formatShortUsd(usd: number, locale?: string): string {
+  const resolvedLocale = locale === undefined || locale === "en" ? "en-US" : locale;
+  if (usd === 0 || (usd >= 1 && Number.isInteger(usd))) {
+    return wholeDollarFormatter(resolvedLocale).format(usd);
+  }
+  return formatCostUsd(usd, locale);
+}
+
+/** Formats wallet balances without duplicating currency symbols (e.g. `$16.92` vs `12.50 OUSD`). */
+export function formatBalanceAmount(availableUsd: number, unit?: string, locale?: string): string {
+  const trimmedUnit = unit?.trim();
+  if (!trimmedUnit || trimmedUnit.toUpperCase() === "USD") {
+    return formatCostUsd(availableUsd, locale);
+  }
+  const resolvedLocale = locale === undefined || locale === "en" ? "en-US" : locale;
+  return `${tokenAmountFormatter(resolvedLocale).format(availableUsd)} ${trimmedUnit}`;
+}
+
+/** Shared Boost availability check across Web, Mobile, and Nitro. */
+export function canUseBoost(snapshot: SpendSnapshot | null | undefined): boolean {
+  if (!snapshot) return false;
+  if (snapshot.paused || snapshot.monthlyAllowanceUsd <= 0) return false;
+  if (snapshot.currentThreadIncludedOnly === true) return false;
+  return snapshot.tempoWalletConnected || snapshot.balances.length > 0;
+}
+
+/** Shared visibility predicate for mobile/Nitro thread spend bars (never hides connection errors). */
+export function shouldShowThreadSpendBar(
+  snapshot: SpendSnapshot | null | undefined,
+  options: { readonly boostArmed: boolean; readonly expiresSoon: boolean },
+): boolean {
+  if (!snapshot) return false;
+  return Boolean(
+    snapshot.paused ||
+    snapshot.pendingTempoConnect ||
+    snapshot.lastConnectError ||
+    (snapshot.unsettledChannelCount ?? 0) > 0 ||
+    options.expiresSoon ||
+    options.boostArmed ||
+    snapshot.currentThreadIncludedOnly === true ||
+    snapshot.tempoWalletConnected ||
+    snapshot.balances.length > 0,
+  );
+}
+
+function selectActiveThreadBudget(
+  snapshot: SpendSnapshot | null | undefined,
+  threadId?: ThreadId,
+): SpendThreadBudget | undefined {
+  if (!snapshot) return undefined;
+  return (
+    snapshot.currentThreadBudget ??
+    (threadId ? snapshot.budgets.find((budget) => budget.rootThreadId === threadId) : undefined)
+  );
+}
+
+/**
+ * Selects up to `limit` thread budgets for display, always pinning the active thread's budget first
+ * so it is never pushed out of view by unrelated recent threads.
+ */
+export function selectVisibleThreadBudgets(
+  snapshot: SpendSnapshot | null | undefined,
+  threadId?: ThreadId,
+  limit = 6,
+): ReadonlyArray<SpendThreadBudget> {
+  if (!snapshot) return [];
+  const active = selectActiveThreadBudget(snapshot, threadId);
+  if (!active) return snapshot.budgets.slice(0, limit);
+  const rest = snapshot.budgets.filter((budget) => budget.rootThreadId !== active.rootThreadId);
+  return [active, ...rest].slice(0, limit);
+}
+
+export function isTempoKeyExpiringSoon(
+  balance: SpendWalletBalance | undefined,
+  nowMs: number,
+): boolean {
+  if (balance?.expiresAt === undefined) return false;
+  const expiresMs = Date.parse(balance.expiresAt);
+  return Number.isFinite(expiresMs) && expiresMs - nowMs < TEMPO_KEY_EXPIRY_WARN_MS;
+}
+
+export interface UnifiedTurnSpendItem {
+  readonly id: string;
+  readonly label: string;
+  readonly reason?: string;
+  readonly source: SpendSource | "provider";
   readonly usd: number;
-  readonly source: "billed" | "estimated";
+  readonly spentUsd: number;
+  readonly heldUsd: number;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly confirmed: boolean;
+  readonly estimated?: boolean;
+  readonly url?: string;
+  readonly extraTransactionUrls: ReadonlyArray<string>;
 }
 
-export interface TurnSpendSummary {
-  readonly cost: TurnSpendCost | null;
-  readonly receipts: ReadonlyArray<OrchestrationV2PaymentReceipt>;
-  readonly receiptsUsd: number;
+const MODEL_SLUG_PATTERN = /^(?:~?[a-z0-9._-]+\/)+[a-z0-9._:-]+$/i;
+const MODEL_BRAND_TOKENS: Readonly<Record<string, string>> = {
+  claude: "Claude",
+  deepseek: "DeepSeek",
+  gemini: "Gemini",
+  glm: "GLM",
+  gpt: "GPT",
+  grok: "Grok",
+  kimi: "Kimi",
+  llama: "Llama",
+  mistral: "Mistral",
+  o1: "O1",
+  o3: "O3",
+  o4: "O4",
+  qwen: "Qwen",
+  r1: "R1",
+};
+
+/**
+ * Formats raw provider/model slugs (e.g. `~deepseek/deepseek-flash-latest`) into readable titles
+ * (`DeepSeek Flash`) while leaving non-model tool labels (e.g. `exa · search`) untouched.
+ */
+export function formatChargeLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!MODEL_SLUG_PATTERN.test(trimmed)) {
+    return trimmed.replace(/^~/, "");
+  }
+  const withoutTilde = trimmed.replace(/^~/, "");
+  const modelPart = (withoutTilde.split("/").pop() ?? withoutTilde)
+    .replace(/:(?:free|nitro|floor|online|exacto|thinking)$/i, "")
+    .replace(/-latest$/i, "");
+  const formatted = modelPart
+    .split("-")
+    .filter((token) => token.length > 0)
+    .map((token) => {
+      const lower = token.toLowerCase();
+      const brand = MODEL_BRAND_TOKENS[lower];
+      if (brand) return brand;
+      if (/^v\d/i.test(token)) return token.toUpperCase();
+      return token.charAt(0).toUpperCase() + token.slice(1);
+    })
+    .join(" ");
+  return formatted || withoutTilde;
 }
 
-export function summarizeTurnSpend(
-  turns: ReadonlyArray<Pick<OrchestrationV2ProviderTurn, "turnTokenUsage" | "paymentReceipts">>,
-): TurnSpendSummary {
-  let totalUsd = 0;
-  let costedTurns = 0;
-  let allBilled = true;
-  let unpricedUsageTurn = false;
-  const receiptsByUrl = new Map<string, OrchestrationV2PaymentReceipt>();
+/**
+ * Formats a charge row's amount/status without flickering conservative pre-settlement holds
+ * (e.g. showing `Settling` instead of `$0.03 · Settling` while `spentUsd === 0 && heldUsd > 0`).
+ */
+export function formatChargeAmountLabel(
+  charge: Pick<SpendCharge, "spentUsd" | "heldUsd" | "confirmed" | "estimated">,
+  labels: { readonly settling: string; readonly estimated: string },
+  locale?: string,
+): string {
+  if (!charge.confirmed && charge.spentUsd <= 0 && charge.heldUsd > 0) {
+    return charge.estimated ? labels.estimated : labels.settling;
+  }
+  const amount = charge.spentUsd > 0 ? charge.spentUsd : charge.heldUsd;
+  if (charge.confirmed) {
+    return formatCostUsd(amount, locale);
+  }
+  return `${formatCostUsd(amount, locale)} · ${charge.estimated ? labels.estimated : labels.settling}`;
+}
+
+export function formatTurnSpendTotalLabel(
+  spend: Pick<UnifiedTurnSpend, "totalUsd" | "isSettling" | "isEstimated">,
+  settlingLabel: string,
+  locale?: string,
+): string {
+  if (spend.isSettling) return settlingLabel;
+  return `${spend.isEstimated ? "≈" : ""}${formatCostUsd(spend.totalUsd, locale)}`;
+}
+
+/**
+ * Formats a quiet, non-monetary label describing what paid service was used on a turn
+ * (e.g. "Used exa", "Used DeepSeek Flash", "Paid tools (2)"), keeping dollar figures inside the popover.
+ */
+export function formatQuietTurnSpendSubject(spend: UnifiedTurnSpend): {
+  readonly kind: "single" | "multi";
+  readonly name: string;
+  readonly count: number;
+} {
+  const names: Array<string> = [];
+  const seen = new Set<string>();
+  for (const item of spend.items) {
+    const raw = item.label.split("·")[0]?.trim() || item.source;
+    const short = formatChargeLabel(raw);
+    const key = short.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      names.push(short);
+    }
+  }
+  if (names.length === 1) {
+    return { kind: "single", name: names[0]!, count: 1 };
+  }
+  return { kind: "multi", name: names.join(", "), count: spend.items.length };
+}
+
+export interface UnifiedTurnSpend {
+  readonly totalUsd: number;
+  readonly isSettling: boolean;
+  readonly isEstimated: boolean;
+  readonly items: ReadonlyArray<UnifiedTurnSpendItem>;
+}
+
+/**
+ * Collapses model cost and payment receipts for a turn into ONE authoritative total and item list.
+ * Deduplicates per provider turn and receipt URL so mixed multi-turn bubbles (provider model cost +
+ * Mercator jobs + `t3_run_model` tool calls + legacy receipts) never double-count or drop costs.
+ */
+export function summarizeUnifiedTurnSpend(
+  turns: ReadonlyArray<
+    Pick<OrchestrationV2ProviderTurn, "id" | "model" | "turnTokenUsage" | "paymentReceipts">
+  >,
+  ledgerCharges?: ReadonlyArray<SpendCharge>,
+): UnifiedTurnSpend | null {
+  const turnIds = new Set(turns.map((turn) => turn.id));
+  const matchedLedger =
+    ledgerCharges && ledgerCharges.length > 0
+      ? ledgerCharges.filter(
+          (charge) => charge.providerTurnId !== null && turnIds.has(charge.providerTurnId as never),
+        )
+      : [];
+
+  const mainModelLedgerTurnIds = new Set<string>();
+  const ledgerReceiptUrls = new Set<string>();
+  const items: Array<UnifiedTurnSpendItem> = [];
+  let isSettling = false;
+  let isEstimated = false;
+
+  for (const charge of matchedLedger) {
+    if (
+      charge.providerTurnId !== null &&
+      charge.id.startsWith("model:") &&
+      !charge.id.startsWith("model:tool:")
+    ) {
+      mainModelLedgerTurnIds.add(charge.providerTurnId);
+    }
+    if (charge.url) ledgerReceiptUrls.add(charge.url);
+    const usd = charge.spentUsd > 0 ? charge.spentUsd : charge.heldUsd;
+    if (usd <= 0) continue;
+    if (charge.estimated) isEstimated = true;
+    else if (!charge.confirmed) isSettling = true;
+    items.push({
+      id: charge.id,
+      label: formatChargeLabel(charge.label),
+      ...(charge.reason ? { reason: charge.reason } : {}),
+      source: charge.source,
+      usd,
+      spentUsd: charge.spentUsd,
+      heldUsd: charge.heldUsd,
+      ...(charge.inputTokens !== undefined ? { inputTokens: charge.inputTokens } : {}),
+      ...(charge.outputTokens !== undefined ? { outputTokens: charge.outputTokens } : {}),
+      confirmed: charge.confirmed,
+      ...(charge.estimated ? { estimated: true } : {}),
+      ...(charge.url ? { url: charge.url } : {}),
+      extraTransactionUrls: [],
+    });
+  }
+
+  const seenLegacyUrls = new Set<string>();
+  let providerCostUsd = 0;
+  let providerCostEstimated = false;
+  const providerCostModels = new Set<string>();
 
   for (const turn of turns) {
+    const turnReceipts = turn.paymentReceipts ?? [];
+    const hasTempoReceipt = turnReceipts.some((r) => isTempoTransactionUrl(r.url));
+    const coveredByMainLedger = mainModelLedgerTurnIds.has(turn.id);
     const usage = turn.turnTokenUsage;
     const cost = usage?.cost;
-    const hasModelUsage =
-      usage !== undefined &&
-      usage.localCommand !== true &&
-      ((usage.inputTokens ?? 0) > 0 ||
-        (usage.outputTokens ?? 0) > 0 ||
-        usage.usageStatus === "partial");
-    if (cost !== undefined && Number.isFinite(cost.usd) && cost.usd > 0) {
-      totalUsd += cost.usd;
-      costedTurns += 1;
-      if (cost.source !== "billed" || usage?.usageStatus === "partial") {
-        allBilled = false;
+
+    if (
+      !coveredByMainLedger &&
+      !hasTempoReceipt &&
+      cost !== undefined &&
+      cost.source === "billed" &&
+      Number.isFinite(cost.usd) &&
+      cost.usd > 0
+    ) {
+      providerCostUsd += cost.usd;
+      if (usage?.usageStatus === "partial") {
+        providerCostEstimated = true;
       }
-    } else if (hasModelUsage) {
-      unpricedUsageTurn = true;
+      if (turn.model) providerCostModels.add(turn.model);
     }
-    if (turn.paymentReceipts) {
-      for (const receipt of turn.paymentReceipts) {
-        receiptsByUrl.set(receipt.url, receipt);
-      }
+
+    for (const receipt of turnReceipts) {
+      if (ledgerReceiptUrls.has(receipt.url) || seenLegacyUrls.has(receipt.url)) continue;
+      if (coveredByMainLedger && isTempoTransactionUrl(receipt.url)) continue;
+      seenLegacyUrls.add(receipt.url);
+      const tempo = isTempoTransactionUrl(receipt.url);
+      items.push({
+        id: receipt.url,
+        label:
+          receipt.services.length > 0
+            ? receipt.services.join(", ")
+            : tempo
+              ? (turn.model ? formatChargeLabel(turn.model) : undefined) ||
+                // oxlint-disable-next-line t3code/no-untranslated-copy -- product name
+                "Tempo"
+              : // oxlint-disable-next-line t3code/no-untranslated-copy -- product name
+                "Mercator",
+        source: tempo ? "tempo" : "mercator",
+        usd: receipt.usd,
+        spentUsd: receipt.usd,
+        heldUsd: 0,
+        confirmed: true,
+        url: receipt.url,
+        extraTransactionUrls: receipt.transactionUrls,
+      });
     }
   }
 
-  const receipts = [...receiptsByUrl.values()];
-  let receiptsUsd = 0;
-  for (const receipt of receipts) {
-    receiptsUsd += receipt.usd;
+  if (providerCostUsd > 0) {
+    if (providerCostEstimated) isEstimated = true;
+    items.unshift({
+      id: "model-cost",
+      label: [...providerCostModels].map(formatChargeLabel).join(", "),
+      source: "provider",
+      usd: providerCostUsd,
+      spentUsd: providerCostUsd,
+      heldUsd: 0,
+      confirmed: !providerCostEstimated,
+      ...(providerCostEstimated ? { estimated: true } : {}),
+      extraTransactionUrls: [],
+    });
   }
 
+  const totalUsd = items.reduce((sum, item) => sum + item.usd, 0);
+  if (totalUsd <= 0) return null;
   return {
-    cost:
-      costedTurns > 0 && !unpricedUsageTurn
-        ? { usd: totalUsd, source: allBilled ? "billed" : "estimated" }
-        : null,
-    receipts,
-    receiptsUsd,
+    totalUsd,
+    isSettling,
+    isEstimated,
+    items,
   };
 }
 
@@ -106,10 +423,6 @@ export function formatModelPricing(
   return `${formatRateUsd(pricing.input, locale)} / ${formatRateUsd(pricing.output, locale)}`;
 }
 
-export function formatTurnSpendCost(cost: TurnSpendCost, locale?: string): string {
-  return `${cost.source === "estimated" ? "≈" : ""}${formatCostUsd(cost.usd, locale)}`;
-}
-
 const TEMPO_TX_URL_PATTERN = /^https:\/\/explore(?:\.(?:testnet|moderato))?\.tempo\.xyz\/tx\//;
 
 export function isTempoTransactionUrl(url: string): boolean {
@@ -117,10 +430,18 @@ export function isTempoTransactionUrl(url: string): boolean {
 }
 
 export const turnSpendCopy = {
+  allowanceReachedNote: msg("Monthly allowance reached. Raise the cap or wait for reset."),
   billedLabel: msg("Billed by provider"),
-  estimatedLabel: msg("Estimated from list price"),
+  estimatedLabel: msg("Estimated spend"),
+  estimatedShortLabel: msg("Est."),
+  modeAskDesc: msg("Ask once per thread each month."),
+  modeBoostOnlyDesc: msg("Paid tools run only when you press Boost."),
+  modeIncludedFirstDesc: msg("Prefer included tools; pay when needed or Boosted."),
   pricingPerMillion: msg("USD per million tokens (input / output)"),
   receiptsLabel: msg("Payment receipts"),
+  settlingLabel: msg("Settling"),
+  unsettledChannelOne: msg("1 Tempo channel is still settling; retrying automatically."),
+  unsettledChannelsMany: msg("Some Tempo channels are still settling; retrying automatically."),
   viewReceipt: msg("View Mercator receipt"),
   viewTransaction: msg("View Tempo transaction"),
 } as const;

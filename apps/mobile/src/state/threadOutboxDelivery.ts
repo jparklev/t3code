@@ -1093,6 +1093,7 @@ export function createThreadOutboxDelivery(): {
         createdAt: queuedMessage.createdAt,
         dispatchMode: queuedMessage.dispatchMode ?? "start",
         ...(queuedMessage.freshContext ? { freshContext: true } : {}),
+        ...(queuedMessage.boost ? { boost: true } : {}),
         resendAfterSocketLoss: false,
       },
     });
@@ -1283,6 +1284,7 @@ export function createThreadOutboxDelivery(): {
           modelSelection: sendSettings.modelSelection,
           runtimeMode: sendSettings.runtimeMode,
           interactionMode: sendSettings.interactionMode,
+          ...(queuedMessage.boost ? { boost: true } : {}),
           workspaceMode: workspace.workspaceMode,
           branch: workspace.branch,
           worktreePath: workspace.worktreePath,

@@ -1,0 +1,260 @@
+import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
+import { render } from "../../../test/render";
+import { SpendWalletView } from "./SpendWallet";
+
+it("shows monthly allowance, pending hold, mode description, Included only switch, Disconnect confirmation, and triggers pause and preset changes", async () => {
+  const onUpdateSettings = vi.fn();
+  const onOpenThread = vi.fn();
+  const setThreadIncludedOnly = vi.fn(async () => {});
+  const disconnectTempo = vi.fn(async () => {});
+
+  await using screen = await render(
+    <SpendWalletView
+      threadId={ThreadId.make("thread-child")}
+      boostArmed={false}
+      onUpdateSettings={onUpdateSettings}
+      onOpenThread={onOpenThread}
+      spend={{
+        isSupported: true,
+        canOperate: true,
+        canManageWallet: true,
+        setThreadIncludedOnly,
+        connectTempo: async () => ({
+          verificationUrl: "https://id.tempo.xyz/device",
+          userCode: "ABCD-1234",
+        }),
+        cancelConnectTempo: async () => {},
+        disconnectTempo,
+        data: {
+          paused: false,
+          tempoWalletConnected: true,
+          monthlyAllowanceUsd: 20,
+          monthlyUsedUsd: 1.42,
+          monthlyHeldUsd: 0.25,
+          monthResetsAt: IsoDateTime.make("2027-01-01T00:00:00.000Z"),
+          approvalMode: "included_first",
+          currentThreadIncludedOnly: false,
+          unsettledChannelCount: 1,
+          lastConnectError: "Tempo key verification failed.",
+          currentThreadBudget: {
+            rootThreadId: ThreadId.make("thread-root"),
+            title: "DeepSeek research",
+            heldUsd: 0.25,
+            spentUsd: 0.42,
+            activePaidRuns: 1,
+            includedOnly: false,
+          },
+          balances: [
+            {
+              source: "tempo",
+              label: "Tempo (Moderato testnet)",
+              availableUsd: 12.5,
+              unit: "pathUSD",
+              dailyRemainingUsd: 19.5,
+              dailyLimitUsd: 20,
+              manageUrl: "https://wallet.tempo.xyz",
+            },
+            {
+              source: "openrouter",
+              label: "OpenRouter credits",
+              availableUsd: 4.25,
+              unit: "USD",
+            },
+          ],
+          budgets: [
+            {
+              rootThreadId: ThreadId.make("thread-root"),
+              title: "DeepSeek research",
+              heldUsd: 0.25,
+              spentUsd: 0.42,
+              activePaidRuns: 1,
+              includedOnly: false,
+            },
+          ],
+          charges: [
+            {
+              id: "model:turn-1",
+              rootThreadId: ThreadId.make("thread-root"),
+              threadId: ThreadId.make("thread-child"),
+              providerTurnId: "turn-1",
+              threadTitle: "DeepSeek research",
+              source: "tempo",
+              label: "deepseek/deepseek-chat-v3.1",
+              reason: "Parallel literature sweep requested by user",
+              heldUsd: 0,
+              spentUsd: 0.42,
+              inputTokens: 800,
+              outputTokens: 320,
+              confirmed: true,
+              url: "https://explore.testnet.tempo.xyz/tx/0xabc",
+              createdAt: IsoDateTime.make("2026-12-28T00:00:00.000Z"),
+              updatedAt: IsoDateTime.make("2026-12-28T00:00:00.000Z"),
+            },
+          ],
+        },
+      }}
+    />,
+  );
+
+  const trigger = screen.getByRole("button", { name: /^Wallet$/i });
+  await expect.element(trigger).toBeVisible();
+  await userEvent.click(trigger);
+
+  await expect.element(screen.getByText("$1.42 used of $20")).toBeVisible();
+  await expect.element(screen.getByText("$0.25 pending")).toBeVisible();
+  await expect
+    .element(screen.getByText("Prefer included tools; pay when needed or Boosted."))
+    .toBeVisible();
+  await expect.element(screen.getByText("Tempo (Moderato testnet)")).toBeVisible();
+  await expect.element(screen.getByText("12.50 pathUSD")).toBeVisible();
+  await expect.element(screen.getByText("OpenRouter credits")).toBeVisible();
+  await expect.element(screen.getByText(/still settling/i)).toBeVisible();
+  await expect.element(screen.getByText("Tempo key verification failed.")).toBeVisible();
+  await expect.element(screen.getByText("DeepSeek Chat V3.1")).toBeVisible();
+  await expect
+    .element(screen.getByText("Parallel literature sweep requested by user"))
+    .toBeVisible();
+
+  const includedSwitch = screen.getByRole("switch", { name: "Included tools only" });
+  await expect.element(includedSwitch).not.toBeChecked();
+  await userEvent.click(includedSwitch);
+  expect(setThreadIncludedOnly).toHaveBeenCalledWith(ThreadId.make("thread-child"), true);
+
+  await userEvent.click(screen.getByRole("button", { name: "$50" }));
+  expect(onUpdateSettings).toHaveBeenCalledWith({ monthlySpendAllowanceUsd: 50 });
+
+  await userEvent.click(screen.getByRole("button", { name: "Pause spending" }));
+  expect(onUpdateSettings).toHaveBeenCalledWith({ spendingPaused: true });
+
+  // Disconnect keeps the trigger disabled in place (no layout shift), focuses Cancel, and restores focus on Cancel
+  const disconnectTrigger = screen.getByRole("button", { name: "Disconnect" });
+  await userEvent.click(disconnectTrigger);
+  expect(disconnectTempo).not.toHaveBeenCalled();
+  await expect.element(screen.getByRole("button", { name: "Disconnect" }).first()).toBeDisabled();
+  await expect.element(screen.getByText("Disconnect Tempo wallet?")).toBeVisible();
+  await expect
+    .element(screen.getByText("Active paid runs will stop and settle any open Tempo channels."))
+    .toBeVisible();
+  const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+  await expect.element(cancelBtn).toHaveFocus();
+  await userEvent.click(cancelBtn);
+  await expect.element(screen.getByRole("button", { name: "Disconnect" })).toHaveFocus();
+
+  await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+  await userEvent.click(screen.getByRole("button", { name: "Disconnect" }).last());
+  expect(disconnectTempo).toHaveBeenCalledTimes(1);
+});
+
+it("shows Est. and Settling badges, Show all (4) toggle, allowance-reached note, and Disconnected Connect-first state", async () => {
+  await using screen = await render(
+    <SpendWalletView
+      threadId={ThreadId.make("thread-root")}
+      boostArmed={false}
+      onUpdateSettings={vi.fn()}
+      onOpenThread={vi.fn()}
+      spend={{
+        isSupported: true,
+        canOperate: true,
+        canManageWallet: true,
+        setThreadIncludedOnly: async () => {},
+        connectTempo: async () => ({
+          verificationUrl: "https://id.tempo.xyz/device",
+          userCode: "WXYZ-5678",
+        }),
+        cancelConnectTempo: async () => {},
+        disconnectTempo: async () => {},
+        data: {
+          paused: false,
+          tempoWalletConnected: false,
+          monthlyAllowanceUsd: 10,
+          monthlyUsedUsd: 10,
+          monthlyHeldUsd: 0,
+          monthResetsAt: IsoDateTime.make("2027-01-01T00:00:00.000Z"),
+          approvalMode: "included_first",
+          currentThreadIncludedOnly: false,
+          balances: [],
+          budgets: [],
+          charges: [
+            {
+              id: "c1",
+              rootThreadId: ThreadId.make("thread-root"),
+              threadId: ThreadId.make("thread-root"),
+              providerTurnId: "t1",
+              threadTitle: "Research",
+              source: "openrouter",
+              label: "deepseek/deepseek-chat-v3.1",
+              reason: "Interrupted before first byte",
+              heldUsd: 0,
+              spentUsd: 0.04,
+              confirmed: false,
+              estimated: true,
+              createdAt: IsoDateTime.make("2026-12-28T00:00:00.000Z"),
+              updatedAt: IsoDateTime.make("2026-12-28T00:00:00.000Z"),
+            },
+            {
+              id: "c2",
+              rootThreadId: ThreadId.make("thread-root"),
+              threadId: ThreadId.make("thread-root"),
+              providerTurnId: "t2",
+              threadTitle: "Research",
+              source: "tempo",
+              label: "~deepseek/deepseek-flash-latest",
+              heldUsd: 0.03,
+              spentUsd: 0,
+              confirmed: false,
+              createdAt: IsoDateTime.make("2026-12-28T00:01:00.000Z"),
+              updatedAt: IsoDateTime.make("2026-12-28T00:01:00.000Z"),
+            },
+            {
+              id: "c3",
+              rootThreadId: ThreadId.make("thread-root"),
+              threadId: ThreadId.make("thread-root"),
+              providerTurnId: "t3",
+              threadTitle: "Research",
+              source: "mercator",
+              label: "exa · search",
+              heldUsd: 0,
+              spentUsd: 0.01,
+              confirmed: true,
+              createdAt: IsoDateTime.make("2026-12-28T00:02:00.000Z"),
+              updatedAt: IsoDateTime.make("2026-12-28T00:02:00.000Z"),
+            },
+            {
+              id: "c4",
+              rootThreadId: ThreadId.make("thread-root"),
+              threadId: ThreadId.make("thread-root"),
+              providerTurnId: "t4",
+              threadTitle: "Research",
+              source: "mercator",
+              label: "firecrawl · scrape",
+              heldUsd: 0,
+              spentUsd: 0.03,
+              confirmed: true,
+              createdAt: IsoDateTime.make("2026-12-28T00:03:00.000Z"),
+              updatedAt: IsoDateTime.make("2026-12-28T00:03:00.000Z"),
+            },
+          ],
+        },
+      }}
+    />,
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: /^Wallet/i }));
+  await expect.element(screen.getByRole("button", { name: "Connect passkey" })).toBeVisible();
+  await expect
+    .element(screen.getByText("Monthly allowance reached. Raise the cap or wait for reset."))
+    .toBeVisible();
+  await expect.element(screen.getByText("$0.04 · Est.")).toBeVisible();
+  await expect.element(screen.getByText("DeepSeek Flash")).toBeVisible();
+  await expect.element(screen.getByText("Settling")).toBeVisible();
+
+  const showAll = screen.getByRole("button", { name: "Show all (4)" });
+  await expect.element(showAll).toBeVisible();
+  await userEvent.click(showAll);
+  await expect.element(screen.getByText("firecrawl · scrape")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Show fewer" })).toBeVisible();
+});

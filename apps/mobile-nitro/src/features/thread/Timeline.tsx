@@ -101,13 +101,16 @@ import {
   openQuoteAssistantMessageSheet,
 } from "./AssistantCitationSheet.tsx";
 import { resolveV2ItemSupport } from "@t3tools/client-runtime/state/item-support";
+import { useThreadSpendCharges } from "./ThreadSpendBar.tsx";
 import {
-  formatTurnSpendCost,
+  formatChargeAmountLabel,
+  formatQuietTurnSpendSubject,
+  formatTurnSpendTotalLabel,
   isTempoTransactionUrl,
-  summarizeTurnSpend,
+  summarizeUnifiedTurnSpend,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
-import { formatCostUsd } from "@t3tools/shared/usageFormat";
+import { formatTokens } from "@t3tools/shared/usageFormat";
 import { ForkButton } from "./ForkButton.tsx";
 import { showAlert } from "../../ui/uikit.ts";
 import { GuestBubbleTint, GuestMessageName } from "./guestMessageStyle.tsx";
@@ -1093,35 +1096,54 @@ const AssistantSpend = memo(function AssistantSpend(props: {
         ? resolveV2ItemSupport(scoped.projection, projectedItem.sourceItemId).providerTurns
         : null,
   );
+  const ledgerCharges = useThreadSpendCharges(sourceRef.environmentId, sourceRef.threadId);
   const spend = useMemo(
-    () => (providerTurns ? summarizeTurnSpend(providerTurns) : null),
-    [providerTurns],
+    () => (providerTurns ? summarizeUnifiedTurnSpend(providerTurns, ledgerCharges) : null),
+    [providerTurns, ledgerCharges],
   );
-  if (spend === null || (spend.cost === null && spend.receipts.length === 0)) return null;
+  if (spend === null) return null;
 
+  const formattedTotal = formatTurnSpendTotalLabel(spend, m(turnSpendCopy.settlingLabel));
+  const subject = formatQuietTurnSpendSubject(spend);
+  const quietLabel =
+    subject.kind === "single"
+      ? m(msg`Used ${{ name: subject.name }}`)
+      : m(msg`Paid tools (${{ count: subject.count }})`);
   const openReceiptDetails = () => {
-    const firstReceipt = spend.receipts[0];
-    if (!firstReceipt) return;
-    const summary = spend.receipts
-      .map((receipt) => {
-        const label = receipt.services.length > 0 ? receipt.services.join(", ") : "Mercator";
-        return `${label}: ${formatCostUsd(receipt.usd)}`;
+    const summary = spend.items
+      .map((item) => {
+        const tokensLine =
+          item.inputTokens !== undefined || item.outputTokens !== undefined
+            ? `\n  ${formatTokens(item.inputTokens ?? 0)} in · ${formatTokens(item.outputTokens ?? 0)} out`
+            : "";
+        const amountLabel = formatChargeAmountLabel(item, {
+          settling: m(turnSpendCopy.settlingLabel),
+          estimated: m(turnSpendCopy.estimatedShortLabel),
+        });
+        return `${item.label}: ${amountLabel}${item.reason ? `\n  ${item.reason}` : ""}${tokensLine}`;
       })
       .join("\n");
-    const urls: Array<string> = [firstReceipt.url];
-    const actions: Array<{ readonly title: string; readonly style?: "default" | "cancel" }> = [
-      {
-        title: m(
-          isTempoTransactionUrl(firstReceipt.url)
-            ? turnSpendCopy.viewTransaction
-            : turnSpendCopy.viewReceipt,
-        ),
-      },
-    ];
-    const firstTx = firstReceipt.transactionUrls[0];
-    if (firstTx) {
-      urls.push(firstTx);
-      actions.push({ title: m(turnSpendCopy.viewTransaction) });
+    const urls: Array<string> = [];
+    const actions: Array<{ readonly title: string; readonly style?: "default" | "cancel" }> = [];
+    const seenUrls = new Set<string>();
+    for (const item of spend.items) {
+      if (item.url && !seenUrls.has(item.url)) {
+        seenUrls.add(item.url);
+        urls.push(item.url);
+        actions.push({
+          title: `${m(
+            isTempoTransactionUrl(item.url)
+              ? turnSpendCopy.viewTransaction
+              : turnSpendCopy.viewReceipt,
+          )} (${item.label})`,
+        });
+      }
+      for (const txUrl of item.extraTransactionUrls) {
+        if (seenUrls.has(txUrl)) continue;
+        seenUrls.add(txUrl);
+        urls.push(txUrl);
+        actions.push({ title: `${m(turnSpendCopy.viewTransaction)} (${item.label})` });
+      }
     }
     actions.push({ title: m(msg("Close")), style: "cancel" });
     void showAlert(m(turnSpendCopy.receiptsLabel), summary, actions).then((index) => {
@@ -1130,28 +1152,17 @@ const AssistantSpend = memo(function AssistantSpend(props: {
     });
   };
 
-  const formattedReceiptsTotal = formatCostUsd(spend.receiptsUsd);
-
   return (
-    <>
-      {spend.cost !== null ? (
-        <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
-          {formatTurnSpendCost(spend.cost)}
-        </Text>
-      ) : null}
-      {spend.receipts.length > 0 ? (
-        <Pressable
-          onPress={openReceiptDetails}
-          accessibilityTitle={`${m(turnSpendCopy.receiptsLabel)}, ${formattedReceiptsTotal}`}
-          layout={RECEIPT_BUTTON_LAYOUT}
-        >
-          <Icon name="doc.text" size={12} color={theme.iconSubtle} />
-          <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
-            {formattedReceiptsTotal}
-          </Text>
-        </Pressable>
-      ) : null}
-    </>
+    <Pressable
+      onPress={openReceiptDetails}
+      accessibilityTitle={`${quietLabel}, ${formattedTotal}`}
+      layout={RECEIPT_BUTTON_LAYOUT}
+    >
+      <Icon name="doc.text" size={12} color={theme.iconSubtle} />
+      <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
+        {quietLabel}
+      </Text>
+    </Pressable>
   );
 });
 

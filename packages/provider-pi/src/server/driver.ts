@@ -22,7 +22,6 @@ import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { PiMaintenanceResolver } from "./maintenance.ts";
 import type { PiAdapterDriverEnv } from "./adapter.ts";
 import { makePiAuthFlow, OPENROUTER_API_KEY_VAR } from "./auth.ts";
-import { extractPiTempoConfig, stripPiTempoEnv } from "./tempoBridge.ts";
 import { PiProviderCapabilities } from "./capabilities.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
@@ -119,11 +118,18 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
     // Pi runs extensions' session_start in its cwd; the server's cwd is $HOME on packaged desktop.
     const probeCwd = pathService.join(host.paths.providerStatusCacheDir, "pi-status-probe");
     const rawProcessEnv = yield* mergeProviderInstanceEnvironment(environment);
-    const hasTempoConfig = extractPiTempoConfig(rawProcessEnv) !== undefined;
-    const processEnv = stripPiTempoEnv(rawProcessEnv);
+    const processEnv: NodeJS.ProcessEnv = { ...rawProcessEnv };
+    delete processEnv.T3_TEMPO_URL;
+    delete processEnv.T3_TEMPO_PAYER_KEY;
+    delete processEnv.T3_TEMPO_MAX_DEPOSIT;
+    delete processEnv.T3_TEMPO_RPC_URL;
+    const walletFunded =
+      host.hasInferenceFunding !== undefined
+        ? yield* host.hasInferenceFunding().pipe(Effect.orElseSucceed(() => false))
+        : false;
     const statusProbeEnv =
-      hasTempoConfig && !processEnv[OPENROUTER_API_KEY_VAR]?.trim()
-        ? { ...processEnv, [OPENROUTER_API_KEY_VAR]: "tempo-bridge-probe" }
+      walletFunded && !processEnv[OPENROUTER_API_KEY_VAR]?.trim()
+        ? { ...processEnv, [OPENROUTER_API_KEY_VAR]: "t3-wallet-gateway-probe" }
         : processEnv;
     const hasOpenRouterKey = environment.some(
       (entry) => entry.name === OPENROUTER_API_KEY_VAR && entry.value.trim().length > 0,

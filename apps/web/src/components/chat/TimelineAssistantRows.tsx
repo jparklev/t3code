@@ -14,11 +14,14 @@ import {
   agentGitDirectories,
   agentWorkingDirectories,
 } from "@t3tools/client-runtime/workspace-basename-lookup";
-import { formatCostUsd, formatTokens } from "@t3tools/shared/usageFormat";
+import { formatTokens } from "@t3tools/shared/usageFormat";
 import {
-  formatTurnSpendCost,
+  formatChargeAmountLabel,
+  formatChargeLabel,
+  formatQuietTurnSpendSubject,
+  formatTurnSpendTotalLabel,
   isTempoTransactionUrl,
-  summarizeTurnSpend,
+  summarizeUnifiedTurnSpend,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 import { T, useGT, useMessages } from "gt-react";
@@ -42,6 +45,7 @@ import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { McpAppFrame } from "./McpAppFrame";
 import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
+import { useThreadSpendCharges } from "../../lib/spendState";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
@@ -357,8 +361,12 @@ function AssistantSpend({
     sourceThreadId: projectedItem.sourceThreadId,
     sourceItemId: projectedItem.sourceItemId,
   });
-  const spend = summarizeTurnSpend(support.providerTurns);
-  if (spend.cost === null && spend.receipts.length === 0) return null;
+  const ledgerCharges = useThreadSpendCharges(
+    ctx.activeThreadEnvironmentId,
+    projectedItem.sourceThreadId,
+  );
+  const spend = summarizeUnifiedTurnSpend(support.providerTurns, ledgerCharges);
+  if (spend === null) return null;
 
   let inputTokens = 0;
   let cachedInputTokens = 0;
@@ -378,112 +386,202 @@ function AssistantSpend({
       ? Math.round((cachedInputTokens / inputTokens) * 100)
       : null;
 
+  const formattedTotal = formatTurnSpendTotalLabel(spend, m(turnSpendCopy.settlingLabel), locale);
+  const subject = formatQuietTurnSpendSubject(spend);
+  const quietLabel =
+    subject.kind === "single"
+      ? gt`Used ${{ name: subject.name }}`
+      : gt`Paid tools (${{ count: subject.count }})`;
+
+  const singleItem =
+    spend.items.length === 1 && Math.abs(spend.items[0]!.usd - spend.totalUsd) < 0.000_001
+      ? spend.items[0]!
+      : null;
+
   return (
-    <>
-      {spend.cost !== null ? (
-        <SharedTooltipTrigger
-          render={
-            <span className="text-muted-foreground text-xs tabular-nums">
-              {formatTurnSpendCost(spend.cost, locale)}
-            </span>
-          }
-          label={
-            <div className="flex flex-col gap-0.5 text-xs">
-              <span>
-                {m(
-                  spend.cost.source === "billed"
-                    ? turnSpendCopy.billedLabel
-                    : turnSpendCopy.estimatedLabel,
-                )}
-              </span>
-              {models.size > 0 ? (
-                <span className="text-muted-foreground">{[...models].join(", ")}</span>
-              ) : null}
-              {hasTokens ? (
-                <span className="text-muted-foreground tabular-nums">
-                  {cacheShare !== null
-                    ? gt`${{ input: formatTokens(inputTokens, locale) }} in (${{ cached: cacheShare }}% cached) · ${{ output: formatTokens(outputTokens, locale) }} out`
-                    : gt`${{ input: formatTokens(inputTokens, locale) }} in · ${{ output: formatTokens(outputTokens, locale) }} out`}
+    <Popover>
+      <PopoverTrigger
+        render={
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost-muted"
+            aria-label={`${quietLabel}, ${formattedTotal}`}
+          />
+        }
+      >
+        <ReceiptTextIcon aria-hidden className="size-3" />
+        <span className="text-xs">{quietLabel}</span>
+      </PopoverTrigger>
+      <PopoverPopup align="start" side="top" className="w-72">
+        <div className="flex flex-col gap-2 text-xs">
+          {singleItem ? (
+            <>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="truncate font-medium text-foreground">{singleItem.label}</span>
+                <span className="shrink-0 font-medium text-foreground tabular-nums">
+                  {formatChargeAmountLabel(
+                    singleItem,
+                    {
+                      settling: m(turnSpendCopy.settlingLabel),
+                      estimated: m(turnSpendCopy.estimatedShortLabel),
+                    },
+                    locale,
+                  )}
                 </span>
+              </div>
+              {singleItem.reason ? (
+                <div className="text-2xs text-muted-foreground">{singleItem.reason}</div>
               ) : null}
-            </div>
-          }
-        />
-      ) : null}
-      {spend.receipts.length > 0 ? (
-        <Popover>
-          <PopoverTrigger
-            render={
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost-muted"
-                aria-label={`${m(turnSpendCopy.receiptsLabel)}, ${formatCostUsd(spend.receiptsUsd, locale)}`}
-              />
-            }
-          >
-            <ReceiptTextIcon className="size-3" />
-            <span className="tabular-nums">{formatCostUsd(spend.receiptsUsd, locale)}</span>
-          </PopoverTrigger>
-          <PopoverPopup align="start" side="top" className="w-72">
-            <div className="flex flex-col gap-2 text-xs">
-              <div className="font-medium text-foreground">{m(turnSpendCopy.receiptsLabel)}</div>
-              {spend.receipts.map((receipt) => (
-                <div
-                  key={receipt.url}
-                  className="flex flex-col gap-1 border-t border-border/60 pt-2 first:border-t-0 first:pt-0"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate font-medium text-foreground">
-                      {receipt.services.length > 0
-                        ? receipt.services.join(", ")
-                        : // oxlint-disable-next-line t3code/no-untranslated-copy -- product name
-                          "Mercator"}
+              {models.size > 0 || hasTokens ? (
+                <div className="flex flex-col gap-0.5 text-muted-foreground">
+                  {models.size > 0 ? (
+                    <span className="truncate">
+                      {[...models].map(formatChargeLabel).join(", ")}
                     </span>
-                    <span className="shrink-0 text-muted-foreground tabular-nums">
-                      {formatCostUsd(receipt.usd, locale)}
+                  ) : null}
+                  {hasTokens ? (
+                    <span className="tabular-nums">
+                      {cacheShare !== null
+                        ? gt`${{ input: formatTokens(inputTokens, locale) }} in (${{ cached: cacheShare }}% cached) · ${{ output: formatTokens(outputTokens, locale) }} out`
+                        : gt`${{ input: formatTokens(inputTokens, locale) }} in · ${{ output: formatTokens(outputTokens, locale) }} out`}
                     </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
+                  ) : null}
+                </div>
+              ) : singleItem.inputTokens !== undefined || singleItem.outputTokens !== undefined ? (
+                <div className="text-2xs text-muted-foreground tabular-nums">
+                  {gt`${{ input: formatTokens(singleItem.inputTokens ?? 0, locale) }} in · ${{ output: formatTokens(singleItem.outputTokens ?? 0, locale) }} out`}
+                </div>
+              ) : null}
+              {singleItem.url || singleItem.extraTransactionUrls.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2">
+                  {singleItem.url ? (
                     <a
-                      href={receipt.url}
+                      href={singleItem.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                      className="-mx-1 inline-flex items-center gap-1 rounded-xs px-1 py-0.5 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
                     >
                       <span>
                         {m(
-                          isTempoTransactionUrl(receipt.url)
+                          isTempoTransactionUrl(singleItem.url)
                             ? turnSpendCopy.viewTransaction
                             : turnSpendCopy.viewReceipt,
                         )}
                       </span>
                       <ExternalLinkIcon className="size-3" />
                     </a>
-                    {receipt.transactionUrls.map((txUrl, index) => (
-                      <a
-                        key={txUrl}
-                        href={txUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                      >
-                        <span>
-                          {receipt.transactionUrls.length > 1
-                            ? gt`Tempo tx #${{ index: index + 1 }}`
-                            : m(turnSpendCopy.viewTransaction)}
-                        </span>
-                        <ExternalLinkIcon className="size-3" />
-                      </a>
-                    ))}
+                  ) : null}
+                  {singleItem.extraTransactionUrls.map((txUrl, index) => (
+                    <a
+                      key={txUrl}
+                      href={txUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="-mx-1 inline-flex items-center gap-1 rounded-xs px-1 py-0.5 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                    >
+                      <span>
+                        {singleItem.extraTransactionUrls.length > 1
+                          ? gt`Tempo tx #${{ index: index + 1 }}`
+                          : m(turnSpendCopy.viewTransaction)}
+                      </span>
+                      <ExternalLinkIcon className="size-3" />
+                    </a>
+                  ))}
+                </div>
+              ) : null}
+            </>
+          ) : (
+            <>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  {m(spend.isEstimated ? turnSpendCopy.estimatedLabel : turnSpendCopy.billedLabel)}
+                </span>
+                <span className="font-medium text-foreground tabular-nums">{formattedTotal}</span>
+              </div>
+              {models.size > 0 || hasTokens ? (
+                <div className="flex flex-col gap-0.5 text-muted-foreground">
+                  {models.size > 0 ? (
+                    <span className="truncate">
+                      {[...models].map(formatChargeLabel).join(", ")}
+                    </span>
+                  ) : null}
+                  {hasTokens ? (
+                    <span className="tabular-nums">
+                      {cacheShare !== null
+                        ? gt`${{ input: formatTokens(inputTokens, locale) }} in (${{ cached: cacheShare }}% cached) · ${{ output: formatTokens(outputTokens, locale) }} out`
+                        : gt`${{ input: formatTokens(inputTokens, locale) }} in · ${{ output: formatTokens(outputTokens, locale) }} out`}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+              {spend.items.map((item) => (
+                <div key={item.id} className="flex flex-col gap-1 border-t border-border/60 pt-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-foreground">{item.label}</span>
+                    <span className="shrink-0 text-muted-foreground tabular-nums">
+                      {formatChargeAmountLabel(
+                        item,
+                        {
+                          settling: m(turnSpendCopy.settlingLabel),
+                          estimated: m(turnSpendCopy.estimatedShortLabel),
+                        },
+                        locale,
+                      )}
+                    </span>
                   </div>
+                  {item.reason ? (
+                    <div className="text-2xs text-muted-foreground">{item.reason}</div>
+                  ) : null}
+                  {item.inputTokens !== undefined || item.outputTokens !== undefined ? (
+                    <div className="text-2xs text-muted-foreground tabular-nums">
+                      {gt`${{ input: formatTokens(item.inputTokens ?? 0, locale) }} in · ${{ output: formatTokens(item.outputTokens ?? 0, locale) }} out`}
+                    </div>
+                  ) : null}
+                  {item.url || item.extraTransactionUrls.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {item.url ? (
+                        <a
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="-mx-1 inline-flex items-center gap-1 rounded-xs px-1 py-0.5 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                        >
+                          <span>
+                            {m(
+                              isTempoTransactionUrl(item.url)
+                                ? turnSpendCopy.viewTransaction
+                                : turnSpendCopy.viewReceipt,
+                            )}
+                          </span>
+                          <ExternalLinkIcon className="size-3" />
+                        </a>
+                      ) : null}
+                      {item.extraTransactionUrls.map((txUrl, index) => (
+                        <a
+                          key={txUrl}
+                          href={txUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="-mx-1 inline-flex items-center gap-1 rounded-xs px-1 py-0.5 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                        >
+                          <span>
+                            {item.extraTransactionUrls.length > 1
+                              ? gt`Tempo tx #${{ index: index + 1 }}`
+                              : m(turnSpendCopy.viewTransaction)}
+                          </span>
+                          <ExternalLinkIcon className="size-3" />
+                        </a>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               ))}
-            </div>
-          </PopoverPopup>
-        </Popover>
-      ) : null}
-    </>
+            </>
+          )}
+        </div>
+      </PopoverPopup>
+    </Popover>
   );
 }
 

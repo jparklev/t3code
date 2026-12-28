@@ -15,6 +15,7 @@ import { useUpdateEnvironmentSettings } from "../../hooks/useSettings";
 import { useServerConfigs } from "../../state/entities";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Switch } from "../ui/switch";
 import { UsageLimitSourceDialog, type UsageSourceTarget } from "./AddUsageLimitSourceDialog";
 import {
   RemoveSettingsItemDialog,
@@ -35,13 +36,17 @@ export function UsageProviderSettings({
   environmentId,
   environmentLabel,
   sources,
-  paidSubagentAutoApproveUsd,
+  monthlySpendAllowanceUsd,
+  spendApprovalMode,
+  spendingPaused,
   readOnly,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
   readonly sources: UnifiedSettings["usageLimitSources"];
-  readonly paidSubagentAutoApproveUsd: UnifiedSettings["paidSubagentAutoApproveUsd"];
+  readonly monthlySpendAllowanceUsd: UnifiedSettings["monthlySpendAllowanceUsd"];
+  readonly spendApprovalMode: UnifiedSettings["spendApprovalMode"];
+  readonly spendingPaused: UnifiedSettings["spendingPaused"];
   readonly readOnly: boolean;
 }) {
   const gt = useGT();
@@ -95,26 +100,65 @@ export function UsageProviderSettings({
           <SettingsRow title={gt`No usage sources yet`} />
         ) : null}
         <SettingsRow
-          title={gt`Paid sub-agents standing budget`}
-          description={gt`Auto-approve paid OpenRouter sub-agents up to this per-thread cap.`}
+          title={gt`Monthly paid allowance`}
+          description={gt`Caps all paid tools and models routed through T3 each month.`}
           control={
             <Menu>
               <MenuTrigger disabled={readOnly} render={<Button size="xs" variant="outline" />}>
-                {paidSubagentAutoApproveUsd === null
-                  ? gt`Ask each thread`
-                  : gt`$${{ amount: paidSubagentAutoApproveUsd }} / thread`}
+                {monthlySpendAllowanceUsd === 0
+                  ? gt`Off ($0)`
+                  : gt`$${{ amount: monthlySpendAllowanceUsd }} / month`}
               </MenuTrigger>
               <MenuPopup align="end">
-                {([null, 2, 5, 10] as const).map((amount) => (
+                {([0, 10, 20, 50, 100] as const).map((amount) => (
                   <MenuItem
-                    key={amount ?? "ask"}
-                    onClick={() => updateSettings({ paidSubagentAutoApproveUsd: amount })}
+                    key={amount}
+                    onClick={() => updateSettings({ monthlySpendAllowanceUsd: amount })}
                   >
-                    {amount === null ? gt`Ask each thread` : gt`$${{ amount }} / thread`}
+                    {amount === 0 ? gt`Off ($0)` : gt`$${{ amount }} / month`}
                   </MenuItem>
                 ))}
               </MenuPopup>
             </Menu>
+          }
+        />
+        <SettingsRow
+          title={gt`Paid tools mode`}
+          description={gt`Included first lets agents pay only when named, required, or Boosted.`}
+          control={
+            <Menu>
+              <MenuTrigger disabled={readOnly} render={<Button size="xs" variant="outline" />}>
+                {spendApprovalMode === "boost_only"
+                  ? gt`Boost only`
+                  : spendApprovalMode === "ask"
+                    ? gt`Ask first`
+                    : gt`Included first`}
+              </MenuTrigger>
+              <MenuPopup align="end">
+                {(
+                  [
+                    { mode: "included_first", label: gt`Included first` },
+                    { mode: "boost_only", label: gt`Boost only` },
+                    { mode: "ask", label: gt`Ask first` },
+                  ] as const
+                ).map(({ mode, label }) => (
+                  <MenuItem key={mode} onClick={() => updateSettings({ spendApprovalMode: mode })}>
+                    {label}
+                  </MenuItem>
+                ))}
+              </MenuPopup>
+            </Menu>
+          }
+        />
+        <SettingsRow
+          title={gt`Pause all spending`}
+          description={gt`Immediately block new charges and settle open Tempo payment channels.`}
+          control={
+            <Switch
+              checked={spendingPaused}
+              disabled={readOnly}
+              onCheckedChange={(checked) => updateSettings({ spendingPaused: checked })}
+            />
           }
         />
         {Object.entries(sources).map(([key, source]) => {

@@ -24,6 +24,7 @@
     "./pull-request-diff-fold": "./src/pullRequestDiffFold.ts",
     "./turn-fold-replies": "./src/turnFoldReplies.ts",
     "./turn-spend": "./src/turnSpend.ts",
+    "./boost-arms": "./src/boostArms.ts",
     "./highlighting-extensions": "./src/highlightingExtensions.ts",
     "./xml-document": "./src/xmlDocument.ts",
     "./zip/bounded-zip": "./src/zip/boundedZip.ts",

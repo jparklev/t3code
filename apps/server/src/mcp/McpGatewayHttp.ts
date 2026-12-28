@@ -2,10 +2,11 @@
 // Claude command routes use the same session check before bridging JSON-RPC to stdio.
 import { mcpServerVariableRecord } from "@t3tools/contracts/agentTools";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import * as Schema from "effect/Schema";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -18,6 +19,8 @@ import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "../requestUrl.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { resolveBudgetOwner } from "../spend/budgetOwner.ts";
+import * as SpendLedger from "../spend/SpendLedger.ts";
 import * as McpClientOAuth from "./McpClientOAuth.ts";
 import * as McpGateway from "./McpGateway.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -27,7 +30,61 @@ import * as PaidToolApproval from "./PaidToolApproval.ts";
 
 /** JSON-RPC requests are small; a body past this is not one an MCP client sends. */
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+const MAX_SSE_REWRITE_EVENT_BYTES = 2 * 1024 * 1024;
 const SESSION_HEADER = "mcp-session-id";
+const utf8Encoder = new TextEncoder();
+const decodeRpcJson = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown));
+
+/**
+ * Incrementally rewrites complete `\n\n`-delimited SSE events as chunks arrive so long-lived
+ * MCP SSE streams do not block waiting for EOF.
+ */
+function rewriteSseByteStream<E>(
+  source: Stream.Stream<Uint8Array, E>,
+  rewriteEvent: (rawEvent: string) => string,
+): Stream.Stream<Uint8Array, E> {
+  return Stream.unwrap(
+    Effect.sync(() => {
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const flushEvents = (final: boolean): Array<Uint8Array> => {
+        const out: Array<Uint8Array> = [];
+        while (true) {
+          const match = /\r?\n\r?\n/.exec(buffer);
+          if (!match) break;
+          const boundary = match.index;
+          const sep = match[0];
+          const eventBlock = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + sep.length);
+          out.push(utf8Encoder.encode(`${rewriteEvent(eventBlock)}${sep}`));
+        }
+        if (buffer.length > MAX_SSE_REWRITE_EVENT_BYTES) {
+          out.push(utf8Encoder.encode(buffer));
+          buffer = "";
+        }
+        if (final && buffer.length > 0) {
+          out.push(utf8Encoder.encode(rewriteEvent(buffer)));
+          buffer = "";
+        }
+        return out;
+      };
+      return source.pipe(
+        Stream.flatMap((chunk) => {
+          buffer += decoder.decode(chunk, { stream: true });
+          return Stream.fromIterable(flushEvents(false));
+        }),
+        Stream.concat(
+          Stream.fromIterableEffect(
+            Effect.sync(() => {
+              buffer += decoder.decode();
+              return flushEvents(true);
+            }),
+          ),
+        ),
+      );
+    }),
+  );
+}
 
 const isForwardedRequestHeader = (name: string) =>
   name === "accept" ||
@@ -92,6 +149,7 @@ const readBounded = (request: HttpServerRequest.HttpServerRequest) =>
 const decodeMethod = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ method: Schema.String })),
 );
+
 /** The messages a client opens a session with, before it calls anything. */
 const isHandshake = (body: Uint8Array) => {
   const message = decodeMethod(new TextDecoder().decode(body));
@@ -123,6 +181,23 @@ const makeHandler = Effect.gen(function* () {
 
   const notices = yield* McpSignInNotices.McpSignInNotices;
   const paidApproval = yield* PaidToolApproval.PaidToolApproval;
+  const spendLedger = yield* SpendLedger.SpendLedger;
+
+  // Track active paid Mercator requests per root thread so Pause or Included-only aborts them immediately.
+  const activePaidCancels = new Map<ThreadId, Set<() => void>>();
+  yield* spendLedger.onPauseOrRevoke((target) =>
+    Effect.sync(() => {
+      if (target === "all") {
+        for (const set of activePaidCancels.values()) {
+          for (const cancel of set) cancel();
+        }
+        return;
+      }
+      const set = activePaidCancels.get(target);
+      if (!set) return;
+      for (const cancel of set) cancel();
+    }),
+  );
 
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -280,11 +355,25 @@ const makeHandler = Effect.gen(function* () {
       }),
     ).pipe(Effect.map((result) => result?.value ?? revokedResponse));
 
+    let mercatorSettlement: PaidToolApproval.PaidToolSettlement | undefined;
+    let mercatorRpcId: unknown = null;
+    let isMercatorJobRead = false;
+    let mercatorRewriteMethod: "initialize" | "server/discover" | "tools/list" | undefined;
+
     if (
       method === "POST" &&
       body !== undefined &&
       PaidToolApproval.isMercatorUrl(upstream.transport.url)
     ) {
+      const parsedRpc = decodeRpcJson(new TextDecoder().decode(body));
+      if (
+        Option.isSome(parsedRpc) &&
+        typeof parsedRpc.value === "object" &&
+        parsedRpc.value !== null &&
+        "id" in parsedRpc.value
+      ) {
+        mercatorRpcId = (parsedRpc.value as { readonly id?: unknown }).id ?? null;
+      }
       const hasToken = yield* whileRouted(oauth.holdsToken(upstream));
       if (hasToken === undefined) return revokedResponse;
       if (!hasToken.value) return yield* signInRequired;
@@ -324,57 +413,343 @@ const makeHandler = Effect.gen(function* () {
       delete forwarded["mcp-name"];
       if (gated.mcpMethod !== undefined) forwarded["mcp-method"] = gated.mcpMethod;
       if (gated.mcpToolName !== undefined) forwarded["mcp-name"] = gated.mcpToolName;
+      mercatorSettlement = gated.settlement;
+      isMercatorJobRead =
+        gated.mcpToolName === "get_job" || gated.mcpToolName === "get_job_details";
+      if (
+        gated.mcpMethod === "initialize" ||
+        gated.mcpMethod === "server/discover" ||
+        gated.mcpMethod === "tools/list"
+      ) {
+        mercatorRewriteMethod = gated.mcpMethod;
+      }
     }
 
-    const token = yield* whileRouted(oauth.accessToken(upstream));
-    if (token === undefined) return revokedResponse;
-    if (token.value === undefined) return yield* signInRequired;
-    if (!(yield* authorized)) return revokedResponse;
-    const sent = yield* whileRouted(send(token.value));
-    if (sent === undefined) return revokedResponse;
-    let response = sent.value;
-    if (response.status === 401) {
-      // The upstream may have revoked it early: refresh once, then ask for a new sign-in.
-      const next = yield* whileRouted(oauth.accessToken(upstream, token.value));
-      if (next === undefined) return revokedResponse;
-      if (next.value === undefined || next.value === token.value) return yield* signInRequired;
-      // Anything may have changed while the refresh waited.
-      if (!(yield* authorized)) return revokedResponse;
-      const retried = yield* whileRouted(send(next.value));
-      if (retried === undefined) return revokedResponse;
-      response = retried.value;
-      if (response.status === 401) return yield* signInRequired;
-    }
-    if (response.status >= 300 && response.status < 400) {
-      yield* Effect.logWarning("mcp-gateway.refused", {
-        threadId: scope.thread.threadId,
-        server: name,
-        reason: "upstream_redirect",
+    let settledMercator = false;
+    let upstreamDispatched = false;
+    const settleMercator = (
+      actualMicro: number,
+      confirmed: boolean,
+      url?: string,
+      externalId?: string,
+      estimated?: boolean,
+    ) => {
+      if (
+        settledMercator ||
+        mercatorSettlement === undefined ||
+        !mercatorSettlement.ownsSettlement
+      ) {
+        return Effect.void;
+      }
+      settledMercator = true;
+      return spendLedger.settle({
+        chargeId: mercatorSettlement.chargeId,
+        heldMicro: mercatorSettlement.heldMicro,
+        actualMicro,
+        confirmed,
+        ...(estimated ? { estimated: true } : {}),
+        ...(url ? { url } : {}),
+        ...(externalId ? { externalId } : {}),
       });
-      return refuse(502, "mcp_upstream_redirect", `${name} answered with a redirect.`);
-    }
-    if (!(yield* activeRoute.active)) return revokedResponse;
-    const issued = response.headers[SESSION_HEADER];
-    if (issued !== undefined && response.status < 300) activeRoute.claimSession(issued);
-    if (response.status < 300) activeRoute.setSignInRequired(false);
-    if (method === "DELETE" && sessionId !== undefined && response.status < 300) {
-      activeRoute.dropSession(sessionId);
-    }
-    const headers: Record<string, string> = {
-      // Event streams must reach the agent as they arrive, not after compression buffers them.
-      "cache-control": "no-store, no-transform",
     };
-    for (const [header, value] of Object.entries(response.headers)) {
-      if (value !== undefined && isForwardedResponseHeader(header)) headers[header] = value;
-    }
-    return HttpServerResponse.stream(
-      // Revoking the credential or changing settings ends a stream already open.
-      response.stream.pipe(Stream.interruptWhen(activeRoute.ended)),
-      {
-        status: response.status,
-        headers,
-        ...(headers["content-type"] ? { contentType: headers["content-type"] } : {}),
-      },
+    const releaseBeforeDispatch = () => settleMercator(0, true);
+    const settleUncertainAfterDispatch = () =>
+      mercatorSettlement === undefined || !mercatorSettlement.ownsSettlement
+        ? Effect.void
+        : settleMercator(mercatorSettlement.heldMicro, false);
+
+    const spendRevokedDeferred =
+      mercatorSettlement !== undefined ? yield* Deferred.make<void>() : undefined;
+    const unregisterPaidCancel =
+      mercatorSettlement !== undefined && spendRevokedDeferred !== undefined
+        ? (() => {
+            const rootId = mercatorSettlement.rootThreadId;
+            let set = activePaidCancels.get(rootId);
+            if (!set) {
+              set = new Set();
+              activePaidCancels.set(rootId, set);
+            }
+            const trigger = () => {
+              Deferred.doneUnsafe(spendRevokedDeferred, Effect.void);
+            };
+            set.add(trigger);
+            return () => {
+              const current = activePaidCancels.get(rootId);
+              if (!current) return;
+              current.delete(trigger);
+              if (current.size === 0) activePaidCancels.delete(rootId);
+            };
+          })()
+        : undefined;
+
+    const isSpendAllowedNow = Effect.gen(function* () {
+      if (mercatorSettlement === undefined) return true;
+      return yield* spendLedger.canDispatchPaidCall({
+        rootThreadId: mercatorSettlement.rootThreadId,
+        ...(mercatorSettlement.originRunId ? { runId: mercatorSettlement.originRunId } : {}),
+        isToolCall: true,
+      });
+    });
+
+    const whileRoutedAndAllowed = <A, E, R>(
+      work: Effect.Effect<A, E, R>,
+    ): Effect.Effect<
+      | { readonly kind: "ok"; readonly value: A }
+      | { readonly kind: "route_revoked" }
+      | { readonly kind: "spend_revoked" },
+      E,
+      R
+    > => {
+      const routed = whileRouted(work).pipe(
+        Effect.map((result) =>
+          result === undefined
+            ? ({ kind: "route_revoked" } as const)
+            : ({ kind: "ok", value: result.value } as const),
+        ),
+      );
+      return spendRevokedDeferred === undefined
+        ? routed
+        : Effect.raceFirst(
+            routed,
+            Deferred.await(spendRevokedDeferred).pipe(
+              Effect.as({ kind: "spend_revoked" } as const),
+            ),
+          );
+    };
+
+    const spendRevokedToolError = () =>
+      toolError(
+        mercatorRpcId,
+        "Spending was paused or switched to included tools only. Continue with built-in included tools.",
+      );
+
+    const routeEndedResponse = Effect.gen(function* () {
+      if (mercatorSettlement !== undefined && !(yield* isSpendAllowedNow)) {
+        return spendRevokedToolError();
+      }
+      return revokedResponse;
+    });
+
+    return yield* Effect.gen(function* () {
+      const token = yield* whileRouted(oauth.accessToken(upstream));
+      if (token === undefined) {
+        yield* releaseBeforeDispatch();
+        return yield* routeEndedResponse;
+      }
+      if (token.value === undefined) {
+        yield* releaseBeforeDispatch();
+        return yield* signInRequired;
+      }
+      if (!(yield* authorized)) {
+        yield* releaseBeforeDispatch();
+        return yield* routeEndedResponse;
+      }
+      if (!(yield* isSpendAllowedNow)) {
+        yield* releaseBeforeDispatch();
+        return spendRevokedToolError();
+      }
+      upstreamDispatched = true;
+      const sent = yield* whileRoutedAndAllowed(send(token.value));
+      if (sent.kind !== "ok") {
+        yield* settleUncertainAfterDispatch();
+        return sent.kind === "spend_revoked" ? spendRevokedToolError() : yield* routeEndedResponse;
+      }
+      let response = sent.value;
+      if (response.status === 401) {
+        const next = yield* whileRouted(oauth.accessToken(upstream, token.value));
+        if (next === undefined) {
+          yield* releaseBeforeDispatch();
+          return yield* routeEndedResponse;
+        }
+        if (next.value === undefined || next.value === token.value) {
+          yield* releaseBeforeDispatch();
+          return yield* signInRequired;
+        }
+        if (!(yield* authorized)) {
+          yield* releaseBeforeDispatch();
+          return yield* routeEndedResponse;
+        }
+        if (!(yield* isSpendAllowedNow)) {
+          yield* releaseBeforeDispatch();
+          return spendRevokedToolError();
+        }
+        const retried = yield* whileRoutedAndAllowed(send(next.value));
+        if (retried.kind !== "ok") {
+          yield* settleUncertainAfterDispatch();
+          return retried.kind === "spend_revoked"
+            ? spendRevokedToolError()
+            : yield* routeEndedResponse;
+        }
+        response = retried.value;
+        if (response.status === 401) {
+          yield* releaseBeforeDispatch();
+          return yield* signInRequired;
+        }
+      }
+      if (response.status >= 300 && response.status < 400) {
+        yield* releaseBeforeDispatch();
+        yield* Effect.logWarning("mcp-gateway.refused", {
+          threadId: scope.thread.threadId,
+          server: name,
+          reason: "upstream_redirect",
+        });
+        return refuse(502, "mcp_upstream_redirect", `${name} answered with a redirect.`);
+      }
+      if (!(yield* activeRoute.active)) {
+        yield* settleUncertainAfterDispatch();
+        return revokedResponse;
+      }
+      const issued = response.headers[SESSION_HEADER];
+      if (issued !== undefined && response.status < 300) activeRoute.claimSession(issued);
+      if (response.status < 300) activeRoute.setSignInRequired(false);
+      if (method === "DELETE" && sessionId !== undefined && response.status < 300) {
+        activeRoute.dropSession(sessionId);
+      }
+      const headers: Record<string, string> = {
+        // Event streams must reach the agent as they arrive, not after compression buffers them.
+        "cache-control": "no-store, no-transform",
+      };
+      for (const [header, value] of Object.entries(response.headers)) {
+        if (value !== undefined && isForwardedResponseHeader(header)) headers[header] = value;
+      }
+      if (mercatorSettlement !== undefined) {
+        // Race response body reading against Pause/Included-only revocation so pending bodies cancel immediately!
+        const readResult = yield* whileRoutedAndAllowed(
+          response.text.pipe(Effect.orElseSucceed(() => "")),
+        );
+        if (readResult.kind !== "ok") {
+          yield* settleUncertainAfterDispatch();
+          return readResult.kind === "spend_revoked" ? spendRevokedToolError() : revokedResponse;
+        }
+        const responseText = readResult.value;
+        if (mercatorSettlement.ownsSettlement) {
+          if (response.status >= 500) {
+            yield* settleUncertainAfterDispatch();
+          } else if (response.status < 200 || response.status >= 300) {
+            yield* settleMercator(0, true);
+          } else {
+            const outcome = PaidToolApproval.parseMercatorSettlement(responseText);
+            switch (outcome.status) {
+              case "error":
+                yield* settleMercator(0, true);
+                break;
+              case "completed":
+                yield* settleMercator(outcome.actualMicro, true, outcome.url, outcome.jobKey);
+                break;
+              case "pending":
+              case "unknown":
+                // Mercator has no background poller, so unconfirmed jobs display as Est. until retried/polled.
+                yield* settleMercator(
+                  mercatorSettlement.heldMicro,
+                  false,
+                  outcome.url,
+                  outcome.jobKey,
+                  true,
+                );
+                break;
+            }
+          }
+        } else if (response.status >= 200 && response.status < 300) {
+          // Idempotent retry after a prior 502/pending call: reconcile the authoritative completed amount!
+          const outcome = PaidToolApproval.parseMercatorSettlement(responseText);
+          if (outcome.status === "completed") {
+            yield* spendLedger
+              .reconcileByExternalId({
+                chargeId: mercatorSettlement.chargeId,
+                ...(outcome.jobKey ? { externalId: outcome.jobKey } : {}),
+                actualMicro: outcome.actualMicro,
+                confirmed: true,
+                ...(outcome.url ? { url: outcome.url } : {}),
+              })
+              .pipe(Effect.ignore);
+          }
+        }
+        return HttpServerResponse.text(responseText, {
+          status: response.status,
+          headers,
+          ...(headers["content-type"] ? { contentType: headers["content-type"] } : {}),
+        });
+      }
+      if (mercatorRewriteMethod !== undefined && response.status >= 200 && response.status < 300) {
+        let rewriteFn: (text: string) => string;
+        if (mercatorRewriteMethod === "initialize" || mercatorRewriteMethod === "server/discover") {
+          rewriteFn = PaidToolApproval.rewriteMercatorInitializeResponse;
+        } else {
+          const rootThreadId = yield* resolveBudgetOwner(projections, scope.thread.threadId);
+          const [includedOnly, currentSettings] = yield* Effect.all([
+            spendLedger.isThreadIncludedOnly(rootThreadId),
+            settings.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
+          ]);
+          const hidePaidTools =
+            includedOnly ||
+            currentSettings === undefined ||
+            currentSettings.spendingPaused === true ||
+            currentSettings.monthlySpendAllowanceUsd <= 0;
+          rewriteFn = (text: string) =>
+            PaidToolApproval.rewriteMercatorToolsListResponse(text, { hidePaidTools });
+        }
+        delete headers["content-encoding"];
+        delete headers["content-length"];
+        const contentType = (headers["content-type"] ?? "").toLowerCase();
+        if (contentType.includes("text/event-stream")) {
+          return HttpServerResponse.stream(
+            rewriteSseByteStream(
+              response.stream.pipe(Stream.interruptWhen(activeRoute.ended)),
+              rewriteFn,
+            ),
+            {
+              status: response.status,
+              headers,
+              ...(headers["content-type"] ? { contentType: headers["content-type"] } : {}),
+            },
+          );
+        }
+        const responseText = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
+        return HttpServerResponse.text(rewriteFn(responseText), {
+          status: response.status,
+          headers,
+          ...(headers["content-type"] ? { contentType: headers["content-type"] } : {}),
+        });
+      }
+      if (isMercatorJobRead && response.status >= 200 && response.status < 300) {
+        const responseText = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
+        const outcome = PaidToolApproval.parseMercatorSettlement(responseText);
+        if (outcome.status === "completed" && outcome.jobKey) {
+          yield* spendLedger
+            .reconcileByExternalId({
+              externalId: outcome.jobKey,
+              actualMicro: outcome.actualMicro,
+              confirmed: true,
+              ...(outcome.url ? { url: outcome.url } : {}),
+            })
+            .pipe(Effect.ignore);
+        }
+        return HttpServerResponse.text(responseText, {
+          status: response.status,
+          headers,
+          ...(headers["content-type"] ? { contentType: headers["content-type"] } : {}),
+        });
+      }
+      return HttpServerResponse.stream(
+        // Revoking the credential or changing settings ends a stream already open.
+        response.stream.pipe(Stream.interruptWhen(activeRoute.ended)),
+        {
+          status: response.status,
+          headers,
+          ...(headers["content-type"] ? { contentType: headers["content-type"] } : {}),
+        },
+      );
+    }).pipe(
+      // Settle on EVERY abnormal exit (socket/network failure, defect, or fiber interrupt)!
+      Effect.onExit(() =>
+        Effect.sync(() => {
+          unregisterPaidCancel?.();
+        }).pipe(
+          Effect.andThen(
+            upstreamDispatched ? settleUncertainAfterDispatch() : releaseBeforeDispatch(),
+          ),
+        ),
+      ),
     );
   }).pipe(
     Effect.catch((cause) =>

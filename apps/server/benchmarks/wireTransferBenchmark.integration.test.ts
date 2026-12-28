@@ -111,6 +111,9 @@ import * as ServerLifecycleEvents from "../src/serverLifecycleEvents.ts";
 import * as TerminalManager from "../src/terminal/Manager.ts";
 import * as VcsStatusBroadcaster from "../src/vcs/VcsStatusBroadcaster.ts";
 import * as Ws from "../src/ws.ts";
+import * as SpendLedger from "../src/spend/SpendLedger.ts";
+import * as SpendReactor from "../src/spend/SpendReactor.ts";
+import * as TempoWallet from "../src/spend/TempoWallet.ts";
 import {
   diffWebSocketTransferTotals,
   measureHttpGet,
@@ -2414,5 +2417,14 @@ it.live("enforces bidirectional RX+TX wire transfer benchmarks across real serve
 
     yield* Effect.log(markdown);
     assert.deepEqual(wireTransferBenchmarkViolations(report), []);
-  }).pipe(Effect.provide(NodeServices.layer)),
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        SpendLedger.layerNoop,
+        SpendReactor.layerNoop,
+        TempoWallet.layerNoop,
+      ),
+    ),
+  ),
 );

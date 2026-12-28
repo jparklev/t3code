@@ -800,7 +800,9 @@ export function EnvironmentProviderSettings({
         environmentId={environmentId}
         environmentLabel={environmentLabel}
         sources={settings.usageLimitSources}
-        paidSubagentAutoApproveUsd={settings.paidSubagentAutoApproveUsd}
+        monthlySpendAllowanceUsd={settings.monthlySpendAllowanceUsd}
+        spendApprovalMode={settings.spendApprovalMode}
+        spendingPaused={settings.spendingPaused}
         readOnly={readOnly}
       />
 

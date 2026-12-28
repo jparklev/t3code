@@ -801,6 +801,7 @@ describe("V2 environment commands", () => {
             text: "hi",
             attachments: [],
           },
+          boost: true,
           runtimeMode: "full-access",
           interactionMode: "default",
           bootstrap: {
