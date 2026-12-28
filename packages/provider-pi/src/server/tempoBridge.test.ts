@@ -234,6 +234,17 @@ describe("tempoBridge", () => {
     expect(stripped.T3_TEMPO_PAYER_KEY).toBeUndefined();
     expect(stripped.T3_TEMPO_URL).toBeUndefined();
     expect(stripped.T3_TEMPO_MAX_DEPOSIT).toBeUndefined();
+
+    const tip1011 = extractPiTempoConfig({
+      T3_TEMPO_URL: "http://127.0.0.1:8787",
+      T3_TEMPO_PAYER_KEY: `${PAYER_KEY}@0x18f77AA8c482BDEfE8F7b759C88DeBd81C644270`,
+    });
+    expect(tip1011).toEqual({
+      url: "http://127.0.0.1:8787",
+      payerKey: PAYER_KEY,
+      rootAccount: "0x18f77AA8c482BDEfE8F7b759C88DeBd81C644270",
+      maxDeposit: "2",
+    });
   });
 
   it.effect(

@@ -6,9 +6,9 @@ import * as Schema from "effect/Schema";
 import { Receipt } from "mppx";
 import { Mppx, tempo } from "mppx/client";
 import { Request as MppxRequest } from "mppx/server";
-import { type Account, type Client, type Hex, createClient, http } from "viem";
+import { type Account, type Address, type Client, type Hex, createClient, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { Chain } from "viem/tempo";
+import { Account as TempoAccount, Chain } from "viem/tempo";
 
 const TEMPO_URL_VAR = "T3_TEMPO_URL";
 const TEMPO_PAYER_KEY_VAR = "T3_TEMPO_PAYER_KEY";
@@ -23,6 +23,7 @@ const TEMPO_ENV_VARS = new Set<string>([
 ]);
 
 const PRIVATE_KEY_PATTERN = /^0x[0-9a-fA-F]{64}$/;
+const ACCESS_KEY_PATTERN = /^(0x[0-9a-fA-F]{64})@(0x[0-9a-fA-F]{40})$/;
 const DEFAULT_MAX_DEPOSIT = "2";
 const SETTLE_TIMEOUT_MS = 15_000;
 
@@ -44,6 +45,8 @@ function generateBridgeToken(): string {
 export interface PiTempoConfig {
   readonly url: string;
   readonly payerKey: Hex;
+  /** When set, `payerKey` is a TIP-1011 scoped access key authorized for this root account. */
+  readonly rootAccount?: Address;
   readonly maxDeposit: string;
   readonly rpcUrl?: string;
 }
@@ -79,7 +82,18 @@ function parseHttpUrl(value: string | undefined): string | undefined {
 export function extractPiTempoConfig(env: NodeJS.ProcessEnv): PiTempoConfig | undefined {
   const url = parseHttpUrl(env[TEMPO_URL_VAR]);
   const rawKey = env[TEMPO_PAYER_KEY_VAR]?.trim();
-  if (!url || !rawKey || !PRIVATE_KEY_PATTERN.test(rawKey)) return undefined;
+  if (!url || !rawKey) return undefined;
+  let payerKey: Hex;
+  let rootAccount: Address | undefined;
+  const accessMatch = ACCESS_KEY_PATTERN.exec(rawKey);
+  if (accessMatch) {
+    payerKey = accessMatch[1] as Hex;
+    rootAccount = accessMatch[2] as Address;
+  } else if (PRIVATE_KEY_PATTERN.test(rawKey)) {
+    payerKey = rawKey as Hex;
+  } else {
+    return undefined;
+  }
   const maxDepositRaw = env[TEMPO_MAX_DEPOSIT_VAR]?.trim();
   const maxDeposit =
     maxDepositRaw && Number.isFinite(Number(maxDepositRaw)) && Number(maxDepositRaw) > 0
@@ -88,7 +102,8 @@ export function extractPiTempoConfig(env: NodeJS.ProcessEnv): PiTempoConfig | un
   const rpcUrl = parseHttpUrl(env[TEMPO_RPC_URL_VAR]);
   return {
     url,
-    payerKey: rawKey as Hex,
+    payerKey,
+    ...(rootAccount ? { rootAccount } : {}),
     maxDeposit,
     ...(rpcUrl ? { rpcUrl } : {}),
   };
@@ -146,7 +161,11 @@ export const openPiTempoBridge = Effect.fn("openPiTempoBridge")(function* (
     try: async (): Promise<PiTempoBridge> => {
       const baseFetch = runtime?.fetch ?? globalThis.fetch;
       const chain = runtime?.chain ?? (await resolveTempoChain(config.url, baseFetch));
-      const account = runtime?.account ?? privateKeyToAccount(config.payerKey);
+      const account =
+        runtime?.account ??
+        (config.rootAccount
+          ? TempoAccount.fromSecp256k1(config.payerKey, { access: config.rootAccount })
+          : privateKeyToAccount(config.payerKey));
       const client =
         runtime?.client ??
         createClient({
