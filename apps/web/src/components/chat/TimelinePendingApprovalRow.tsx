@@ -1,11 +1,12 @@
 import {
   FULL_ACCESS_OVERRIDE_QUESTION,
   fullAccessOverrideExplanation,
+  parsePaidApprovalPrompt,
   PUSH_HOOKS_APPROVAL_LABEL,
   PUSH_HOOKS_APPROVAL_QUESTION,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { msg, T, useMessages, type Msg } from "gt-react";
-import { ShieldIcon } from "lucide-react";
+import { CoinsIcon, ShieldIcon } from "lucide-react";
 import { memo, use } from "react";
 import { type PendingApproval } from "../../session-logic";
 import { InlineButton } from "../ui/button";
@@ -38,6 +39,9 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
   const presentation = APPROVAL_PRESENTATION[approval.requestKind];
   // T3 Code's own question reads as the app asking: a plain sentence, then what it names.
   const { pushHooks } = approval;
+  const paidPrompt = pushHooks
+    ? null
+    : parsePaidApprovalPrompt(approval.requestId, approval.detail);
   const heading = pushHooks
     ? m(PUSH_HOOKS_APPROVAL_LABEL)
     : (approval.heading ?? m(presentation.label));
@@ -51,7 +55,11 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
     >
       <div className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1">
         <div className="flex min-w-0 flex-1 items-start gap-2">
-          <ShieldIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
+          {paidPrompt ? (
+            <CoinsIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+          ) : (
+            <ShieldIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
+          )}
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
             <span className="min-w-0 text-sm font-medium text-foreground wrap-anywhere">
               {heading}
@@ -79,24 +87,56 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
           </span>
         ) : null}
       </div>
-      <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border bg-background px-2.5 py-2">
-        {pushHooks ? (
-          <>
-            <span className="block min-w-0 text-foreground select-text! wrap-anywhere">
-              {m(PUSH_HOOKS_APPROVAL_QUESTION)}
-            </span>
-            <PushHooksApprovalDetails pushHooks={pushHooks} />
-          </>
-        ) : (
-          <ApprovalText
-            text={approval.detail || m(presentation.label)}
-            label={m(presentation.detailLabel)}
-            {...(approval.requestKind === "command"
-              ? {}
-              : { className: "font-sans text-muted-foreground" })}
-          />
-        )}
-      </div>
+      {paidPrompt ? (
+        <div className="flex min-w-0 flex-col gap-1.5 pl-6">
+          {paidPrompt.summaryLines.map((line, index) => (
+            <p
+              // oxlint-disable-next-line react/no-array-index-key -- static summary lines per card
+              key={index}
+              className="min-w-0 text-xs font-medium leading-5 text-foreground select-text! wrap-anywhere"
+            >
+              {line}
+            </p>
+          ))}
+          {paidPrompt.bodyNote ? (
+            <p className="min-w-0 text-xs leading-5 text-muted-foreground select-text! wrap-anywhere">
+              {paidPrompt.bodyNote}
+            </p>
+          ) : null}
+          {paidPrompt.requestPayload ? (
+            <details className="mt-0.5 min-w-0">
+              <summary className="cursor-pointer select-none text-xs text-muted-foreground hover:text-foreground">
+                {m(presentation.detailLabel)}
+              </summary>
+              <div className="mt-1.5 rounded-lg border border-border/60 bg-background px-2.5 py-2">
+                <ApprovalText
+                  text={paidPrompt.requestPayload}
+                  label={m(presentation.detailLabel)}
+                />
+              </div>
+            </details>
+          ) : null}
+        </div>
+      ) : (
+        <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border bg-background px-2.5 py-2">
+          {pushHooks ? (
+            <>
+              <span className="block min-w-0 text-foreground select-text! wrap-anywhere">
+                {m(PUSH_HOOKS_APPROVAL_QUESTION)}
+              </span>
+              <PushHooksApprovalDetails pushHooks={pushHooks} />
+            </>
+          ) : (
+            <ApprovalText
+              text={approval.detail || m(presentation.label)}
+              label={m(presentation.detailLabel)}
+              {...(approval.requestKind === "command"
+                ? {}
+                : { className: "font-sans text-muted-foreground" })}
+            />
+          )}
+        </div>
+      )}
       {approval.reason ? (
         <p className="text-muted-foreground select-text wrap-anywhere">{approval.reason}</p>
       ) : null}

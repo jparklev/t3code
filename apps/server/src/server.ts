@@ -1044,6 +1044,7 @@ const layerSpendApprovalCard = SpendApprovalCard.layer.pipe(
 
 const layerPaidSubagents = PaidSubagents.layer.pipe(
   Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, layerSpendApprovalCard)),
+  Layer.provide(layerServerSettings),
 );
 
 const layerMakeRoutes = Layer.mergeAll(

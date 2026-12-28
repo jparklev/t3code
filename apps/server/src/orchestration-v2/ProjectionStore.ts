@@ -10366,8 +10366,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sql
         .withTransaction(
           Effect.gen(function* () {
-            const grantRows = yield* sql<{ readonly runtime_request_id: string }>`
-              SELECT runtime_request_id
+            const grantRows = yield* sql<{
+              readonly runtime_request_id: string;
+              readonly decision: string | null;
+            }>`
+              SELECT runtime_request_id, json_extract(payload_json, '$.decision') AS decision
               FROM orchestration_v2_projection_runtime_requests
               WHERE thread_id = ${ownerThreadId}
                 AND runtime_request_id LIKE 'runtime-request:paid:agents:%'
@@ -10378,7 +10381,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             for (const row of grantRows) {
               // Format: runtime-request:paid:agents:<grantIndex>:<capMicroUsd>:<hash>
               const match = /^runtime-request:paid:agents:\d+:(\d+):/.exec(row.runtime_request_id);
-              const parsedUsd = match ? Number(match[1]) / 1_000_000 : 0;
+              const baseUsd = match ? Number(match[1]) / 1_000_000 : 0;
+              // acceptForSession grants +$5 instead of +$2 (+$3 over the encoded $2 base).
+              const parsedUsd =
+                baseUsd > 0 && row.decision === "acceptForSession" ? baseUsd + 3 : baseUsd;
               if (Number.isFinite(parsedUsd) && parsedUsd > approvedCapUsd) {
                 approvedCapUsd = parsedUsd;
               }

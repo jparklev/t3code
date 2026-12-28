@@ -5,6 +5,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ChildThreadApproval } from "@t3tools/client-runtime/state/thread-requests";
 import {
   fullAccessOverrideExplanation,
+  parsePaidApprovalPrompt,
   PUSH_HOOKS_APPROVAL_QUESTION,
 } from "@t3tools/client-runtime/state/thread-requests";
 import {
@@ -35,6 +36,9 @@ function ChildApproval({
   const [responding, setResponding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { approval } = entry;
+  const paidPrompt = approval.pushHooks
+    ? null
+    : parsePaidApprovalPrompt(approval.requestId, approval.detail);
   const childLink = (
     <InlineButton onClick={() => onOpenThread(entry.thread.threadId, entry.thread.environmentId)}>
       {entry.title}
@@ -56,6 +60,28 @@ function ChildApproval({
           <p className="mb-1">{messages(PUSH_HOOKS_APPROVAL_QUESTION)}</p>
           <PushHooksApprovalDetails pushHooks={approval.pushHooks} />
         </>
+      ) : paidPrompt ? (
+        <div className="flex flex-col gap-1">
+          {paidPrompt.summaryLines.map((line, index) => (
+            // oxlint-disable-next-line react/no-array-index-key -- static summary lines per card
+            <p key={index} className="text-foreground">
+              {line}
+            </p>
+          ))}
+          {paidPrompt.bodyNote ? (
+            <p className="text-muted-foreground">{paidPrompt.bodyNote}</p>
+          ) : null}
+          {paidPrompt.requestPayload ? (
+            <details className="mt-1">
+              <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                {approval.appName ?? approval.requestKind}
+              </summary>
+              <div className="mt-1">
+                <ApprovalText text={paidPrompt.requestPayload} />
+              </div>
+            </details>
+          ) : null}
+        </div>
       ) : (
         <ApprovalText text={approval.detail || approval.requestKind} />
       )}

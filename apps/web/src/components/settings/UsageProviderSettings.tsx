@@ -35,11 +35,13 @@ export function UsageProviderSettings({
   environmentId,
   environmentLabel,
   sources,
+  paidSubagentAutoApproveUsd,
   readOnly,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
   readonly sources: UnifiedSettings["usageLimitSources"];
+  readonly paidSubagentAutoApproveUsd: UnifiedSettings["paidSubagentAutoApproveUsd"];
   readonly readOnly: boolean;
 }) {
   const gt = useGT();
@@ -92,6 +94,29 @@ export function UsageProviderSettings({
         {Object.keys(sources).length === 0 ? (
           <SettingsRow title={gt`No usage sources yet`} />
         ) : null}
+        <SettingsRow
+          title={gt`Paid sub-agents standing budget`}
+          description={gt`Auto-approve paid OpenRouter sub-agents up to this per-thread cap.`}
+          control={
+            <Menu>
+              <MenuTrigger disabled={readOnly} render={<Button size="xs" variant="outline" />}>
+                {paidSubagentAutoApproveUsd === null
+                  ? gt`Ask each thread`
+                  : gt`$${{ amount: paidSubagentAutoApproveUsd }} / thread`}
+              </MenuTrigger>
+              <MenuPopup align="end">
+                {([null, 2, 5, 10] as const).map((amount) => (
+                  <MenuItem
+                    key={amount ?? "ask"}
+                    onClick={() => updateSettings({ paidSubagentAutoApproveUsd: amount })}
+                  >
+                    {amount === null ? gt`Ask each thread` : gt`$${{ amount }} / thread`}
+                  </MenuItem>
+                ))}
+              </MenuPopup>
+            </Menu>
+          }
+        />
         {Object.entries(sources).map(([key, source]) => {
           const id = UsageLimitSourceId.make(key);
           const kind = usageSourceKindOf(source);

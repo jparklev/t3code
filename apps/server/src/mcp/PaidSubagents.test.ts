@@ -31,6 +31,7 @@ import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as PaidSubagents from "./PaidSubagents.ts";
 import * as SpendApprovalCard from "./SpendApprovalCard.ts";
 
@@ -109,6 +110,7 @@ const setupHarness = Effect.gen(function* () {
   const layerBase = Layer.mergeAll(
     observedEventSinkLayer,
     stubOrchestrator,
+    ServerSettings.ServerSettingsService.layerTest({}),
     IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
     NodeCrypto.layer,
   );
@@ -455,7 +457,7 @@ const setupHarness = Effect.gen(function* () {
 
   const resolveApproval = (
     request: OrchestrationV2RuntimeRequest,
-    decision: "accept" | "decline",
+    decision: "accept" | "acceptForSession" | "acceptAlways" | "decline",
   ) =>
     Effect.gen(function* () {
       const sink = yield* EventSink.EventSinkV2;
@@ -566,6 +568,19 @@ it.live(
       assert.isTrue(card.id.startsWith("runtime-request:paid:agents:"));
       assert.strictEqual(card.nativeRequestRef, null);
 
+      const projections = yield* ProjectionStore.ProjectionStoreV2.pipe(
+        Effect.provide(harness.services),
+      );
+      const pendingProjection = yield* projections.getThreadProjection(ownerThreadId);
+      const pendingItem = pendingProjection.turnItems.find(
+        (item) => item.type === "approval_request" && item.requestId === card.id,
+      );
+      assert.strictEqual(pendingItem?.type, "approval_request");
+      if (pendingItem?.type === "approval_request") {
+        assert.strictEqual(pendingItem.heading, "Paid sub-agents");
+        assert.include(pendingItem.prompt ?? "", "DeepSeek V4.1 Flash");
+      }
+
       yield* harness.resolveApproval(card, "accept");
       yield* Effect.forEach(fibers, Fiber.join, { discard: true });
 
@@ -603,7 +618,7 @@ it.live(
         assert.include(nestedResult.failure, "Return your findings to the main thread");
       }
 
-      // Approving a second grant after a $5.05 overshoot raises the cap to $7.05 (true +$2 headroom!).
+      // Approving a second grant with acceptForSession (+$5) after a $5.05 overshoot raises the cap to $10.05!
       const secondFiber = yield* paid
         .gate({
           callerThreadId: ownerThreadId,
@@ -612,17 +627,14 @@ it.live(
         .pipe(Effect.forkChild);
       const secondCard = yield* Queue.take(harness.pendingQueue);
       assert.notStrictEqual(secondCard.id, card.id);
-      yield* harness.resolveApproval(secondCard, "accept");
+      yield* harness.resolveApproval(secondCard, "acceptForSession");
       yield* Fiber.join(secondFiber);
 
-      const projections = yield* ProjectionStore.ProjectionStoreV2.pipe(
-        Effect.provide(harness.services),
-      );
       const afterSecond = yield* projections.getPaidSubagentBudgetState(ownerThreadId);
       assert.strictEqual(afterSecond.approvedGrants, 2);
-      assert.isAbove(afterSecond.approvedCapUsd, afterSecond.spentUsd + 1.99);
+      assert.isAbove(afterSecond.approvedCapUsd, afterSecond.spentUsd + 4.99);
 
-      // Next paid call passes immediately under the new $7.05 cap without asking again.
+      // Next paid call passes immediately under the new $10.05 cap without asking again.
       yield* paid.gate({
         callerThreadId: ownerThreadId,
         target: { driver: "pi", model: "openrouter/deepseek/deepseek-v4.1-flash" },
@@ -633,5 +645,16 @@ it.live(
       assert.strictEqual(forkBudget.approvedGrants, 0);
       assert.strictEqual(forkBudget.approvedCapUsd, 0);
       assert.strictEqual(forkBudget.spentUsd, 0);
+
+      // Standing auto-approve budget lets the forked thread launch with zero approval cards.
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(harness.services),
+      );
+      yield* settings.updateSettings({ paidSubagentAutoApproveUsd: 2 });
+      yield* paid.gate({
+        callerThreadId: forkThreadId,
+        target: { driver: "pi", model: "openrouter/deepseek/deepseek-v4.1-flash" },
+      });
+      assert.strictEqual(yield* Queue.size(harness.pendingQueue), 0);
     }).pipe(Effect.scoped),
 );

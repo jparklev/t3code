@@ -800,6 +800,7 @@ export function EnvironmentProviderSettings({
         environmentId={environmentId}
         environmentLabel={environmentLabel}
         sources={settings.usageLimitSources}
+        paidSubagentAutoApproveUsd={settings.paidSubagentAutoApproveUsd}
         readOnly={readOnly}
       />
 
