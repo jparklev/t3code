@@ -307,6 +307,7 @@ const make = Effect.gen(function* () {
     (target: ThreadId | "all") => Effect.Effect<void, SpendLedgerError>
   >();
   const activeBoostRuns = new Map<ThreadId, Set<string>>();
+  const boostBlockedRuns = new Map<ThreadId, string>();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const currentMonth = Effect.map(DateTime.now, monthWindow);
@@ -632,6 +633,7 @@ const make = Effect.gen(function* () {
     if (cfg.approvalMode === "boost_only" && isToolCall && !boosted) {
       return {
         decision: "deny" as const,
+        boostBlocked: true as const,
         reason: `Paid tools require Boost for this message (Boost-only mode). Answer with built-in included tools and offer to Boost if helpful.${ANTI_BYPASS_SUFFIX}`,
         cfg,
         month,
@@ -667,7 +669,11 @@ const make = Effect.gen(function* () {
       return { kind: "paused" as const };
     }
     if (policy.decision === "deny") {
-      return { kind: "denied" as const, reason: policy.reason };
+      return {
+        kind: "denied" as const,
+        reason: policy.reason,
+        ...("boostBlocked" in policy && policy.boostBlocked ? { boostBlocked: true as const } : {}),
+      };
     }
 
     return yield* sql.withTransaction(
@@ -792,6 +798,10 @@ const make = Effect.gen(function* () {
         });
       }
       if (attempt.kind === "denied") {
+        if ("boostBlocked" in attempt && attempt.boostBlocked && input.runId) {
+          boostBlockedRuns.set(input.rootThreadId, input.runId);
+          yield* emitChange;
+        }
         return yield* new SpendDeniedError({ message: attempt.reason });
       }
       if (attempt.kind === "ok") {
@@ -1257,6 +1267,7 @@ const make = Effect.gen(function* () {
     yield* Effect.gen(function* () {
       if (includedOnly) {
         activeBoostRuns.delete(rootThreadId);
+        boostBlockedRuns.delete(rootThreadId);
         yield* channelStore.set(`${INCLUDED_ONLY_PREFIX}${rootThreadId}`, "1");
         yield* wakeWaiters(rootThreadId, {
           kind: "denied",
@@ -1279,6 +1290,9 @@ const make = Effect.gen(function* () {
       activeBoostRuns.set(rootThreadId, runs);
     }
     runs.add(runId);
+    if (boostBlockedRuns.delete(rootThreadId)) {
+      yield* emitChange;
+    }
     return true;
   });
 
@@ -1496,6 +1510,7 @@ const make = Effect.gen(function* () {
 
       const currentRoot = input?.enricher?.currentRootThreadId ?? input?.rootThreadId;
       const currentThreadIncludedOnly = currentRoot ? includedOnlyThreads.has(currentRoot) : false;
+      const boostBlockedRunId = currentRoot ? boostBlockedRuns.get(currentRoot) : undefined;
       const currentThreadBudget = currentRoot
         ? budgets.find((b) => b.rootThreadId === currentRoot)
         : undefined;
@@ -1566,6 +1581,7 @@ const make = Effect.gen(function* () {
         monthResetsAt: month.monthResetsAt,
         approvalMode: cfg.approvalMode,
         ...(currentRoot ? { currentThreadIncludedOnly } : {}),
+        ...(boostBlockedRunId ? { boostBlockedRunId } : {}),
         ...(currentThreadBudget ? { currentThreadBudget } : {}),
         balances,
         budgets,

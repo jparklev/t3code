@@ -4,6 +4,10 @@ import {
   RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import {
+  ProviderDriverKind,
+  defaultInstanceIdForDriver,
+} from "@t3tools/contracts/providerInstance";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderApprovalOption } from "@t3tools/contracts/providerPolicy";
 import type { SpendSnapshot, SpendSource, SpendWalletBalance } from "@t3tools/contracts/spend";
@@ -13,6 +17,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
@@ -20,6 +25,7 @@ import * as SpendApprovalCard from "../mcp/SpendApprovalCard.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { isTerminalRunStatus } from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import {
@@ -31,6 +37,7 @@ import * as TempoChannel from "./TempoChannel.ts";
 import * as TempoWallet from "./TempoWallet.ts";
 
 const utf8Encoder = new TextEncoder();
+const AUTO_ENABLED_PI_KEY = "auto-enabled-pi";
 
 export interface PaidModelTarget {
   readonly driver: string;
@@ -97,6 +104,9 @@ const make = Effect.gen(function* () {
   const settingsService = yield* ServerSettingsService;
   const digest = yield* Digest.Digest;
   const usageLimitsOpt = yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources);
+  const providerRegistryOpt = yield* Effect.serviceOption(
+    ProviderInstanceRegistry.ProviderInstanceRegistry,
+  );
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
 
   let pendingBudgetPasskey:
@@ -106,7 +116,7 @@ const make = Effect.gen(function* () {
   const threadTitleCache = new Map<ThreadId, string>();
 
   const forkScoped = <A, E>(effect: Effect.Effect<A, E>) =>
-    Effect.forkIn(effect.pipe(Effect.ignore), reactorScope);
+    Effect.forkIn(effect.pipe(Effect.ignore), reactorScope, { startImmediately: true });
 
   const hashId = (value: string) =>
     digest
@@ -518,11 +528,75 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const syncPaidModelsProvider = Effect.fn("SpendReactor.syncPaidModelsProvider")(function* (
+    connected: boolean,
+  ) {
+    const piDriver = ProviderDriverKind.make("pi");
+    if (connected) {
+      const currentSettings = yield* settingsService.getSettings.pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      const defaultPiId = defaultInstanceIdForDriver(piDriver);
+      const alreadyAutoEnabled = yield* ledger.channelStore
+        .get(AUTO_ENABLED_PI_KEY)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (alreadyAutoEnabled !== "1" && currentSettings) {
+        let markCompleted = true;
+        if (currentSettings.providerInstances[defaultPiId] === undefined) {
+          markCompleted = yield* settingsService
+            .updateProviderInstance({
+              operation: "upsert",
+              instanceId: defaultPiId,
+              instance: {
+                driver: piDriver,
+                displayName: "Paid models",
+                enabled: true,
+                config: { enabled: true },
+              },
+            })
+            .pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            );
+        }
+        if (markCompleted) {
+          yield* ledger.channelStore.set(AUTO_ENABLED_PI_KEY, "1").pipe(Effect.ignore);
+        }
+      }
+    }
+    if (Option.isSome(providerRegistryOpt)) {
+      const instances = yield* providerRegistryOpt.value.listInstances.pipe(
+        Effect.orElseSucceed(() => []),
+      );
+      for (const instance of instances) {
+        if (instance.driverKind === piDriver) {
+          yield* instance.snapshot.refresh.pipe(Effect.ignore);
+        }
+      }
+    }
+  });
+
   yield* Effect.addFinalizer(() => tempoChannel.settleAll());
 
   const start: SpendReactorShape["start"] = Effect.fn("SpendReactor.start")(function* () {
     if (started) return;
     started = true;
+
+    let lastWalletConnected = yield* wallet.isConnected().pipe(Effect.orElseSucceed(() => false));
+    if (lastWalletConnected) {
+      yield* forkScoped(syncPaidModelsProvider(true));
+    }
+
+    yield* forkScoped(
+      Stream.runForEach(ledger.changes, () =>
+        Effect.gen(function* () {
+          const connected = yield* wallet.isConnected().pipe(Effect.orElseSucceed(() => false));
+          if (connected === lastWalletConnected) return;
+          lastWalletConnected = connected;
+          yield* syncPaidModelsProvider(connected);
+        }),
+      ),
+    );
 
     yield* forkScoped(
       Stream.runForEach(orchestrator.streamReactorEvents("lifecycle"), (event) =>

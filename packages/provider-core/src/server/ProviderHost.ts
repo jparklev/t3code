@@ -39,6 +39,12 @@ export interface ProviderInferenceEndpoint {
   readonly revoke: Effect.Effect<void>;
 }
 
+export interface ProviderBundledCommand {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
 export class ProviderHost extends Context.Service<
   ProviderHost,
   {
@@ -91,5 +97,7 @@ export class ProviderHost extends Context.Service<
       readonly threadId: ThreadId;
       readonly getProviderTurnId?: () => string | undefined;
     }) => Effect.Effect<ProviderInferenceEndpoint | undefined>;
+    /** Fallback command for T3's bundled Pi runtime when `pi` is not installed on PATH. */
+    readonly bundledPiCommand?: ProviderBundledCommand;
   }
 >()("@t3tools/provider-core/server/ProviderHost") {}

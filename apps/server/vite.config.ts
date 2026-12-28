@@ -52,6 +52,8 @@ if (!TELEMETRY_CHANNELS.includes(telemetryChannel)) {
 const packMode = process.env.T3CODE_PACK_EXE;
 const packBootstrap = packMode === "1";
 const packExecutable = packBootstrap || packMode === "bundle";
+// Single executables cannot import external ESM subpaths like mppx's `zod/mini`; bundle zod only for SEA.
+const isExeBundledZod = (id: string) => packExecutable && (id === "zod" || id.startsWith("zod/"));
 const cliAssetDir = process.env.T3CODE_CLI_ASSET_DIR ?? "";
 if (packExecutable && !cliAssetDir) throw new Error("Build the executable with build:exe.");
 const bundledOfficeEngines = new Set<string>();
@@ -185,9 +187,10 @@ export default mergeConfig(
       alias: { "jsonc-parser": "jsonc-parser/lib/esm/main.js" },
       deps: {
         // alwaysBundle=false has no opinion; neverBundle must retain transitive native acceleration.
-        alwaysBundle: shouldBundleCliDependency,
+        alwaysBundle: (id: string) => isExeBundledZod(id) || shouldBundleCliDependency(id),
         neverBundle: (id: string) =>
-          (packBootstrap && id === "./binMain.ts") || isExternalCliDependency(id),
+          (packBootstrap && id === "./binMain.ts") ||
+          (!isExeBundledZod(id) && isExternalCliDependency(id)),
         onlyBundle: false,
       },
       banner: {

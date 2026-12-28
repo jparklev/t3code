@@ -2437,6 +2437,74 @@ export const verifyPackagedBundleIsSelfContained = Effect.fn("verifyPackagedBund
           ),
       }),
     );
+
+    // Also prove bundled Pi + jiti survived packaging by loading a TS extension over `__pi --mode rpc`.
+    const piProbeDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pi-self-check-" });
+    const piProbeExt = path.join(piProbeDir, "probe-ext.ts");
+    yield* fs.writeFileString(
+      piProbeExt,
+      `import { stripFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+export default function probe(pi: ExtensionAPI) {
+  if (typeof stripFrontmatter !== "function" || !Type.Object({ ok: Type.Boolean() })) {
+    throw new Error("Bundled Pi extension imports unavailable");
+  }
+  pi.registerProvider("openrouter", { baseUrl: "http://127.0.0.1:1/v1" });
+}
+`,
+    );
+    yield* runCommand(
+      ChildProcess.make(
+        process.execPath,
+        [
+          "--no-global-search-paths",
+          entryPoint,
+          "__pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--offline",
+          "--extension",
+          piProbeExt,
+        ],
+        {
+          cwd: piProbeDir,
+          stdout: "pipe",
+          stderr: "pipe",
+          stdin: Stream.make(
+            new TextEncoder().encode('{"id":"1","type":"get_available_models"}\n'),
+          ),
+          env: {
+            ...process.env,
+            NODE_PATH: "",
+            HOME: piProbeDir,
+            OPENROUTER_API_KEY: "t3-wallet-gateway-probe",
+          },
+        },
+      ),
+      {
+        label: "bundled Pi runtime self-containment check (node bin.mjs __pi --mode rpc)",
+        verbose: input.verbose,
+      },
+    ).pipe(
+      Effect.timeout(BUNDLE_SELF_CHECK_TIMEOUT),
+      Effect.catchTags({
+        TimeoutError: () =>
+          Effect.fail(
+            new BundleNotSelfContainedError({
+              exitCode: -1,
+              output: `Bundled Pi (__pi) did not answer within ${Duration.toSeconds(BUNDLE_SELF_CHECK_TIMEOUT)}s.`,
+            }),
+          ),
+        BuildCommandFailedError: (error) =>
+          Effect.fail(
+            new BundleNotSelfContainedError({
+              exitCode: error.exitCode,
+              output: `${error.stderrTail ?? ""}${error.stdoutTail ?? ""}`.trim(),
+            }),
+          ),
+      }),
+    );
   },
 );
 
@@ -2974,6 +3042,11 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       resetAdHocDarwinSignature: platform === "mac" && !signed,
     },
     files: [
+      // Positive node_modules patterns drop electron-builder's implicit "**/*", so keep it explicit.
+      // Match the pi-runtime/node_modules parent directly so electron-builder's !**/node_modules/**
+      // exclusion does not prune it before reaching jiti.
+      "**/*",
+      "apps/server/dist/pi-runtime/node_modules/**/*",
       ...DESKTOP_FILE_EXCLUSIONS,
       ...(platform === "mac"
         ? resolveMacFileExclusions(arch)

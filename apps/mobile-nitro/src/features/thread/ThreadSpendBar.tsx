@@ -1,8 +1,9 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { createBoostArms } from "@t3tools/client-runtime/boost-arms";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { isAtomCommandInterrupted, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
+  RETRY_WITH_BOOST_PROMPT,
   SPEND_ALLOWANCE_PRESETS,
   SPEND_APPROVAL_MODES,
   canUseBoost,
@@ -11,8 +12,11 @@ import {
   formatChargeLabel,
   formatShortUsd,
   isTempoKeyExpiringSoon,
+  resolveRetryWithBoostState,
   selectVisibleThreadBudgets,
+  shouldShowAddFunds,
   shouldShowThreadSpendBar,
+  summarizeThreadRetryContext,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 import {
@@ -20,15 +24,17 @@ import {
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
 } from "@t3tools/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type EnvironmentId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import { DEFAULT_RUNTIME_MODE } from "@t3tools/contracts/providerPolicy";
 import type { SpendApprovalMode, SpendCharge, SpendSnapshot } from "@t3tools/contracts/spend";
 import { formatCostUsd } from "@t3tools/shared/usageFormat";
 import { T3UIKit } from "app-t3uikit";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { renderRoot, Text, View, ViewController } from "nitro-ui-renderer";
 
 import {
@@ -37,14 +43,17 @@ import {
   useFormattingLocale,
   useMessages,
 } from "../../i18n/messages.ts";
-import { openUrl } from "../../platform/native.ts";
+import { openUrl, randomUUID } from "../../platform/native.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
+import { environmentThreadDetails, threadEnvironment } from "../../state/threads.ts";
+import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { Icon } from "../../ui/Icon.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { confirmAlert } from "../../ui/uikit.ts";
+import { confirmAlert, impactHaptic, showAlert } from "../../ui/uikit.ts";
 
 const NO_SPEND_ATOM = Atom.make(AsyncResult.initial<SpendSnapshot>()).pipe(
   Atom.withLabel("nitro:spend:none"),
@@ -83,6 +92,116 @@ export function useThreadSpendCharges(
     (result) => AsyncResult.getOrElse(result, () => null)?.charges,
   );
 }
+
+const RETRY_ICON_LAYOUT = {
+  width: 30,
+  height: 30,
+  alignItems: "center",
+  justifyContent: "center",
+} as const;
+
+const RETRY_SPINNER_LAYOUT = { width: 14, height: 14 } as const;
+
+export const AssistantRetryWithBoostButton = memo(function AssistantRetryWithBoostButton(props: {
+  readonly threadRef: ScopedThreadRef;
+  readonly projectedItem: OrchestrationV2ProjectedTurnItem;
+}) {
+  const { threadRef, projectedItem } = props;
+  const { environmentId, threadId } = threadRef;
+  const theme = useTheme();
+  const m = useMessages();
+  const [busy, setBusy] = useState(false);
+  const supported = useSpendSupported(environmentId);
+  const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+
+  const runId = projectedItem.item.runId ?? undefined;
+  const threadInfo = useAtomValue(environmentThreadDetails.quietThreadAtom(threadRef), (scoped) => {
+    if (!scoped) return null;
+    const summary = summarizeThreadRetryContext(scoped.projection.runs, runId);
+    return {
+      ...summary,
+      runtimeMode: scoped.projection.thread.runtimeMode ?? DEFAULT_RUNTIME_MODE,
+      interactionMode: scoped.projection.thread.interactionMode ?? "default",
+    };
+  });
+
+  const shouldQuerySpend =
+    supported &&
+    canRead &&
+    projectedItem.item.type === "assistant_message" &&
+    projectedItem.item.status === "completed" &&
+    runId !== undefined &&
+    threadInfo !== null &&
+    runId === threadInfo.latestRunId;
+
+  const snapshot = useAtomValue(
+    shouldQuerySpend
+      ? serverEnvironment.spend({ environmentId, input: { activeThreadId: threadId } })
+      : NO_SPEND_ATOM,
+    (result) => AsyncResult.getOrElse(result, () => null),
+  );
+
+  if (!shouldQuerySpend || !threadInfo) return null;
+
+  const state = resolveRetryWithBoostState({
+    snapshot,
+    runId,
+    latestRunId: threadInfo.latestRunId,
+    runWasBoosted: threadInfo.runWasBoosted,
+    canOperate,
+    isWorking: threadInfo.isWorking,
+  });
+  if (state === "hidden") return null;
+
+  const label = m(turnSpendCopy.retryWithBoost);
+  const handleRetry = () => {
+    if (busy) return;
+    setBusy(true);
+    impactHaptic();
+    void runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
+      environmentId,
+      input: {
+        threadId,
+        message: {
+          messageId: MessageId.make(randomUUID()),
+          role: "user",
+          text: RETRY_WITH_BOOST_PROMPT,
+          attachments: [],
+        },
+        runtimeMode: threadInfo.runtimeMode,
+        interactionMode: threadInfo.interactionMode,
+        dispatchMode: "queue",
+        boost: true,
+      },
+    })
+      .then((result) => {
+        if (result._tag !== "Success" && !isAtomCommandInterrupted(result)) {
+          void showAlert(mNow(msg("Could not retry with Boost")), mNow(msg("Please try again.")));
+        }
+      })
+      .finally(() => setBusy(false));
+  };
+
+  if (state === "prominent") {
+    return <Button label={label} tone="secondary" compact disabled={busy} onPress={handleRetry} />;
+  }
+
+  return (
+    <Pressable
+      onPress={handleRetry}
+      disabled={busy}
+      accessibilityTitle={label}
+      layout={RETRY_ICON_LAYOUT}
+    >
+      {busy ? (
+        <ActivityIndicator layout={RETRY_SPINNER_LAYOUT} />
+      ) : (
+        <Icon name="bolt.circle" size={13} color={theme.iconSubtle} />
+      )}
+    </Pressable>
+  );
+});
 
 function approvalModeLabel(mode: SpendApprovalMode, m: MessageResolver): string {
   switch (mode) {
@@ -386,6 +505,14 @@ function WalletSheetContent(props: { readonly target: WalletSheetTarget }) {
                 </Text>
               ) : null}
               <View layout={{ flexDirection: "row", gap: 8 }}>
+                {shouldShowAddFunds(tempoBalance) ? (
+                  <Button
+                    label={m(turnSpendCopy.addFunds)}
+                    tone="secondary"
+                    compact
+                    onPress={() => void openUrl(tempoBalance!.addFundsUrl!)}
+                  />
+                ) : null}
                 {tempoBalance?.manageUrl ? (
                   <Button
                     label={m(msg("Manage"))}

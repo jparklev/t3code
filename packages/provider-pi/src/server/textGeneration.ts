@@ -12,9 +12,11 @@ import {
   noCompatibilityPolicy,
   type ProviderCompatibilityLookup,
 } from "@t3tools/provider-core/server/compatibility";
+import type { ProviderBundledCommand } from "@t3tools/provider-core/server/ProviderHost";
 import { parseGenericCliVersion } from "@t3tools/provider-core/server/snapshotProbe";
 import type { PiSettings } from "../settings.ts";
 
+import { mergePiCommandEnv, resolvePiCommand } from "./command.ts";
 import { makePiRpcConnection, piRecordField, piRecordString, resolvePiModelSlug } from "./rpc.ts";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
@@ -38,6 +40,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
   piSettings: PiSettings,
   environment: NodeJS.ProcessEnv = process.env,
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
+  bundledPiCommand?: ProviderBundledCommand,
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
@@ -46,7 +49,12 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
       const { operation, cwd, prompt, modelSelection } = request;
       const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
       if (thinking !== undefined && isPiThinkingLevel(thinking)) {
-        const output = yield* runPiVersionCommand(piSettings, environment, cwd).pipe(
+        const output = yield* runPiVersionCommand(
+          piSettings,
+          environment,
+          cwd,
+          bundledPiCommand,
+        ).pipe(
           Effect.timeoutOption(4_000),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
@@ -85,11 +93,16 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         // Background naming/content helpers must never mutate the workspace.
         disableTools: true,
       });
+      const resolvedCommand = yield* resolvePiCommand(
+        piSettings.binaryPath,
+        environment,
+        bundledPiCommand,
+      );
       const connection = yield* makePiRpcConnection({
-        command: piSettings.binaryPath || "pi",
-        args: launch.args,
+        command: resolvedCommand.command,
+        args: [...resolvedCommand.prefixArgs, ...launch.args],
         cwd,
-        env: launch.env,
+        env: mergePiCommandEnv(launch.env, resolvedCommand),
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
       if (modelSelection.model !== "default") {

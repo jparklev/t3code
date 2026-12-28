@@ -820,6 +820,15 @@
           "copyrights": ["Copyright (c) Microsoft Corporation"]
         }
       ]
+    },
+    {
+      "name": "accounts",
+      "license": "MIT OR Apache-2.0",
+      "sourceUrl": "https://github.com/tempoxyz/accounts",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) 2026-Present Tempo"]
+      }
     }
   ]
 }

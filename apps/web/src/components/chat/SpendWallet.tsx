@@ -10,6 +10,7 @@ import {
   isTempoKeyExpiringSoon,
   isTempoTransactionUrl,
   selectVisibleThreadBudgets,
+  shouldShowAddFunds,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -507,11 +508,28 @@ export function SpendWalletView({
                         : gt`Unavailable`}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-2xs text-muted-foreground">
                     <span>
                       <T>Passkey connected</T>
                     </span>
-                    <div className="flex items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {shouldShowAddFunds(tempoBalance) ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost-muted"
+                          render={
+                            <a
+                              href={tempoBalance!.addFundsUrl!}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            />
+                          }
+                        >
+                          {m(turnSpendCopy.addFunds)}
+                          <ExternalLinkIcon aria-hidden className="size-2.5" />
+                        </Button>
+                      ) : null}
                       {tempoBalance?.manageUrl ? (
                         <Button
                           type="button"

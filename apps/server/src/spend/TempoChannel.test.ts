@@ -8628,4 +8628,49 @@ describe("TempoChannel (loopback mppx + simulated chain)", () => {
         );
       }),
   );
+
+  it.live(
+    "falls back to OpenRouter public /api/v1/models when Tempo gateway /v1/models returns 404",
+    () =>
+      Effect.gen(function* () {
+        const seenUrls: Array<string> = [];
+        const fakeFetch: typeof fetch = async (input) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          seenUrls.push(url);
+          if (url === "https://openrouter.mpp.tempo.xyz/v1/models") {
+            return new Response("Not Found", { status: 404 });
+          }
+          if (url === "https://openrouter.ai/api/v1/models") {
+            return new Response(
+              JSON.stringify({ data: [{ id: "deepseek/deepseek-flash-latest" }] }),
+              {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          return new Response("Unexpected", { status: 500 });
+        };
+
+        const layer = makeTempoTestLayer({
+          gatewayUrl: "https://openrouter.mpp.tempo.xyz",
+          baseFetch: fakeFetch,
+          monthlySpendAllowanceUsd: 20,
+        });
+        yield* Effect.gen(function* () {
+          const channel = yield* TempoChannel.TempoChannel;
+          const res = yield* channel.listModels();
+          expect(res.status).toBe(200);
+          const json = (yield* Effect.promise(() => res.json())) as {
+            data: Array<{ id: string }>;
+          };
+          expect(json.data[0]?.id).toBe("deepseek/deepseek-flash-latest");
+          expect(seenUrls).toEqual([
+            "https://openrouter.mpp.tempo.xyz/v1/models",
+            "https://openrouter.ai/api/v1/models",
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

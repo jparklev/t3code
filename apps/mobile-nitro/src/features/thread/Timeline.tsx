@@ -101,7 +101,7 @@ import {
   openQuoteAssistantMessageSheet,
 } from "./AssistantCitationSheet.tsx";
 import { resolveV2ItemSupport } from "@t3tools/client-runtime/state/item-support";
-import { useThreadSpendCharges } from "./ThreadSpendBar.tsx";
+import { AssistantRetryWithBoostButton, useThreadSpendCharges } from "./ThreadSpendBar.tsx";
 import {
   formatChargeAmountLabel,
   formatQuietTurnSpendSubject,
@@ -1056,6 +1056,12 @@ const AssistantMessage = memo(function AssistantMessage(props: {
           ) : null}
           {message.projectedItem ? (
             <AssistantSpend threadRef={threadRef} projectedItem={message.projectedItem} />
+          ) : null}
+          {message.projectedItem ? (
+            <AssistantRetryWithBoostButton
+              threadRef={threadRef}
+              projectedItem={message.projectedItem}
+            />
           ) : null}
           <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
             {formatMessageTime(message.updatedAt)}

@@ -128,3 +128,19 @@ export function useThreadSpendCharges(
   );
   return query.data?.charges;
 }
+
+export function useThreadSpendSnapshot(
+  environmentId: EnvironmentId | null,
+  activeThreadId: ThreadId | null,
+): SpendSnapshot | null {
+  const isSupported = useSpendSupported(environmentId);
+  const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const resolve = useMessages();
+  const query = useEnvironmentQuery(
+    environmentId === null || activeThreadId === null || !isSupported || !canRead
+      ? null
+      : serverEnvironment.spend({ environmentId, input: { activeThreadId } }),
+    resolve,
+  );
+  return query.data;
+}

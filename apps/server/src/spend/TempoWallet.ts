@@ -716,6 +716,10 @@ async function readOnChainTempoBalance(input: {
   const client = createClient({ chain, transport: http(input.rpcUrl, { retryCount: 0 }) });
   const label = input.chainId === Chain.testnet.id ? "Tempo (Moderato testnet)" : "Tempo";
 
+  const addFundsUrl =
+    input.chainId === Chain.mainnet.id
+      ? `https://id.tempo.xyz/deposit?address=${encodeURIComponent(input.account)}&chain=mainnet&amount=5.00`
+      : undefined;
   try {
     const [bal, remainingLimit] = await Promise.all([
       Actions.token.getBalance(client, { account: input.account, token }),
@@ -767,6 +771,7 @@ async function readOnChainTempoBalance(input: {
         : {}),
       account: input.account,
       manageUrl: TEMPO_WALLET_MANAGE_URL,
+      ...(addFundsUrl ? { addFundsUrl } : {}),
     };
   } catch {
     return {
@@ -782,6 +787,7 @@ async function readOnChainTempoBalance(input: {
         : {}),
       account: input.account,
       manageUrl: TEMPO_WALLET_MANAGE_URL,
+      ...(addFundsUrl ? { addFundsUrl } : {}),
     };
   }
 }
@@ -1297,6 +1303,14 @@ const make = Effect.gen(function* () {
         signal: abort.signal,
         device: "T3 Code · Tempo Wallet",
         challenge,
+        ...(chainId === Chain.mainnet.id
+          ? {
+              funding: {
+                amount: String(Math.min(5, Math.max(1, Math.round(allowanceUsd)))),
+                token: "OUSD",
+              },
+            }
+          : {}),
         accessKey: {
           expiry: `${DEFAULT_EXPIRY_DAYS}d`,
           limits,

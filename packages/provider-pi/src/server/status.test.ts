@@ -444,4 +444,47 @@ describe("PiProvider", () => {
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "strips redundant vendor prefixes from OpenRouter model names while preserving other providers",
+    () =>
+      Effect.gen(function* () {
+        const spawner = yield* piDiscoverySpawner({
+          models: [
+            {
+              provider: "openrouter",
+              id: "anthropic/claude-sonnet-4.6",
+              name: "Anthropic: Claude Sonnet 4.6",
+              cost: { input: 3, output: 15 },
+            },
+            {
+              provider: "openrouter",
+              id: "deepseek/deepseek-chat-v3.1",
+              name: "DeepSeek: DeepSeek Chat V3.1",
+              cost: { input: 0.2, output: 0.8 },
+            },
+            {
+              provider: "anthropic",
+              id: "claude-opus-4.5",
+              name: "Anthropic: Direct Claude",
+            },
+          ],
+        });
+        const snapshot = yield* checkPiProviderStatus(settings).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        assert.equal(
+          snapshot.models.find((m) => m.slug === "openrouter/anthropic/claude-sonnet-4.6")?.name,
+          "Claude Sonnet 4.6",
+        );
+        assert.equal(
+          snapshot.models.find((m) => m.slug === "openrouter/deepseek/deepseek-chat-v3.1")?.name,
+          "DeepSeek Chat V3.1",
+        );
+        assert.equal(
+          snapshot.models.find((m) => m.slug === "anthropic/claude-opus-4.5")?.name,
+          "Anthropic: Direct Claude",
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

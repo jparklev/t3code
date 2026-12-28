@@ -2251,13 +2251,26 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
   const listModels: TempoChannelServiceShape["listModels"] = Effect.fn("TempoChannel.listModels")(
     function* (signal) {
       const tempoConfig = yield* wallet.getSigningConfig();
+      const openRouterModelsUrl = `${OPENROUTER_API_BASE}/models`;
       const baseUrl = tempoConfig ? tempoConfig.url : OPENROUTER_API_BASE;
       const modelsUrl = baseUrl.endsWith("/v1") ? `${baseUrl}/models` : `${baseUrl}/v1/models`;
-      return yield* Effect.tryPromise({
-        try: (effectSignal) => fetchFn(modelsUrl, { signal: signal ?? effectSignal }),
-        catch: () =>
-          new TempoChannelError({ status: 502, message: "Failed to load upstream model list." }),
-      });
+      const fetchModels = (url: string) =>
+        Effect.tryPromise({
+          try: (effectSignal) => fetchFn(url, { signal: signal ?? effectSignal }),
+          catch: () =>
+            new TempoChannelError({ status: 502, message: "Failed to load upstream model list." }),
+        });
+      if (modelsUrl === openRouterModelsUrl) {
+        return yield* fetchModels(openRouterModelsUrl);
+      }
+      const primary = yield* fetchModels(modelsUrl).pipe(Effect.result);
+      if (primary._tag === "Success" && primary.success.ok) {
+        return primary.success;
+      }
+      if (primary._tag === "Success") {
+        void primary.success.body?.cancel().catch(() => undefined);
+      }
+      return yield* fetchModels(openRouterModelsUrl);
     },
   );
 

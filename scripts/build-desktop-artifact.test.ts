@@ -1196,4 +1196,27 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       }),
     ),
   );
+
+  it.effect(
+    "includes bundled Pi jiti dependencies alongside explicit **/* in desktop files config",
+    () =>
+      Effect.gen(function* () {
+        for (const platform of ["mac", "linux"] as const) {
+          const config = yield* createBuildConfig(
+            platform,
+            platform === "mac" ? "dmg" : "AppImage",
+            "0.1.18",
+            false,
+            false,
+            undefined,
+            undefined,
+            false,
+            "x64",
+          );
+          const files = config.files as ReadonlyArray<string>;
+          assert.include(files, "**/*");
+          assert.include(files, "apps/server/dist/pi-runtime/node_modules/**/*");
+        }
+      }),
+  );
 });

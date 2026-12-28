@@ -23,7 +23,9 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import type { ProviderBundledCommand } from "@t3tools/provider-core/server/ProviderHost";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
+import { mergePiCommandEnv, resolvePiCommand, type ResolvedPiCommand } from "./command.ts";
 import {
   makePiRpcConnection,
   PiRpcError,
@@ -98,6 +100,19 @@ function piModelsFromSettings(
   );
 }
 
+const OPENROUTER_VENDOR_PREFIX = /^[^:]{2,32}:\s+/;
+
+function cleanDiscoveredModelName(
+  rawName: string | undefined,
+  isOpenRouter: boolean,
+  fallback: string,
+): string {
+  if (!rawName) return fallback;
+  if (!isOpenRouter) return rawName;
+  const stripped = rawName.replace(OPENROUTER_VENDOR_PREFIX, "").trim();
+  return stripped.length > 0 ? stripped : rawName;
+}
+
 function parseDiscoveredModels(
   data: unknown,
   state: unknown,
@@ -143,7 +158,7 @@ function parseDiscoveredModels(
         : undefined;
     parsed.push({
       slug,
-      name: recordString(model, "name") ?? slug,
+      name: cleanDiscoveredModelName(recordString(model, "name"), isOpenRouter, slug),
       subProvider: provider,
       isCustom: false,
       ...(pricing === undefined ? {} : { pricing }),
@@ -159,7 +174,7 @@ function parseDiscoveredModels(
 }
 
 const makePiDiscoveryConnection = Effect.fnUntraced(function* (
-  piSettings: PiSettings,
+  resolvedCommand: ResolvedPiCommand,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
   cwd?: string,
@@ -176,10 +191,10 @@ const makePiDiscoveryConnection = Effect.fnUntraced(function* (
     shortLived: true,
   });
   const connection = yield* makePiRpcConnection({
-    command: piSettings.binaryPath || "pi",
-    args: launch.args,
+    command: resolvedCommand.command,
+    args: [...resolvedCommand.prefixArgs, ...launch.args],
     cwd,
-    env: launch.env,
+    env: mergePiCommandEnv(launch.env, resolvedCommand),
   });
   yield* Stream.fromQueue(connection.events).pipe(
     Stream.runDrain,
@@ -204,13 +219,18 @@ const PI_LOGGED_RPC_OPERATIONS = new Set([
 const PI_PROJECT_TRUST_ARGUMENTS = new Set(["--approve", "-a", "--no-approve", "-na"]);
 
 const readPiInventory = Effect.fn("PiProviderStatus.readPiInventory")(function* (
-  piSettings: PiSettings,
+  resolvedCommand: ResolvedPiCommand,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
   timeoutMs: number,
   cwd?: string,
 ) {
-  const connection = yield* makePiDiscoveryConnection(piSettings, environment, launchArgs, cwd);
+  const connection = yield* makePiDiscoveryConnection(
+    resolvedCommand,
+    environment,
+    launchArgs,
+    cwd,
+  );
   const stateData = yield* connection.request({ type: "get_state" }, timeoutMs);
   const modelsData = yield* connection.request({ type: "get_available_models" }, timeoutMs);
   const commandsData = yield* connection
@@ -224,13 +244,13 @@ const readPiInventory = Effect.fn("PiProviderStatus.readPiInventory")(function* 
 const discoverPiTextGenerationModelSlugs = Effect.fn(
   "PiProviderStatus.discoverPiTextGenerationModelSlugs",
 )(function* (
-  piSettings: PiSettings,
+  resolvedCommand: ResolvedPiCommand,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
   cwd?: string,
 ) {
   const connection = yield* makePiDiscoveryConnection(
-    piSettings,
+    resolvedCommand,
     environment,
     launchArgs,
     cwd,
@@ -242,7 +262,7 @@ const discoverPiTextGenerationModelSlugs = Effect.fn(
 }, Effect.scoped);
 
 const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function* (
-  piSettings: PiSettings,
+  resolvedCommand: ResolvedPiCommand,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
   cwd?: string,
@@ -251,7 +271,7 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
   // This optional probe must finish before the normal discovery deadline so
   // it cannot discard an otherwise usable catalog and authentication state.
   const textGenerationModelSlugsFiber = yield* discoverPiTextGenerationModelSlugs(
-    piSettings,
+    resolvedCommand,
     environment,
     launchArgs,
     cwd,
@@ -270,7 +290,7 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
     Effect.forkScoped,
   );
   const { stateData, modelsData, commandsData } = yield* readPiInventory(
-    piSettings,
+    resolvedCommand,
     environment,
     launchArgs,
     timeoutMs,
@@ -285,7 +305,13 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
         (error.operation === "read" || error.operation === "exit") &&
         !launchArgs.some((arg) => PI_PROJECT_TRUST_ARGUMENTS.has(arg)),
       () =>
-        readPiInventory(piSettings, environment, [...launchArgs, "--no-approve"], timeoutMs, cwd),
+        readPiInventory(
+          resolvedCommand,
+          environment,
+          [...launchArgs, "--no-approve"],
+          timeoutMs,
+          cwd,
+        ),
     ),
   );
   const discoveredModels = yield* Effect.fromResult(parseDiscoveredModels(modelsData, stateData));
@@ -322,14 +348,25 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
 }, Effect.scoped);
 
 export const discoverPiCommandsForCwd = Effect.fn("discoverPiCommandsForCwd")(
-  function* (piSettings: PiSettings, environment: NodeJS.ProcessEnv, cwd: string) {
+  function* (
+    piSettings: PiSettings,
+    environment: NodeJS.ProcessEnv,
+    cwd: string,
+    bundledPiCommand?: ProviderBundledCommand,
+  ) {
     const launchArgs = resolvePiLaunchArgs(piSettings.launchArgs);
     if (!launchArgs.ok) {
       return yield* new PiRpcError({ operation: "launch", detail: launchArgs.message });
     }
+    const probeEnvironment = providerProbeEnvironment(environment);
+    const resolvedCommand = yield* resolvePiCommand(
+      piSettings.binaryPath,
+      probeEnvironment,
+      bundledPiCommand,
+    );
     const connection = yield* makePiDiscoveryConnection(
-      piSettings,
-      providerProbeEnvironment(environment),
+      resolvedCommand,
+      probeEnvironment,
       launchArgs.args,
       cwd,
     );
@@ -353,23 +390,33 @@ export const discoverPiCommandsForCwd = Effect.fn("discoverPiCommandsForCwd")(
   },
 );
 
+const runResolvedPiVersionCommand = Effect.fn("PiProviderStatus.runResolvedPiVersionCommand")(
+  function* (resolved: ResolvedPiCommand, environment: NodeJS.ProcessEnv, cwd?: string) {
+    const env = mergePiCommandEnv(environment, resolved);
+    const spawnCommand = yield* resolveSpawnCommand(
+      resolved.command,
+      [...resolved.prefixArgs, "--version"],
+      { env },
+    );
+    return yield* spawnAndCollect(
+      resolved.command,
+      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        env,
+        shell: spawnCommand.shell,
+        ...(cwd === undefined ? {} : { cwd }),
+      }),
+    );
+  },
+);
+
 export const runPiVersionCommand = Effect.fn("PiProviderStatus.runPiVersionCommand")(function* (
   piSettings: PiSettings,
   environment: NodeJS.ProcessEnv,
   cwd?: string,
+  bundledPiCommand?: ProviderBundledCommand,
 ) {
-  const command = piSettings.binaryPath || "pi";
-  const spawnCommand = yield* resolveSpawnCommand(command, ["--version"], {
-    env: environment,
-  });
-  return yield* spawnAndCollect(
-    command,
-    ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-      env: environment,
-      shell: spawnCommand.shell,
-      ...(cwd === undefined ? {} : { cwd }),
-    }),
-  );
+  const resolved = yield* resolvePiCommand(piSettings.binaryPath, environment, bundledPiCommand);
+  return yield* runResolvedPiVersionCommand(resolved, environment, cwd);
 });
 
 /**
@@ -380,7 +427,7 @@ export const runPiVersionCommand = Effect.fn("PiProviderStatus.runPiVersionComma
  */
 const describeUnavailablePiModel = Effect.fn("PiProviderStatus.describeUnavailablePiModel")(
   function* (
-    piSettings: PiSettings,
+    resolved: ResolvedPiCommand,
     environment: NodeJS.ProcessEnv,
     launchArgs: ReadonlyArray<string>,
     model: { readonly provider: string; readonly id: string },
@@ -390,17 +437,25 @@ const describeUnavailablePiModel = Effect.fn("PiProviderStatus.describeUnavailab
     if (launchArgs.includes("--api-key")) {
       return unavailable;
     }
-    const command = piSettings.binaryPath || "pi";
+    const env = mergePiCommandEnv(environment, resolved);
     const output = yield* resolveSpawnCommand(
-      command,
-      ["auth", "check", "--provider", model.provider, "--json", "--no-refresh"],
-      { env: environment },
+      resolved.command,
+      [
+        ...resolved.prefixArgs,
+        "auth",
+        "check",
+        "--provider",
+        model.provider,
+        "--json",
+        "--no-refresh",
+      ],
+      { env },
     ).pipe(
       Effect.flatMap((spawnCommand) =>
         spawnAndCollect(
-          command,
+          resolved.command,
           ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-            env: environment,
+            env,
             shell: spawnCommand.shell,
           }),
         ),
@@ -458,6 +513,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   environment: NodeJS.ProcessEnv = process.env,
   cwd?: string,
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
+  bundledPiCommand?: ProviderBundledCommand,
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const fallbackModels = piModelsFromSettings(piSettings.customModels);
@@ -479,7 +535,12 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   }
 
   const probeEnvironment = providerProbeEnvironment(environment);
-  const versionResult = yield* runPiVersionCommand(piSettings, probeEnvironment).pipe(
+  const resolvedCommand = yield* resolvePiCommand(
+    piSettings.binaryPath,
+    probeEnvironment,
+    bundledPiCommand,
+  );
+  const versionResult = yield* runResolvedPiVersionCommand(resolvedCommand, probeEnvironment).pipe(
     Effect.timeoutOption(
       resolveProviderProbeTimeoutMs("pi", VERSION_PROBE_TIMEOUT_MS, environment),
     ),
@@ -597,7 +658,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   }
 
   const discoveryExit = yield* discoverPiViaRpc(
-    piSettings,
+    resolvedCommand,
     probeEnvironment,
     resolvedLaunchArgs.args,
     cwd,
@@ -654,11 +715,11 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     discovery.defaultModelCapabilities,
   );
   const message = !discovery.authenticated
-    ? "Pi has no usable models. Sign in with OpenRouter in Settings → Providers, or run `pi` and use /login."
+    ? "Pi has no usable models. Connect Tempo in Wallet, sign in with OpenRouter in Settings → Providers, or run `pi` and use /login."
     : discovery.unavailableActiveModel === undefined
       ? undefined
       : yield* describeUnavailablePiModel(
-          piSettings,
+          resolvedCommand,
           probeEnvironment,
           resolvedLaunchArgs.args,
           discovery.unavailableActiveModel,

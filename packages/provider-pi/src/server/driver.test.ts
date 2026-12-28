@@ -17,6 +17,8 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -266,5 +268,56 @@ it.layer(layerTest)("PiDriver maintenance", (it) => {
 
         assert.isNull(capabilities.update);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "re-checks wallet funding dynamically on refresh and suppresses npm update advisories when running bundled Pi",
+    () =>
+      Effect.gen(function* () {
+        let funded = false;
+        const { spawner, launches } = yield* makePiSpawner({
+          models: [{ provider: "openrouter", id: "deepseek/deepseek-flash-latest" }],
+        });
+        const baseHost = yield* ProviderHost.ProviderHost;
+        const dynamicHost = ProviderHost.ProviderHost.of({
+          ...baseHost,
+          hasInferenceFunding: () => Effect.sync(() => funded),
+          bundledPiCommand: {
+            command: "/opt/t3/node",
+            args: ["/opt/t3/bin.mjs", "__pi"],
+            env: { ELECTRON_RUN_AS_NODE: "1" },
+          },
+        });
+        const instance = yield* create({ binaryPath: "pi" }).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, dynamicHost),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+
+        // Bundled Pi returns manual-only maintenance with null packageName (no npm update card).
+        const maintenance = yield* instance.snapshot.resolveMaintenance();
+        assert.isNull(maintenance.update);
+        assert.isNull(maintenance.packageName);
+
+        // First refresh while unfunded -> no OPENROUTER_API_KEY injected, uses bundled __pi command.
+        yield* instance.snapshot.refresh;
+        const unfundedLaunches = launches.slice();
+        assert.isTrue(unfundedLaunches.some((cmd) => cmd.command === "/opt/t3/node"));
+        assert.isTrue(
+          unfundedLaunches.every((cmd) => cmd.options.env?.OPENROUTER_API_KEY === undefined),
+        );
+
+        // Wallet connects -> next refresh injects OPENROUTER_API_KEY probe dynamically!
+        funded = true;
+        yield* instance.snapshot.refresh;
+        const fundedLaunches = launches.slice(unfundedLaunches.length);
+        assert.isTrue(
+          fundedLaunches.some(
+            (cmd) => cmd.options.env?.OPENROUTER_API_KEY === "t3-wallet-gateway-probe",
+          ),
+        );
+      }).pipe(
+        Effect.provideService(SpawnExecutableResolution, () => undefined),
+        Effect.scoped,
+      ),
   );
 });

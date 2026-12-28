@@ -1,10 +1,12 @@
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { ProviderCredentialError } from "@t3tools/provider-core/server/errors";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
 import { canReadThreadAttachment, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -18,6 +20,7 @@ import * as InferenceGatewayHttp from "../spend/InferenceGatewayHttp.ts";
 import * as DocumentText from "./DocumentText.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
+import { resolveBundledPiCliPath } from "./bundledPi.ts";
 
 export const layer = Layer.effect(
   ProviderHost.ProviderHost,
@@ -28,6 +31,26 @@ export const layer = Layer.effect(
     const secrets = yield* ServerSecretStore.ServerSecretStore;
     const digest = yield* Digest.Digest;
     const fileSystem = yield* FileSystem.FileSystem;
+    const pathService = yield* Path.Path;
+    const executablePath = yield* HostProcess.ExecutablePath;
+    const isExecutable = yield* HostProcess.IsExecutable;
+    let bundledPiCommand: ProviderHost.ProviderBundledCommand | undefined;
+    if (resolveBundledPiCliPath() !== undefined) {
+      const entry = isExecutable
+        ? undefined
+        : yield* pathService
+            .fromFileUrl(
+              new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "./bin.mjs", import.meta.url),
+            )
+            .pipe(Effect.orElseSucceed(() => undefined));
+      if (isExecutable || entry !== undefined) {
+        bundledPiCommand = {
+          command: executablePath,
+          args: [...(entry ? [entry] : []), "__pi"],
+          env: { ELECTRON_RUN_AS_NODE: "1" },
+        };
+      }
+    }
     // Optional so standalone provider layers in tests probe at once.
     const lifecycleEvents = yield* Effect.serviceOption(
       ServerLifecycleEvents.ServerLifecycleEvents,
@@ -115,6 +138,7 @@ export const layer = Layer.effect(
           inferenceEndpoint: gateway.issueThreadToken,
         }),
       }),
+      ...(bundledPiCommand !== undefined ? { bundledPiCommand } : {}),
     });
   }),
 );
