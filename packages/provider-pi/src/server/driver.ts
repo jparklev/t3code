@@ -22,6 +22,7 @@ import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { PiMaintenanceResolver } from "./maintenance.ts";
 import type { PiAdapterDriverEnv } from "./adapter.ts";
 import { makePiAuthFlow, OPENROUTER_API_KEY_VAR } from "./auth.ts";
+import { extractPiTempoConfig, stripPiTempoEnv } from "./tempoBridge.ts";
 import { PiProviderCapabilities } from "./capabilities.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
@@ -117,7 +118,13 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
     const digest = yield* Digest.Digest;
     // Pi runs extensions' session_start in its cwd; the server's cwd is $HOME on packaged desktop.
     const probeCwd = pathService.join(host.paths.providerStatusCacheDir, "pi-status-probe");
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const rawProcessEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const hasTempoConfig = extractPiTempoConfig(rawProcessEnv) !== undefined;
+    const processEnv = stripPiTempoEnv(rawProcessEnv);
+    const statusProbeEnv =
+      hasTempoConfig && !processEnv[OPENROUTER_API_KEY_VAR]?.trim()
+        ? { ...processEnv, [OPENROUTER_API_KEY_VAR]: "tempo-bridge-probe" }
+        : processEnv;
     const hasOpenRouterKey = environment.some(
       (entry) => entry.name === OPENROUTER_API_KEY_VAR && entry.value.trim().length > 0,
     );
@@ -187,7 +194,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       .pipe(
         Effect.ignore,
         Effect.andThen(
-          checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, host.compatibility),
+          checkPiProviderStatus(effectiveConfig, statusProbeEnv, probeCwd, host.compatibility),
         ),
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

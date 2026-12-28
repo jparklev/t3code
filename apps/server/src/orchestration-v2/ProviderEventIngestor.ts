@@ -770,13 +770,28 @@ export const layer: Layer.Layer<
                     })),
                   ];
             }
-            case "provider_turn.updated":
+            case "provider_turn.updated": {
               if (yield* repeatsEndedRootTurn(input, input.event)) return [];
+              const incomingTurn = input.event.providerTurn;
+              let payload = incomingTurn;
+              if (incomingTurn.paymentReceipts && incomingTurn.paymentReceipts.length > 0) {
+                const stored = yield* storedProviderTurn(
+                  input.event.threadId ?? input.threadId,
+                  incomingTurn.id,
+                );
+                if (stored?.paymentReceipts && stored.paymentReceipts.length > 0) {
+                  let merged = stored.paymentReceipts;
+                  for (const receipt of incomingTurn.paymentReceipts) {
+                    merged = mergePaymentReceipts(merged, receipt) ?? merged;
+                  }
+                  payload = { ...incomingTurn, paymentReceipts: merged };
+                }
+              }
               return [
-                ...(isEndedProviderTurn(input.event.providerTurn.status)
+                ...(isEndedProviderTurn(payload.status)
                   ? yield* dismissNativeRequests(
                       input,
-                      input.event.providerTurn.id,
+                      payload.id,
                       input.event.threadId,
                       input.event.retainedRuntimeRequestIds,
                     )
@@ -784,10 +799,11 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "provider-turn.updated",
                   ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                  payload: input.event.providerTurn,
-                  nodeId: input.event.providerTurn.nodeId,
+                  payload,
+                  nodeId: payload.nodeId,
                 }),
               ];
+            }
             case "node.updated":
               // Adapters send an unchanged node again with each text delta. Compare with the
               // stored node, not the last one sent, because the server also writes nodes.
