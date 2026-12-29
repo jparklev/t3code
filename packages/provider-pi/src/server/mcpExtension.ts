@@ -338,7 +338,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     pi.registerProvider("openrouter", { baseUrl: openRouterBaseUrl });
   }
   const boundlessBaseUrl = process.env.T3_PI_BOUNDLESS_URL?.trim();
-  const boundlessToken = process.env.OPENROUTER_API_KEY?.trim();
+  const boundlessToken =
+    process.env.T3_PI_BOUNDLESS_API_KEY?.trim() || process.env.OPENROUTER_API_KEY?.trim();
   if (boundlessBaseUrl && boundlessToken) {
     try {
       const response = await fetch(`${boundlessBaseUrl}/models`, {

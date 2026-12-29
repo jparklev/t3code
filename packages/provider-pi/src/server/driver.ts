@@ -125,15 +125,6 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
     delete processEnv.T3_TEMPO_PAYER_KEY;
     delete processEnv.T3_TEMPO_MAX_DEPOSIT;
     delete processEnv.T3_TEMPO_RPC_URL;
-    const probeEnvForCurrentFunding = Effect.gen(function* () {
-      const walletFunded =
-        host.hasInferenceFunding !== undefined
-          ? yield* host.hasInferenceFunding().pipe(Effect.orElseSucceed(() => false))
-          : false;
-      return walletFunded && !processEnv[OPENROUTER_API_KEY_VAR]?.trim()
-        ? { ...processEnv, [OPENROUTER_API_KEY_VAR]: "t3-wallet-gateway-probe" }
-        : processEnv;
-    });
     const hasOpenRouterKey = environment.some(
       (entry) => entry.name === OPENROUTER_API_KEY_VAR && entry.value.trim().length > 0,
     );
@@ -217,23 +208,34 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       Effect.ignore,
       Effect.andThen(
         Effect.all({
-          currentProbeEnv: probeEnvForCurrentFunding,
+          walletFunded:
+            host.hasInferenceFunding !== undefined
+              ? host.hasInferenceFunding().pipe(Effect.orElseSucceed(() => false))
+              : Effect.succeed(false),
           boundlessModels:
             host.listBoundlessModels !== undefined
               ? host.listBoundlessModels().pipe(Effect.orElseSucceed(() => []))
               : Effect.succeed([]),
         }),
       ),
-      Effect.flatMap(({ currentProbeEnv, boundlessModels }) =>
-        checkPiProviderStatus(
+      Effect.flatMap(({ walletFunded, boundlessModels }) => {
+        // Tempo mainnet uses Boundless metered streaming; only inject the OpenRouter probe key
+        // when non-Boundless funding (e.g. testnet/custom gateway) is active without an API key.
+        const currentProbeEnv =
+          walletFunded &&
+          boundlessModels.length === 0 &&
+          !processEnv[OPENROUTER_API_KEY_VAR]?.trim()
+            ? { ...processEnv, [OPENROUTER_API_KEY_VAR]: "t3-wallet-gateway-probe" }
+            : processEnv;
+        return checkPiProviderStatus(
           effectiveConfig,
           currentProbeEnv,
           probeCwd,
           host.compatibility,
           host.bundledPiCommand,
           boundlessModels,
-        ),
-      ),
+        );
+      }),
       Effect.map(stampIdentity),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );

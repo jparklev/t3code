@@ -2273,19 +2273,30 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
   const executeChatCompletion: TempoChannelServiceShape["executeChatCompletion"] = Effect.fn(
     "TempoChannel.executeChatCompletion",
   )(function* (input) {
-    const initialTempo =
+    const rawTempo =
       (yield* wallet.getSigningConfig(input.rootThreadId)) ?? (yield* wallet.getSigningConfig());
-    if (input.backend === "boundless" && !initialTempo) {
+    const isMainnetDefaultTempo =
+      rawTempo !== undefined &&
+      rawTempo.chainId === Chain.mainnet.id &&
+      rawTempo.url === DEFAULT_TEMPO_OPENROUTER_URL;
+    if (input.backend === "boundless" && !rawTempo) {
       return yield* new TempoChannelError({
         status: 402,
         message: "Connect your Tempo wallet in the T3 Wallet to use Boundless models.",
       });
     }
-    const openRouterKey = initialTempo ? undefined : yield* wallet.getOpenRouterApiKey();
+    // On Tempo mainnet, Tempo wallet routes to Boundless metered streaming; OpenRouter models
+    // use the user's direct OPENROUTER_API_KEY (per-token billing) instead of upfront MPP quotes.
+    const preferDirectOpenRouter = input.backend !== "boundless" && isMainnetDefaultTempo;
+    const openRouterKey =
+      !rawTempo || preferDirectOpenRouter ? yield* wallet.getOpenRouterApiKey() : undefined;
+    const initialTempo = preferDirectOpenRouter ? undefined : rawTempo;
     if (!initialTempo && !openRouterKey) {
       return yield* new TempoChannelError({
         status: 402,
-        message: "Connect your Tempo wallet (or add an OpenRouter API key) in the T3 Wallet first.",
+        message: preferDirectOpenRouter
+          ? "Tempo wallet uses Boundless for metered per-token models. Pick a Boundless model or add an OpenRouter API key."
+          : "Connect your Tempo wallet (or add an OpenRouter API key) in the T3 Wallet first.",
       });
     }
 
@@ -2407,7 +2418,6 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
   )(function* (input) {
     const tempoConfig =
       (yield* wallet.getSigningConfig(input.rootThreadId)) ?? (yield* wallet.getSigningConfig());
-    const source = tempoConfig ? ("tempo" as const) : ("openrouter" as const);
     const explicitBoundless = input.model.startsWith("boundless:");
     const normalizedModel = explicitBoundless
       ? input.model.slice("boundless:".length)
@@ -2425,6 +2435,12 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
               boundlessCatalog.hasModel(normalizedModel, input.signal ?? effectSignal),
             catch: () => false,
           }).pipe(Effect.orElseSucceed(() => false)))));
+    const source =
+      !useBoundless && canRouteBoundless
+        ? ("openrouter" as const)
+        : tempoConfig
+          ? ("tempo" as const)
+          : ("openrouter" as const);
     const messages: Array<{ readonly role: string; readonly content: string }> = [];
     if (input.system?.trim()) {
       messages.push({ role: "system", content: input.system.trim() });

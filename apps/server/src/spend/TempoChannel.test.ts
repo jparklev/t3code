@@ -8924,7 +8924,49 @@ describe("TempoChannel (loopback mppx + simulated chain)", () => {
           });
           expect(nonStreamRes.status).toBe(200);
           expect(seenRequests[2]?.meteredHeader).toBeNull();
+
+          // On Tempo mainnet without an OPENROUTER_API_KEY, non-Boundless requests return 402
+          // instead of hitting upfront-billed openrouter.mpp.tempo.xyz.
+          const blocked = yield* Effect.flip(
+            channel.executeChatCompletion({
+              threadId: ThreadId.make("thread-boundless-1"),
+              rootThreadId: ThreadId.make("thread-boundless-1"),
+              rawBody: JSON.stringify({
+                model: "google/gemini-3-flash",
+                stream: true,
+                messages: [{ role: "user", content: "hi" }],
+              }),
+            }),
+          );
+          expect(blocked.status).toBe(402);
+          expect(blocked.message).toMatch(/Boundless/i);
         }).pipe(Effect.provide(layer));
+
+        // When OPENROUTER_API_KEY is also configured on Tempo mainnet, OpenRouter requests bill
+        // direct OpenRouter credits per token while Boundless still uses Tempo.
+        const withOrLayer = makeTempoTestLayer({
+          gatewayUrl: "https://openrouter.mpp.tempo.xyz",
+          chainId: Chain.mainnet.id,
+          openRouterKey: "sk-or-direct-test",
+          baseFetch: fakeFetch,
+          monthlySpendAllowanceUsd: 20,
+        });
+        yield* Effect.gen(function* () {
+          const channel = yield* TempoChannel.TempoChannel;
+          const orRes = yield* channel.executeChatCompletion({
+            threadId: ThreadId.make("thread-boundless-or"),
+            rootThreadId: ThreadId.make("thread-boundless-or"),
+            rawBody: JSON.stringify({
+              model: "google/gemini-3-flash",
+              stream: false,
+              messages: [{ role: "user", content: "hi" }],
+            }),
+          });
+          expect(orRes.status).toBe(200);
+          expect(seenRequests[seenRequests.length - 1]?.url).toBe(
+            "https://openrouter.ai/api/v1/chat/completions",
+          );
+        }).pipe(Effect.provide(withOrLayer));
       }),
   );
 

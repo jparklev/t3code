@@ -59,6 +59,13 @@ const makeGateway = Effect.gen(function* () {
   const boundlessCatalog = createBoundlessCatalogCache();
   const tokens = new Map<string, IssuedInferenceToken>();
 
+  const isMainnetBoundlessTempo = (
+    tempoConfig: TempoWallet.TempoSigningConfig | undefined,
+  ): boolean =>
+    tempoConfig !== undefined &&
+    tempoConfig.chainId === Chain.mainnet.id &&
+    tempoConfig.url === TempoWallet.DEFAULT_TEMPO_OPENROUTER_URL;
+
   const hasFunding: InferenceGatewayShape["hasFunding"] = Effect.fn("InferenceGateway.hasFunding")(
     function* () {
       if (yield* wallet.isConnected()) return true;
@@ -68,7 +75,7 @@ const makeGateway = Effect.gen(function* () {
 
   const readBoundlessEntries = Effect.gen(function* () {
     const tempoConfig = yield* wallet.getSigningConfig();
-    if (!tempoConfig || tempoConfig.chainId !== Chain.mainnet.id) return [];
+    if (!isMainnetBoundlessTempo(tempoConfig)) return [];
     return yield* Effect.tryPromise({
       try: (signal) => boundlessCatalog.getModels(signal),
       catch: () => undefined,
@@ -90,13 +97,16 @@ const makeGateway = Effect.gen(function* () {
   const issueThreadToken: InferenceGatewayShape["issueThreadToken"] = Effect.fn(
     "InferenceGateway.issueThreadToken",
   )(function* (input) {
-    if (!(yield* hasFunding())) return undefined;
-
     if (!NetAddress.isInetAddress(httpServer.address)) return undefined;
+    const tempoConfig = yield* wallet.getSigningConfig();
+    const openRouterKey = yield* wallet.getOpenRouterApiKey();
+    const boundlessEnabled = isMainnetBoundlessTempo(tempoConfig);
+    const openRouterEnabled =
+      openRouterKey !== undefined || (tempoConfig !== undefined && !boundlessEnabled);
+    if (!openRouterEnabled && !boundlessEnabled) return undefined;
+
     const host = getEndpointHost(httpServer.address.address);
     const port = httpServer.address.port;
-    const tempoConfig = yield* wallet.getSigningConfig();
-    const boundlessEnabled = tempoConfig !== undefined && tempoConfig.chainId === Chain.mainnet.id;
     const bytes = yield* random.randomBytes(32);
     const token = Buffer.from(bytes).toString("base64url");
     tokens.set(token, {
@@ -105,7 +115,7 @@ const makeGateway = Effect.gen(function* () {
     });
 
     return {
-      baseUrl: `http://${host}:${port}/inference/v1`,
+      ...(openRouterEnabled ? { baseUrl: `http://${host}:${port}/inference/v1` } : {}),
       ...(boundlessEnabled
         ? { boundlessBaseUrl: `http://${host}:${port}/inference/boundless/v1` }
         : {}),

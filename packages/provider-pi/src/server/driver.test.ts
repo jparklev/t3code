@@ -325,14 +325,13 @@ it.layer(layerTest)("PiDriver maintenance", (it) => {
           unfundedSnap.models.some((m) => m.slug === "boundless/deepseek/deepseek-v4.1-flash-1214"),
         );
 
-        // Wallet connects -> next refresh injects OPENROUTER_API_KEY probe and merges Boundless models!
+        // Wallet connects on Tempo mainnet -> merges Boundless models WITHOUT injecting the
+        // OpenRouter probe key so Tempo-only users only see metered Boundless models.
         funded = true;
         yield* instance.snapshot.refresh;
         const fundedLaunches = launches.slice(unfundedLaunches.length);
         assert.isTrue(
-          fundedLaunches.some(
-            (cmd) => cmd.options.env?.OPENROUTER_API_KEY === "t3-wallet-gateway-probe",
-          ),
+          fundedLaunches.every((cmd) => cmd.options.env?.OPENROUTER_API_KEY === undefined),
         );
         const fundedSnap = yield* instance.snapshot.getSnapshot;
         assert.isTrue(

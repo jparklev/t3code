@@ -35,7 +35,7 @@ export interface ProviderCredentials {
 }
 
 export interface ProviderInferenceEndpoint {
-  readonly baseUrl: string;
+  readonly baseUrl?: string;
   readonly boundlessBaseUrl?: string;
   readonly token: string;
   readonly revoke: Effect.Effect<void>;
