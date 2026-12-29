@@ -291,8 +291,11 @@ export function runTempoChatAttempt<E extends Error>(input: {
     channelId: Hex,
     meta: { readonly validBeforeMs?: number; readonly usedKeyAuthorization: boolean },
   ) => void;
-  readonly isKeyAlreadyRegisteredOnChain?: (channelId: Hex) => Promise<boolean>;
+  readonly resolveRejectedInlineKeyOpen?: (
+    channelId: Hex,
+  ) => Promise<"retry_registered" | "missing_transfer_scope" | "keep_uncertain">;
   readonly makeKeyAlreadyRegisteredError?: () => E;
+  readonly makeReconnectRequiredError?: () => E;
   readonly onHeaderSettled?: () => void;
   readonly onLaneSettled?: () => void;
   readonly cancelIdle: () => Promise<void>;
@@ -563,17 +566,22 @@ export function runTempoChatAttempt<E extends Error>(input: {
           !input.shared.channel?.opened &&
           openingChannelId &&
           voucherFetch?.state().dispatchedNetwork &&
-          res.status >= 500
+          (res.status === 402 || res.status >= 500)
         ) {
-          const confirmedDeadRegistration =
-            openingMeta.usedKeyAuthorization &&
-            Boolean(
-              await input.isKeyAlreadyRegisteredOnChain?.(openingChannelId).catch(() => false),
-            );
-          if (confirmedDeadRegistration && input.makeKeyAlreadyRegisteredError) {
+          const inlineResolution = openingMeta.usedKeyAuthorization
+            ? await input
+                .resolveRejectedInlineKeyOpen?.(openingChannelId)
+                .catch(() => "keep_uncertain" as const)
+            : "keep_uncertain";
+          if (inlineResolution === "retry_registered" && input.makeKeyAlreadyRegisteredError) {
             await env.deleteOpeningRecord(openingChannelId);
             await finalizeCall({ status: "rejected" }, true, true);
             throw input.makeKeyAlreadyRegisteredError();
+          }
+          if (inlineResolution === "missing_transfer_scope" && input.makeReconnectRequiredError) {
+            reportUncertainOpenIfNeeded();
+            await finalizeCall({ status: "uncertain" }, false);
+            throw input.makeReconnectRequiredError();
           }
           // Never trust gateway error text alone to discard a signed opening transaction:
           // track conservative debit through validBefore and reconcile authoritatively on-chain.
@@ -587,6 +595,30 @@ export function runTempoChatAttempt<E extends Error>(input: {
           input.charge.markDispatched({ externalId: input.shared.channel.channelId });
         }
         const preConnectFailure = isPreConnectNetworkError(error);
+        if (
+          !preConnectFailure &&
+          dispatchedNetwork &&
+          !input.shared.channel?.opened &&
+          openingChannelId &&
+          openingMeta.usedKeyAuthorization &&
+          input.resolveRejectedInlineKeyOpen &&
+          error instanceof Error &&
+          /payment outcome( is)? unknown/i.test(error.message)
+        ) {
+          const inlineResolution = await input
+            .resolveRejectedInlineKeyOpen(openingChannelId)
+            .catch(() => "keep_uncertain" as const);
+          if (inlineResolution === "retry_registered" && input.makeKeyAlreadyRegisteredError) {
+            await env.deleteOpeningRecord(openingChannelId);
+            await finalizeCall({ status: "rejected" }, true, true);
+            throw input.makeKeyAlreadyRegisteredError();
+          }
+          if (inlineResolution === "missing_transfer_scope" && input.makeReconnectRequiredError) {
+            reportUncertainOpenIfNeeded();
+            await finalizeCall({ status: "uncertain" }, false);
+            throw input.makeReconnectRequiredError();
+          }
+        }
         if (!dispatchedNetwork && openingChannelId) {
           await env.deleteOpeningRecord(openingChannelId);
         } else if (!preConnectFailure) {

@@ -56,6 +56,7 @@ interface SimHarness {
     readonly opens: number;
     readonly closes: number;
     readonly topUps: number;
+    readonly registrations: number;
     readonly openChannels: number;
   };
   readonly closeAllChannelsAsPayee: (settledMicro: bigint) => void;
@@ -119,6 +120,7 @@ async function startSimulatedTempoGateway(opts?: {
   const channels = new Map<Hex, { deposit: bigint; settled: bigint; closeRequestedAt: number }>();
   let keyRegistered = opts?.scopedKey?.initiallyRegistered ?? false;
   let remainingKeyLimit = opts?.scopedKey?.limitMicro ?? 0n;
+  let registrations = 0;
   const payerAddress = opts?.scopedKey?.rootAccount ?? PAYER.address;
 
   const sendRaw = (raw: Hex): Hex => {
@@ -127,11 +129,78 @@ async function startSimulatedTempoGateway(opts?: {
       calls: ReadonlyArray<{ to?: Address; data?: Hex }>;
       keyAuthorization?: unknown;
     };
-    if (opts?.scopedKey && tx.keyAuthorization) {
+    const justRegistered = Boolean(opts?.scopedKey && tx.keyAuthorization);
+    if (justRegistered) {
       if (keyRegistered) {
         throw new Error("KeyAlreadyExists");
       }
       keyRegistered = true;
+    }
+    const tokenTransferCall = tx.calls.find(
+      (c) =>
+        c.to?.toLowerCase() === TOKEN.toLowerCase() &&
+        typeof c.data === "string" &&
+        c.data.toLowerCase().startsWith("0xa9059cbb"),
+    );
+    if (tokenTransferCall && tx.calls.length === 1) {
+      if (justRegistered) registrations += 1;
+      const gasFeeMicro = 2_600n;
+      if (opts?.scopedKey) {
+        if (gasFeeMicro > remainingKeyLimit) {
+          throw new Error("SpendingLimitExceeded");
+        }
+        remainingKeyLimit -= gasFeeMicro;
+      }
+      receipts.set(txHash, {
+        status: "0x1",
+        transactionHash: txHash,
+        blockNumber: `0x${txNonce.toString(16)}`,
+        gasUsed: "0x40000",
+        effectiveGasPrice: "0x1",
+        logs: [
+          ...(justRegistered && opts?.scopedKey
+            ? [
+                {
+                  address: "0xaaaaaaaa00000000000000000000000000000000",
+                  topics: encodeEventTopics({
+                    abi: Abis.accountKeychain,
+                    eventName: "KeyAuthorized",
+                    args: {
+                      account: opts.scopedKey.rootAccount,
+                      publicKey: opts.scopedKey.accessKey,
+                    },
+                  } as never),
+                  data: encodeAbiParameters(
+                    [{ type: "uint8" }, { type: "uint64" }],
+                    [0, BigInt(SCOPED_KEY_EXPIRY)],
+                  ),
+                  logIndex: "0x0",
+                },
+              ]
+            : []),
+          {
+            address: TOKEN,
+            topics: encodeEventTopics({
+              abi: [
+                {
+                  type: "event",
+                  name: "Transfer",
+                  inputs: [
+                    { name: "from", type: "address", indexed: true },
+                    { name: "to", type: "address", indexed: true },
+                    { name: "amount", type: "uint256", indexed: false },
+                  ],
+                },
+              ],
+              eventName: "Transfer",
+              args: { from: payerAddress, to: payerAddress },
+            } as never),
+            data: encodeAbiParameters([{ type: "uint256" }], [0n]),
+            logIndex: justRegistered ? "0x1" : "0x0",
+          },
+        ],
+      });
+      return txHash;
     }
     const callData =
       tx.calls.find((c) => c.to?.toLowerCase() === ESCROW.toLowerCase() && c.data)?.data ??
@@ -510,7 +579,7 @@ async function startSimulatedTempoGateway(opts?: {
   return {
     gatewayUrl: `http://127.0.0.1:${gwSrv.port}`,
     rpcUrl,
-    stats: () => ({ opens, closes, topUps, openChannels: channels.size }),
+    stats: () => ({ opens, closes, topUps, registrations, openChannels: channels.size }),
     closeAllChannelsAsPayee: (settledMicro: bigint) => {
       for (const [id, state] of Array.from(channels.entries())) {
         channels.delete(id);
@@ -880,6 +949,65 @@ function makeStripReceiptFetch(
         status: 200,
         headers: { "content-type": "application/json" },
       });
+    }
+    return res;
+  };
+}
+
+function makeRejectInlineKeyAuthFetch(
+  gatewayUrl: string,
+  mode: "openrouter_402" | "openrouter_402_replaced" | "boundless_500",
+  innerFetch: typeof fetch = globalThis.fetch,
+): typeof fetch {
+  let lastChallengeHeader: string | null = null;
+  return async (input, init) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
+    const authHeader = headers.get("authorization");
+    if (url.startsWith(gatewayUrl) && authHeader?.startsWith("Payment ")) {
+      const token = authHeader.slice("Payment ".length).trim();
+      const parsed = JSON.parse(Buffer.from(token, "base64url").toString("utf8")) as {
+        payload?: { action?: string; transaction?: Hex };
+      };
+      if (parsed.payload?.action === "open" && parsed.payload.transaction) {
+        const tx = Transaction.deserialize(parsed.payload.transaction as never) as {
+          keyAuthorization?: unknown;
+        };
+        if (tx.keyAuthorization) {
+          if (mode === "openrouter_402" || mode === "openrouter_402_replaced") {
+            const challengeHeader =
+              mode === "openrouter_402_replaced" && lastChallengeHeader
+                ? lastChallengeHeader.replace(/id="[^"]+"/, 'id="replacement-challenge-id"')
+                : lastChallengeHeader;
+            return new Response(
+              JSON.stringify({
+                type: "https://paymentauth.org/problems/verification-failed",
+                status: 402,
+                detail:
+                  "Payment verification failed: credential source is not authenticated by transaction signature.",
+              }),
+              {
+                status: 402,
+                headers: {
+                  "content-type": "application/problem+json",
+                  ...(challengeHeader ? { "www-authenticate": challengeHeader } : {}),
+                },
+              },
+            );
+          }
+          return new Response(JSON.stringify({ message: "An internal payment error occurred." }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+    }
+    const res = await innerFetch(input, init);
+    if (url.startsWith(gatewayUrl) && res.status === 402) {
+      lastChallengeHeader = res.headers.get("www-authenticate");
     }
     return res;
   };
@@ -8797,6 +8925,115 @@ describe("TempoChannel (loopback mppx + simulated chain)", () => {
           expect(nonStreamRes.status).toBe(200);
           expect(seenRequests[2]?.meteredHeader).toBeNull();
         }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "self-registers an unregistered scoped key on-chain when gateways reject inline keyAuthorization (OpenRouter 402 and Boundless 500)",
+    () =>
+      Effect.gen(function* () {
+        const { channelEscrowScopes } = yield* Effect.promise(() => import("./TempoWallet.ts"));
+        const { toFunctionSelector } = yield* Effect.promise(() => import("viem"));
+        const transferSelector = toFunctionSelector("transfer(address,uint256)");
+        const makeTransferScopedAuth = async (accessAddress: Address) => {
+          const auth = KeyAuthorization.from({
+            address: accessAddress,
+            chainId: BigInt(CHAIN_ID),
+            type: "secp256k1",
+            expiry: SCOPED_KEY_EXPIRY,
+            limits: [{ token: TOKEN, limit: 2_000_000n }],
+            scopes: [...channelEscrowScopes(), { address: TOKEN, selector: transferSelector }],
+          });
+          const sig = await PAYER.sign({ hash: KeyAuthorization.getSignPayload(auth) });
+          const r = BigInt(`0x${sig.slice(2, 66)}`);
+          const s = BigInt(`0x${sig.slice(66, 130)}`);
+          const v = Number.parseInt(sig.slice(130, 132), 16);
+          return KeyAuthorization.serialize(
+            KeyAuthorization.from(auth, {
+              signature: { type: "secp256k1", r, s, yParity: v >= 27 ? v - 27 : v },
+            }),
+          );
+        };
+
+        const cases: ReadonlyArray<{
+          readonly label: string;
+          readonly mode: "openrouter_402" | "openrouter_402_replaced" | "boundless_500";
+          readonly pk: Hex;
+        }> = [
+          {
+            label: "openrouter-402",
+            mode: "openrouter_402",
+            pk: "0x388c684ca8859c77426512fe0d92cf091ddb8c7a8412f4603b6b78690a000901",
+          },
+          {
+            label: "openrouter-402-replaced",
+            mode: "openrouter_402_replaced",
+            pk: "0x388c684ca8859c77426512fe0d92cf091ddb8c7a8412f4603b6b78690a000903",
+          },
+          {
+            label: "boundless-500",
+            mode: "boundless_500",
+            pk: "0x388c684ca8859c77426512fe0d92cf091ddb8c7a8412f4603b6b78690a000902",
+          },
+        ];
+
+        for (const { label, mode, pk } of cases) {
+          const ak = privateKeyToAccount(pk);
+          const authHex = yield* Effect.promise(() => makeTransferScopedAuth(ak.address));
+          yield* Effect.acquireUseRelease(
+            Effect.promise(() =>
+              startSimulatedTempoGateway({
+                amountUsd: "0.02",
+                unitType: "request",
+                omitSuggestedDeposit: true,
+                streamCostMicro: 20_000n,
+                scopedKey: {
+                  accessKey: ak.address,
+                  rootAccount: PAYER.address,
+                  limitMicro: 2_000_000n,
+                  initiallyRegistered: false,
+                },
+              }),
+            ),
+            (sim) =>
+              Effect.gen(function* () {
+                const layer = makeTempoTestLayer({
+                  gatewayUrl: sim.gatewayUrl,
+                  rpcUrl: sim.rpcUrl,
+                  scopedKeyConfig: {
+                    payerKey: pk,
+                    rootAccount: PAYER.address,
+                    authorization: authHex,
+                    limitMicro: 2_000_000,
+                  },
+                  baseFetch: makeRejectInlineKeyAuthFetch(sim.gatewayUrl, mode),
+                  monthlySpendAllowanceUsd: 10,
+                });
+                yield* Effect.gen(function* () {
+                  const ledger = yield* SpendLedger.SpendLedger;
+                  const channel = yield* TempoChannel.TempoChannel;
+                  const threadId = ThreadId.make(`thread:inline-reject:${label}`);
+                  yield* ledger.allowThread(threadId, "unusual");
+
+                  const result = yield* channel.runModelCall({
+                    threadId,
+                    rootThreadId: threadId,
+                    model: "deepseek/deepseek-chat-v3.1",
+                    prompt: `hello-${label}`,
+                  });
+                  expect(result.text).toBe("ok");
+                  expect(sim.stats().registrations).toBe(1);
+                  expect(sim.stats().opens).toBe(1);
+
+                  yield* channel.settleAll();
+                  expect(yield* channel.getUnsettledChannelCount()).toBe(0);
+                  const snap = yield* ledger.snapshot({ rootThreadId: threadId });
+                  expect(snap.monthlyUsedUsd).toBeCloseTo(0.02, 4);
+                }).pipe(Effect.provide(layer));
+              }),
+            (sim) => Effect.promise(() => sim.close()),
+          );
+        }
       }),
   );
 });

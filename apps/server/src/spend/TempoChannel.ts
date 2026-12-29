@@ -63,6 +63,7 @@ import {
   markScopedKeyRegistered,
   readScopedKeyStatus,
   recordScopedKeyDeposit,
+  registerScopedKeyOnChain,
   tempoTokenForChain,
   type TempoSigningConfig,
 } from "./TempoWallet.ts";
@@ -2056,7 +2057,7 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
                   plannedReservation: acquired.reservation,
                   ...(!retriedKeyAlreadyRegistered
                     ? {
-                        isKeyAlreadyRegisteredOnChain: async (channelId) => {
+                        resolveRejectedInlineKeyOpen: async (channelId) => {
                           const probeSignal = AbortSignal.timeout(5_000);
                           const probeClient: Client = createClient({
                             chain: shared.chain,
@@ -2066,18 +2067,78 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
                               fetchOptions: { signal: probeSignal },
                             }),
                           });
+                          const otherOpens = await otherKeyAuthOpensFor(
+                            shared.signerAddress,
+                            channelId,
+                          );
                           const probed = await probeOpenOnChain(
                             probeClient,
                             channelId,
                             true,
-                            await otherKeyAuthOpensFor(shared.signerAddress, channelId),
+                            otherOpens,
                           );
-                          return probed.kind === "proven_superseded";
+                          if (probed.kind === "proven_superseded") {
+                            return "retry_registered";
+                          }
+                          if (probed.kind !== "pending") {
+                            return "keep_uncertain";
+                          }
+                          const reg = await registerScopedKeyOnChain({
+                            config: activeTempo,
+                            signal: charge.controller.signal,
+                          });
+                          if (reg.kind === "registered") {
+                            acquired.finishRegistration(true);
+                            await runEffect(
+                              Effect.logInfo("tempo.channel.key-self-registered", {
+                                backend: isBoundless ? "boundless" : "openrouter",
+                                chainId: activeTempo.chainId,
+                                txHash: reg.txHash,
+                                feeMicro: reg.feeMicro,
+                              }),
+                            );
+                            return "retry_registered";
+                          }
+                          if (reg.kind === "already_registered") {
+                            const recheck = await probeOpenOnChain(
+                              probeClient,
+                              channelId,
+                              true,
+                              otherOpens,
+                            );
+                            return recheck.kind === "proven_superseded"
+                              ? "retry_registered"
+                              : "keep_uncertain";
+                          }
+                          if (reg.kind === "missing_transfer_scope" && reg.configurable) {
+                            await runEffect(
+                              Effect.logWarning("tempo.channel.key-needs-reconnect", {
+                                backend: isBoundless ? "boundless" : "openrouter",
+                                chainId: activeTempo.chainId,
+                              }),
+                            );
+                            return "missing_transfer_scope";
+                          }
+                          if (reg.kind === "failed") {
+                            await runEffect(
+                              Effect.logWarning("tempo.channel.key-self-register-failed", {
+                                backend: isBoundless ? "boundless" : "openrouter",
+                                reason: reg.reason.replace(REDACT_URL_PATTERN, "[redacted]"),
+                              }),
+                            );
+                          }
+                          return "keep_uncertain";
                         },
                         makeKeyAlreadyRegisteredError: () =>
                           new TempoChannelError({
                             status: 409,
                             message: KEY_ALREADY_REGISTERED_CODE,
+                          }),
+                        makeReconnectRequiredError: () =>
+                          new TempoChannelError({
+                            status: 402,
+                            message:
+                              "Reconnect your Tempo wallet once in Wallet to activate your spending key on-chain.",
                           }),
                       }
                     : {}),
@@ -2155,6 +2216,13 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
         });
 
         if (outcome.kind === "response") {
+          if (outcome.response.status >= 500) {
+            yield* Effect.logWarning("tempo.channel.gateway-error", {
+              backend: isBoundless ? "boundless" : "openrouter",
+              status: outcome.response.status,
+              requestId: outcome.response.headers.get("x-request-id") ?? undefined,
+            });
+          }
           return yield* Effect.promise(() => sanitizeTempoErrorResponse(outcome.response));
         }
         if (retryAfterKeyRegistered) {

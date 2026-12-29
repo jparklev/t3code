@@ -26,6 +26,7 @@ import {
   verifyBudgetAuthorizationSession,
   withUnsponsoredFeeToken,
 } from "./TempoWallet.ts";
+import { toFunctionSelector } from "viem";
 
 const OWNER_PK = "0xac0974bec39a17e36ba6a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80" as Hex;
 const OTHER_PK = "0x59c6995e998f97a5a0044966f094538a009d74290f5811cfba6a6b4d238ff944" as Hex;
@@ -976,5 +977,70 @@ describe("TempoWallet.verifyBudgetAuthorizationSession", () => {
       { method: "eth_fillTransaction", feeToken: usdceAddr, feePayer: true },
     ]);
     expect(signed).toEqual([{ feeToken: ousdAddr }, { feeToken: usdceAddr, feePayer: true }]);
+  });
+
+  it("accepts the 4 escrow scopes plus token transfer for on-chain key registration and rejects other token scopes", async () => {
+    const transferSel = toFunctionSelector("transfer(address,uint256)");
+    const approveSel = toFunctionSelector("approve(address,uint256)");
+    const valid = await verifyBudgetAuthorizationSession({
+      session: {
+        address: OWNER.address,
+        accessToken: "jwt-ok",
+        accessKey: {
+          account: OWNER.address,
+          privateKey: ACCESS_PK,
+          chainId: CHAIN_ID,
+          keyAuthorization: makeRpcAuth({
+            allowedCalls: [
+              {
+                target: TEMPO_ESCROW,
+                selectorRules: channelEscrowScopes().map((s) => ({ selector: s.selector })),
+              },
+              {
+                target: TOKEN,
+                selectorRules: [{ selector: transferSel }],
+              },
+            ],
+          }),
+        },
+      },
+      expectedAccount: OWNER.address,
+      chainId: CHAIN_ID,
+      challenge: "t3-budget:thread-reg:2:1800000000",
+      grantMicro: 2_000_000,
+      ...stubVerify,
+    });
+    expect(valid.kind).toBe("scoped_key");
+
+    await expect(
+      verifyBudgetAuthorizationSession({
+        session: {
+          address: OWNER.address,
+          accessToken: "jwt-ok",
+          accessKey: {
+            account: OWNER.address,
+            privateKey: ACCESS_PK,
+            chainId: CHAIN_ID,
+            keyAuthorization: makeRpcAuth({
+              allowedCalls: [
+                {
+                  target: TEMPO_ESCROW,
+                  selectorRules: channelEscrowScopes().map((s) => ({ selector: s.selector })),
+                },
+                {
+                  target: TOKEN,
+                  selectorRules: [{ selector: approveSel }],
+                },
+              ],
+            }),
+          },
+        },
+        expectedAccount: OWNER.address,
+        chainId: CHAIN_ID,
+        challenge: "t3-budget:thread-reg-bad:2:1800000000",
+        grantMicro: 2_000_000,
+        ...stubVerify,
+      }),
+    ).rejects.toThrow(/unexpected call scope/i);
   });
 });
