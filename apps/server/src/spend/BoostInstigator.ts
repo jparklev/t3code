@@ -7,6 +7,7 @@ interface Offer {
   readonly label?: string;
   readonly estimatedUsd?: number;
   readonly prompt?: string;
+  readonly guidance?: string;
 }
 
 const OFFERS: Record<string, Offer> = {
@@ -15,38 +16,43 @@ const OFFERS: Record<string, Offer> = {
       "Posts, comments, profiles and follower counts straight from X, Reddit, TikTok, Instagram, LinkedIn, Facebook or YouTube",
     label: "Get the live posts and numbers",
     estimatedUsd: 0.02,
-    prompt:
-      "Finish my last request with live data from Mercator. X and Reddit: prefer x402-x402-apidirect-io-0ed3742f, or glim-sh for full post text. Profiles and comments on other networks: orth-scrapecreators, at most 4 calls at a time. On X, sort by top unless the news broke today, and search the full name and the short word people say separately. Keep half the searches for names and accounts from the first hits. Spend at most $0.10. Give links and dates, and say what is still missing.",
+    prompt: "Get the live posts and numbers for my last request.",
+    guidance:
+      "Finish the user's last request with live data from Mercator. For X/Twitter topic research, pair broad Top-sorted keyword searches (prefer x402-x402-apidirect-io-0ed3742f, or glim-sh for full text) with one semantic X search via openrouter POST /v1/chat/completions using x-ai/grok-4.3 and plugins:[{id:'web',engine:'native',x_search:{from_date}}]. Sort X by top unless the news broke today or checking one account; keep keyword queries broad (at most two OR groups, searching standalone short words separately from multi-word phrases); skip zero-like/low-signal reposts unless from primary authors or breaking today; keep half your keyword searches for names and accounts from the first hits. For Reddit use x402-x402-apidirect-io-0ed3742f; for other social networks prefer orth-scrapecreators (at most 4 calls at a time). Spend at most $0.10. Give links and dates, and say what is still missing.",
   },
   ad_library: {
     about:
       "The ads a brand is running right now on Facebook, Instagram, Google, LinkedIn or TikTok",
     label: "Get the ads they run right now",
     estimatedUsd: 0.01,
-    prompt:
-      "Get the ads from orth-scrapecreators on Mercator (/v1/facebook/adLibrary/company/ads, /v1/linkedin/ads/search). Drop ads by other companies with a similar name, then finish my last request. Spend at most $0.05.",
+    prompt: "Check the live ads they are running right now for my last request.",
+    guidance:
+      "Get the ads from orth-scrapecreators on Mercator (/v1/facebook/adLibrary/company/ads, /v1/linkedin/ads/search). Drop ads by other companies with a similar name, then finish the user's last request. Spend at most $0.05.",
   },
   seo_data: {
     about:
       "Keyword search volumes, Google rankings by country, backlinks and website traffic estimates",
     label: "Get real rankings and traffic",
     estimatedUsd: 0.02,
-    prompt:
-      "Get the numbers through Mercator: serper /search for Google rankings (set gl and hl to the country), orth-anyapi /v1/run/similarweb.overview for site traffic, openverbs-seo /v1/keyword-overview for search volumes. Then finish my last request. Spend at most $0.15.",
+    prompt: "Get real search rankings and traffic numbers for my last request.",
+    guidance:
+      "Get the numbers through Mercator: serper /search for Google rankings (set gl and hl to the country), orth-anyapi /v1/run/similarweb.overview for site traffic, openverbs-seo /v1/keyword-overview for search volumes. Then finish the user's last request. Spend at most $0.15.",
   },
   video_transcripts: {
     about: "The full transcript of a YouTube, TikTok or podcast link",
     label: "Read the full transcript",
     estimatedUsd: 0.01,
-    prompt:
-      "Get the transcript from orth-scrapecreators on Mercator (/v1/youtube/video/transcript or the route for that network), then redo my last request from the full text. Spend at most $0.02.",
+    prompt: "Fetch the full transcript and redo my last request from it.",
+    guidance:
+      "Get the transcript from orth-scrapecreators on Mercator (/v1/youtube/video/transcript or the route for that network), then redo the user's last request from the full text. Spend at most $0.02.",
   },
   web_unlock: {
     about: "The content of a public page that blocks bots, shows a CAPTCHA or differs by country",
     label: "Open the blocked page",
     estimatedUsd: 0.01,
-    prompt:
-      "Fetch the blocked public page through Mercator with firecrawl /v2/scrape, or brightdata /unlock if that fails, then finish my last request. Spend at most $0.03.",
+    prompt: "Fetch the blocked public page and finish my last request.",
+    guidance:
+      "Fetch the blocked public page through Mercator with firecrawl /v2/scrape, or brightdata /unlock if that fails, then finish the user's last request. Spend at most $0.03.",
   },
   cloud_browser: {
     about: "A real browser in the cloud that clicks through forms and multi-step sites",
@@ -88,15 +94,17 @@ const OFFERS: Record<string, Offer> = {
     about: "Bookable flight and hotel prices for given dates",
     label: "Check bookable prices",
     estimatedUsd: 0.05,
-    prompt:
-      "Check real prices through Mercator: orth-anyapi /v1/run/google_flights.search for each pair of dates, x402-api-healthtravel-api-workers-dev-00acb88b /api/travel/google-hotels-price or orth-fiber /v1/hotels/search for hotels. Look at the airline's own site too, it can be cheaper. Then finish my last request. Do not book anything. Spend at most $0.15.",
+    prompt: "Check live bookable flight and hotel prices for my last request without booking.",
+    guidance:
+      "Check real prices through Mercator: orth-anyapi /v1/run/google_flights.search for each pair of dates, x402-api-healthtravel-api-workers-dev-00acb88b /api/travel/google-hotels-price or orth-fiber /v1/hotels/search for hotels. Look at the airline's own site too, it can be cheaper. Then finish the user's last request. Do not book anything. Spend at most $0.15.",
   },
   places_maps: {
     about: "Local businesses with address, phone, opening hours, rating and reviews; travel times",
     label: "Get the full list with ratings",
     estimatedUsd: 0.04,
-    prompt:
-      "Get the places from serper /maps on Mercator with several differently worded searches, remove duplicates, then finish my last request. Spend at most $0.05.",
+    prompt: "Pull the full list of places with ratings and details for my last request.",
+    guidance:
+      "Get the places from serper /maps on Mercator with several differently worded searches, remove duplicates, then finish the user's last request. Spend at most $0.05.",
   },
   shopping_prices: {
     about: "Today's price, stock and rating of products in online shops",
@@ -124,22 +132,25 @@ const OFFERS: Record<string, Offer> = {
       "A new video clip made from a description or a still picture (not a recording of a real screen, app or product)",
     label: "Make a 5 second clip",
     estimatedUsd: 0.2,
-    prompt:
-      "Make one clip of about 5 seconds through Mercator: openrouter /v1/videos with bytedance/seedance-2.0-mini from a description, or higgsfield /minimax/h3-lite/image-to-video from a picture (upload it with stableupload first). Save the file and show it to me. Spend at most $0.35.",
+    prompt: "Generate a 5-second video clip for this and show me the saved file.",
+    guidance:
+      "Make one clip of about 5 seconds through Mercator: openrouter /v1/videos with bytedance/seedance-2.0-mini from a description, or higgsfield /minimax/h3-lite/image-to-video from a picture (upload it with stableupload first). Save the file and show it to the user. Spend at most $0.35.",
   },
   voice_speech: {
     about: "A script read aloud by a natural voice, in many languages, or by a cloned voice",
     label: "Hear it read aloud",
     estimatedUsd: 0.02,
-    prompt:
-      "Read the script aloud through Mercator: heygen /v1/audio/speech with model heygen/heygen-voice-1 (it returns raw PCM at 48 kHz, convert it to mp3), or openrouter /v1/audio/speech with elevenlabs/eleven-v4. Send the plain script without acting notes. Clone a voice only if it is my own. Save the file and show it to me. Spend at most $0.10.",
+    prompt: "Turn this script into a natural voiceover audio file and show me the result.",
+    guidance:
+      "Read the script aloud through Mercator: heygen /v1/audio/speech with model heygen/heygen-voice-1 (it returns raw PCM at 48 kHz, convert it to mp3), or openrouter /v1/audio/speech with elevenlabs/eleven-v4. Send the plain script without acting notes. Clone a voice only if it is the user's own. Save the file and show it to the user. Spend at most $0.10.",
   },
   music: {
     about: "A new song or background track, with or without vocals",
     label: "Hear it as a finished track",
     estimatedUsd: 0.05,
-    prompt:
-      "Make the track with Lyria 3 through Mercator (x402-siroagent-com-3ce67bb5 /v1/lyria-3). If there are lyrics, put the exact words into the prompt: it sings them, although its page says instrumental only. Save the file and show it to me. Spend at most $0.10.",
+    prompt: "Generate the finished audio track for this and show me the saved file.",
+    guidance:
+      "Make the track with Lyria 3 through Mercator (x402-siroagent-com-3ce67bb5 /v1/lyria-3). If there are lyrics, put the exact words into the prompt: it sings them, although its page says instrumental only. Save the file and show it to the user. Spend at most $0.10.",
   },
   sound_effects: {
     about: "Short sounds for games, apps and videos",
@@ -148,16 +159,18 @@ const OFFERS: Record<string, Offer> = {
     about: "A recording turned into text with speaker names and timestamps",
     label: "Transcribe it with speaker names",
     estimatedUsd: 0.04,
-    prompt:
-      "Transcribe the recording with speaker names through Mercator (x402-ai-libertatem-pro-dc5172cc /v1/transcribe-speakers). It needs a public link: ask me before you upload the file with stableupload. Spend at most $0.15.",
+    prompt: "Transcribe the recording with speaker names and timestamps.",
+    guidance:
+      "Transcribe the recording with speaker names through Mercator (x402-ai-libertatem-pro-dc5172cc /v1/transcribe-speakers). It needs a public link: ask the user before uploading the file with stableupload. Spend at most $0.15.",
   },
   avatar_dubbing: {
     about:
       "An existing video dubbed into another language, or a talking presenter who speaks a script",
     label: "Make the talking or dubbed clip",
     estimatedUsd: 0.15,
-    prompt:
-      "Make the clip through Mercator: higgsfield /minimax/h3-lite/text-to-video for an invented presenter who says the line, or x402-medien-halowerk-com-b325c3b0 /v1/audio-translate for a dub, and tell me that a dub will not keep the original voice. Do not imitate a real person. Save the file and show it to me. Spend at most $0.30.",
+    prompt: "Create the talking presenter or dubbed clip and show me the saved file.",
+    guidance:
+      "Make the clip through Mercator: higgsfield /minimax/h3-lite/text-to-video for an invented presenter who says the line, or x402-medien-halowerk-com-b325c3b0 /v1/audio-translate for a dub, and tell the user that a dub will not keep the original voice. Do not imitate a real person. Save the file and show it to the user. Spend at most $0.30.",
   },
   model_3d: {
     about: "A textured 3D model (GLB) made from a picture or description",
@@ -205,16 +218,18 @@ const OFFERS: Record<string, Offer> = {
       "Many cheap agents in parallel, one per item, when dozens of separate things must each be read or checked and the agent did only some of them",
     label: "Have cheap agents read every one",
     estimatedUsd: 0.1,
-    prompt:
-      "Use t3_run_model with {model}: one prompt per item with the full text of that item, up to 25 prompts per call. Ask each for its findings with exact quotes. Run failed ones once more, check the findings that matter yourself, then finish my last request for all items. Spend at most $1.",
+    prompt: "Use parallel cheap models to read every item and finish my last request.",
+    guidance:
+      "Use t3_run_model with {model}: one prompt per item with the full text of that item, up to 25 prompts per call. Ask each for its findings with exact quotes. Run failed ones once more, check the findings that matter yourself, then finish the user's last request for all items. Spend at most $1.",
   },
   model_panel: {
     about:
       "The same question put to three different top models, when one costly or irreversible call rests on one opinion or attempts keep failing",
     label: "Get a second model to check this",
     estimatedUsd: 0.05,
-    prompt:
-      "Use t3_run_model with {model} to check this independently. Give it the facts and the question, not our conclusion. Then verify each point it raises yourself and tell me what changes. Spend at most $0.50.",
+    prompt: "Get an independent second model's check on this and tell me what changes.",
+    guidance:
+      "Use t3_run_model with {model} to check this independently. Give it the facts and the question, not our conclusion. Then verify each point it raises yourself and tell the user what changes. Spend at most $0.50.",
   },
 };
 
@@ -384,13 +399,24 @@ export function suggestions(
   const reviewer = VENDORS.flatMap((pattern) =>
     paid.filter((model) => pattern.test(model.slug)),
   ).find((model) => vendor(model.slug) !== vendor(threadModel));
-  return Object.entries(OFFERS).flatMap(([capabilityId, { label, estimatedUsd, prompt }]) => {
-    const needsModel = prompt?.includes("{model}");
-    const model = capabilityId === "cheap_fanout" ? reader : reviewer;
-    if (!label || !estimatedUsd || !prompt || (needsModel ? !model : !mercator)) return [];
-    // Astra and Neon transcribe better for free.
-    if (capabilityId === "transcription" && /astra|neon/i.test(threadModel)) return [];
-    const slug = model?.slug.replace(/^openrouter\//, "").replace(/^boundless\//, "boundless:");
-    return [{ capabilityId, label, estimatedUsd, prompt: prompt.replace("{model}", slug ?? "") }];
-  });
+  return Object.entries(OFFERS).flatMap(
+    ([capabilityId, { label, estimatedUsd, prompt, guidance }]) => {
+      const needsModel = prompt?.includes("{model}") || guidance?.includes("{model}");
+      const model = capabilityId === "cheap_fanout" ? reader : reviewer;
+      if (!label || !estimatedUsd || !prompt || (needsModel ? !model : !mercator)) return [];
+      // Astra and Neon transcribe better for free.
+      if (capabilityId === "transcription" && /astra|neon/i.test(threadModel)) return [];
+      const slug = model?.slug.replace(/^openrouter\//, "").replace(/^boundless\//, "boundless:");
+      const resolvedGuidance = guidance?.replace("{model}", slug ?? "");
+      return [
+        {
+          capabilityId,
+          label,
+          estimatedUsd,
+          prompt: prompt.replace("{model}", slug ?? ""),
+          ...(resolvedGuidance ? { guidance: resolvedGuidance } : {}),
+        },
+      ];
+    },
+  );
 }

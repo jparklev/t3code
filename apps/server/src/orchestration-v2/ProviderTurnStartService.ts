@@ -2207,19 +2207,29 @@ export const layer: Layer.Layer<
             compactionMessageIds: compactionMessageIds(),
           });
       const spendLedgerOpt = yield* Effect.serviceOption(SpendLedger.SpendLedger);
+      const userMessageText =
+        projection.messages.find((candidate) => candidate.id === run.userMessageId)?.text ?? "";
       const boostTurnNote = Option.isSome(spendLedgerOpt)
         ? yield* resolveBudgetContext(projectionStore, projection.thread.id, run.id).pipe(
             Effect.flatMap(({ rootThreadId, originRunId }) =>
-              rootThreadId === projection.thread.id
-                ? run.boost === true
-                  ? spendLedgerOpt.value.activateRunBoost(rootThreadId, run.id)
-                  : Effect.succeed(false)
-                : spendLedgerOpt.value.isRunBoosted(rootThreadId, originRunId),
-            ),
-            Effect.map((boosted) =>
-              boosted
-                ? "<t3_note>Boost is enabled for this message. You may use paid tools (t3_run_model, Mercator) to go deeper beyond built-in included tools; pass a concise reason on each paid call. Low-cost models (such as DeepSeek) typically cost fractions of a cent with prompt caching, so prioritize quality rather than artificially capping searches or output length.</t3_note>"
-                : "",
+              Effect.gen(function* () {
+                const boosted =
+                  rootThreadId === projection.thread.id
+                    ? run.boost === true
+                      ? yield* spendLedgerOpt.value.activateRunBoost(rootThreadId, run.id)
+                      : false
+                    : yield* spendLedgerOpt.value.isRunBoosted(rootThreadId, originRunId);
+                if (!boosted) return "";
+                const hint =
+                  rootThreadId === projection.thread.id && run.boost === true
+                    ? yield* spendLedgerOpt.value.consumePendingBoostHint(
+                        rootThreadId,
+                        userMessageText,
+                      )
+                    : undefined;
+                const extra = hint ? ` ${hint}` : "";
+                return `<t3_note>Boost is enabled for this message. You may use paid tools (t3_run_model, Mercator) to go deeper beyond built-in included tools; pass a concise reason on each paid call. Low-cost models (such as DeepSeek) typically cost fractions of a cent with prompt caching, so prioritize quality rather than artificially capping searches or output length.${extra}</t3_note>`;
+              }),
             ),
             Effect.orElseSucceed(() => ""),
           )

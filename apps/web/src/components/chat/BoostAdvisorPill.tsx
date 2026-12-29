@@ -54,7 +54,6 @@ export function BoostAdvisorPillView({
         variant="ghost"
         size="xs-pill"
         className="min-w-0 shrink"
-        title={prompt}
         aria-label={m(turnSpendCopy.boostAction) + " · " + label}
         onClick={() => {
           dismiss(true);

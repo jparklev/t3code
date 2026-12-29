@@ -488,7 +488,12 @@ const make = Effect.gen(function* () {
         if (!decision.suggest) return;
         const match = availableCapabilities.find((c) => c.capabilityId === decision.capabilityId);
         if (!match || offers.get(threadId) !== offer) return;
-        offer.suggestion = { runId, ...match };
+        const { guidance, ...publicSuggestion } = match;
+        offer.suggestion = { runId, ...publicSuggestion };
+        yield* ledger.setPendingBoostHint(
+          threadId,
+          guidance ? { prompt: publicSuggestion.prompt, guidance } : null,
+        );
         yield* Effect.logInfo("boost.shown", { capabilityId: match.capabilityId });
         yield* ledger.notifyChanged();
       }),
@@ -783,8 +788,10 @@ const make = Effect.gen(function* () {
       Stream.runForEach(settingsService.streamChanges, (settings) =>
         Effect.gen(function* () {
           if (suggestionsEnabled && !settings.boostSuggestionsEnabled && offers.size) {
-            for (const [threadId, { runId, ordinal }] of offers)
+            for (const [threadId, { runId, ordinal }] of offers) {
               offers.set(threadId, { runId, ordinal });
+              yield* ledger.setPendingBoostHint(threadId, null);
+            }
             yield* ledger.notifyChanged();
           }
           suggestionsEnabled = settings.boostSuggestionsEnabled;

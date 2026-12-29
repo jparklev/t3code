@@ -295,6 +295,11 @@ describe("SpendReactor", () => {
         yield* send(old);
         expect(calls).toEqual([current.id]);
         expect(yield* offer()).toBe(current.id);
+        const published = (yield* reactor.snapshot({ activeThreadId: a })).boostSuggestion;
+        expect(published?.prompt).toBeDefined();
+        expect(published?.prompt).not.toMatch(/x402-|t3_run_model|\/v1\//);
+        expect(yield* ledger.consumePendingBoostHint(a, published!.prompt)).toBeDefined();
+        expect(yield* ledger.consumePendingBoostHint(a, published!.prompt)).toBeUndefined();
         expect((yield* reactor.snapshot()).boostSuggestion).toBeUndefined();
         const other = add(b);
         yield* send(other);

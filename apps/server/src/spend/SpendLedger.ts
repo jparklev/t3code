@@ -222,6 +222,14 @@ export interface SpendLedgerShape {
     readonly rootThreadId: ThreadId;
     readonly runId?: string;
   }) => Effect.Effect<string | null>;
+  readonly setPendingBoostHint: (
+    rootThreadId: ThreadId,
+    hint: { readonly prompt: string; readonly guidance: string } | null,
+  ) => Effect.Effect<void>;
+  readonly consumePendingBoostHint: (
+    rootThreadId: ThreadId,
+    userText: string,
+  ) => Effect.Effect<string | undefined>;
   readonly awaitKeyReauthorization: (input: {
     readonly rootThreadId: ThreadId;
     readonly threadId: ThreadId;
@@ -314,6 +322,10 @@ const make = Effect.gen(function* () {
   const activeBoostRuns = new Map<ThreadId, Set<string>>();
   const paidToolRuns = new Set<string>();
   const boostBlockedRuns = new Map<ThreadId, string>();
+  const pendingBoostHints = new Map<
+    ThreadId,
+    { readonly prompt: string; readonly guidance: string }
+  >();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const currentMonth = Effect.map(DateTime.now, monthWindow);
@@ -640,7 +652,7 @@ const make = Effect.gen(function* () {
       return {
         decision: "deny" as const,
         boostBlocked: true as const,
-        reason: `Paid tools require Boost for this message (Boost-only mode). Answer with default tools and offer to Boost if helpful.${ANTI_BYPASS_SUFFIX}`,
+        reason: `Paid tools require Boost for this message (Boost-only mode). Answer as well as you can with default tools, then close with one short sentence naming what paid API access would add if the user enables Boost.${ANTI_BYPASS_SUFFIX}`,
         cfg,
         month,
         unusualAllowed,
@@ -1644,6 +1656,21 @@ const make = Effect.gen(function* () {
     isRunBoosted,
     canDispatchPaidCall,
     planToolDenial,
+    setPendingBoostHint: Effect.fn("SpendLedger.setPendingBoostHint")((rootThreadId, hint) =>
+      Effect.sync(() => {
+        if (hint === null) pendingBoostHints.delete(rootThreadId);
+        else pendingBoostHints.set(rootThreadId, hint);
+      }),
+    ),
+    consumePendingBoostHint: Effect.fn("SpendLedger.consumePendingBoostHint")(
+      (rootThreadId, userText) =>
+        Effect.sync(() => {
+          const hint = pendingBoostHints.get(rootThreadId);
+          if (!hint || hint.prompt.trim() !== userText.trim()) return undefined;
+          pendingBoostHints.delete(rootThreadId);
+          return hint.guidance;
+        }),
+    ),
     awaitKeyReauthorization,
     completeKeyReauthorization,
     deny,
@@ -1691,6 +1718,10 @@ export const layerNoop = Layer.succeed(
       Effect.succeed(true),
     ),
     planToolDenial: Effect.fn("SpendLedger.noopPlanToolDenial")(() => Effect.succeed(null)),
+    setPendingBoostHint: Effect.fn("SpendLedger.noopSetPendingBoostHint")(() => Effect.void),
+    consumePendingBoostHint: Effect.fn("SpendLedger.noopConsumePendingBoostHint")(
+      () => Effect.undefined,
+    ),
     awaitKeyReauthorization: Effect.fn("SpendLedger.noopAwaitKeyReauth")(() => Effect.void),
     completeKeyReauthorization: Effect.fn("SpendLedger.noopCompleteKeyReauth")(() => Effect.void),
     deny: Effect.fn("SpendLedger.noopDeny")(() => Effect.void),
