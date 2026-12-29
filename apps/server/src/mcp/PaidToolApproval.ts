@@ -47,6 +47,16 @@ const FREE_MERCATOR_TOOLS = new Set([
   "send_product_feedback",
 ]);
 
+/** Free Mercator tools whose only purpose is preparing a paid `create_job` call. */
+const MERCATOR_PLANNING_TOOLS = new Set([
+  "build_recipe_plan",
+  "describe_service",
+  "get_suggested_queries",
+  "list_recipes",
+  "quote_plan",
+  "search_services",
+]);
+
 const DECLINED_TOOL_ERROR =
   "The user declined this paid job. Nothing was charged. Continue with default tools instead. Do not retry it or submit it through REST, a CLI or a local wallet.";
 const MISSING_PRICE_TOOL_ERROR = "Quote the plan first, or pass max_total.";
@@ -56,7 +66,7 @@ const UNKNOWN_TOOL_ERROR = "This Mercator tool is not allowlisted for unapproved
 const MAX_REASON_CHARS = 200;
 
 export const T3_MERCATOR_INSTRUCTIONS =
-  "Mercator runs PAID external APIs billed against the user's monthly T3 Wallet allowance. Prefer default tools (such as native web search) by default. Use Mercator only when: (1) the user explicitly named a paid service or asked to pay, (2) no default tool can do the job (e.g. X/Twitter data or a paid-only API), or (3) Boost is enabled for this turn. For fast discovery, call search_services once with service_ids + service_mode:'prefer' when a verified supplier fits (X/Twitter timelines/posts: x402-x402-apidirect-io-0ed3742f; X date search: glim-sh; Reddit/TikTok/Instagram/YouTube/LinkedIn: orth-scrapecreators; Google/news: serper) and only describe_service the chosen endpoint. Always pass a concise 'reason' on create_job explaining why paying is needed. When default tools can answer first, answer with them and offer: 'Boost to go deeper?' If a paid call is blocked or declined, continue with default tools; never retry via REST, a CLI, or a local wallet.";
+  "Mercator runs PAID external APIs billed against the user's monthly T3 Wallet allowance. Prefer default tools (such as native web search) by default. Use Mercator only when: (1) the user explicitly named a paid service or asked to pay, (2) no default tool can do the job (e.g. X/Twitter data or a paid-only API), or (3) Boost is enabled for this turn. For fast discovery, call search_services once with a concise query, follow its nextTool, and only describe_service the single chosen endpoint. Always pass a concise 'reason' on create_job explaining why paying is needed. When default tools can answer first, answer with them and offer: 'Boost to go deeper?' If a paid call is blocked or declined, continue with default tools; never retry via REST, a CLI, or a local wallet.";
 
 const T3_MERCATOR_CREATE_JOB_DESCRIPTION =
   "Paid. Submit a quoted Mercator job under the user's monthly T3 Wallet allowance. Prefer default tools first; use only when the user named a paid service, no default tool can do the job, or Boost is enabled. Pass a concise 'reason' explaining why paying is needed. If blocked or declined, continue with default tools; never retry via REST, a CLI, or a local wallet.";
@@ -463,6 +473,23 @@ const make = Effect.gen(function* () {
       const rpcId = "id" in parsed ? parsed.id : null;
       if (mcpToolName !== "create_job") {
         if (mcpToolName !== undefined && FREE_MERCATOR_TOOLS.has(mcpToolName)) {
+          if (MERCATOR_PLANNING_TOOLS.has(mcpToolName)) {
+            const running = yield* projections
+              .getRunningTurnContext(input.threadId)
+              .pipe(Effect.orElseSucceed(() => undefined));
+            const { rootThreadId, originRunId } = yield* resolveBudgetContext(
+              projections,
+              input.threadId,
+              running?.run?.id,
+            );
+            const denial = yield* spendLedger.planToolDenial({
+              rootThreadId,
+              ...(originRunId ? { runId: originRunId } : {}),
+            });
+            if (denial !== null) {
+              return { kind: "tool_error", rpcId, message: denial } as const;
+            }
+          }
           return {
             kind: "forward",
             body: utf8Encoder.encode(encodeJsonUnknown(parsed)),

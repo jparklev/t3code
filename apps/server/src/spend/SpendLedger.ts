@@ -218,6 +218,10 @@ export interface SpendLedgerShape {
     readonly runId?: string;
     readonly isToolCall?: boolean;
   }) => Effect.Effect<boolean>;
+  readonly planToolDenial: (input: {
+    readonly rootThreadId: ThreadId;
+    readonly runId?: string;
+  }) => Effect.Effect<string | null>;
   readonly awaitKeyReauthorization: (input: {
     readonly rootThreadId: ThreadId;
     readonly threadId: ThreadId;
@@ -654,6 +658,22 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const outcome = yield* decideSpendPolicy(input);
     return outcome.decision === "allow";
+  });
+
+  const planToolDenial: SpendLedgerShape["planToolDenial"] = Effect.fn(
+    "SpendLedger.planToolDenial",
+  )(function* (input) {
+    const outcome = yield* decideSpendPolicy({ ...input, isToolCall: true });
+    if (outcome.decision === "paused") {
+      return `Spending is paused in T3 Wallet. Answer with default tools only; do not search, quote, or ask to pay.${ANTI_BYPASS_SUFFIX}`;
+    }
+    if (outcome.decision === "deny") {
+      return outcome.reason;
+    }
+    if (outcome.cfg.monthlyAllowanceMicro <= 0) {
+      return `Monthly spend allowance is $0 in T3 Wallet. Answer with default tools only.${ANTI_BYPASS_SUFFIX}`;
+    }
+    return null;
   });
 
   const tryAtomicReserve = Effect.fn("SpendLedger.tryAtomicReserve")(function* (
@@ -1623,6 +1643,7 @@ const make = Effect.gen(function* () {
     clearRunBoost,
     isRunBoosted,
     canDispatchPaidCall,
+    planToolDenial,
     awaitKeyReauthorization,
     completeKeyReauthorization,
     deny,
@@ -1669,6 +1690,7 @@ export const layerNoop = Layer.succeed(
     canDispatchPaidCall: Effect.fn("SpendLedger.noopCanDispatchPaidCall")(() =>
       Effect.succeed(true),
     ),
+    planToolDenial: Effect.fn("SpendLedger.noopPlanToolDenial")(() => Effect.succeed(null)),
     awaitKeyReauthorization: Effect.fn("SpendLedger.noopAwaitKeyReauth")(() => Effect.void),
     completeKeyReauthorization: Effect.fn("SpendLedger.noopCompleteKeyReauth")(() => Effect.void),
     deny: Effect.fn("SpendLedger.noopDeny")(() => Effect.void),

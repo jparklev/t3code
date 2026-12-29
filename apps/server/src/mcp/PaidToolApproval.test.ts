@@ -1245,3 +1245,57 @@ it.live(
       assert.strictEqual(harness.upstream.hits.length, 2);
     }),
 );
+
+it.live(
+  "blocks Mercator planning tools immediately in boost_only mode without hitting upstream or blocking boost suggestions, and allows them once boosted",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* setupHarness({ spendApprovalMode: "boost_only" });
+      yield* harness.signInMercator;
+      yield* harness.routeMercator;
+
+      const searchBody = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 201,
+        method: "tools/call",
+        params: { name: "search_services", arguments: { query: "twitter" } },
+      });
+      const quoteBody = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 202,
+        method: "tools/call",
+        params: { name: "quote_plan", arguments: { plan: samplePlan() } },
+      });
+
+      const searchRes = yield* harness.post(searchBody);
+      const searchJson = (yield* Effect.promise(() => searchRes.json())) as {
+        result: { isError: boolean; content: ReadonlyArray<{ text: string }> };
+      };
+      assert.isTrue(searchJson.result.isError);
+      assert.include(searchJson.result.content[0]!.text, "Boost");
+      assert.strictEqual(harness.upstream.hits.length, 0);
+
+      const quoteRes = yield* harness.post(quoteBody);
+      const quoteJson = (yield* Effect.promise(() => quoteRes.json())) as {
+        result: { isError: boolean; content: ReadonlyArray<{ text: string }> };
+      };
+      assert.isTrue(quoteJson.result.isError);
+      assert.strictEqual(harness.upstream.hits.length, 0);
+
+      // Blocking planning tools MUST NOT set boostBlockedRunId, so Luna's Boost pill can still suggest.
+      const canSuggest = yield* Effect.gen(function* () {
+        const ledger = yield* SpendLedger.SpendLedger;
+        return yield* ledger.canSuggestBoost(threadId, runId);
+      }).pipe(Effect.provide(harness.services));
+      assert.isTrue(canSuggest);
+
+      // Once Boost is enabled for this run, planning tools pass straight through.
+      yield* Effect.gen(function* () {
+        const ledger = yield* SpendLedger.SpendLedger;
+        yield* ledger.activateRunBoost(threadId, runId);
+      }).pipe(Effect.provide(harness.services));
+      const boostedRes = yield* harness.post(searchBody);
+      assert.strictEqual(boostedRes.status, 200);
+      assert.strictEqual(harness.upstream.hits.length, 1);
+    }),
+);
