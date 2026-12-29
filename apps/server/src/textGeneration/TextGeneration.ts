@@ -42,6 +42,7 @@ export class TextGeneration extends Context.Service<TextGeneration, ProviderText
 ) {}
 
 type TextGenerationOp =
+  | "generateDecision"
   | "generateCommitMessage"
   | "generatePrContent"
   | "generateBranchName"
@@ -174,6 +175,19 @@ export const make = Effect.gen(function* () {
     );
   });
   return TextGeneration.of({
+    generateDecision: Effect.fn("TextGeneration.generateDecision")(function (input) {
+      return generate("generateDecision", input.modelSelection, null, (service, { model }) =>
+        // Thresholds belong to one model, so a fallback must not answer.
+        model === input.modelSelection.model
+          ? service.generateDecision(input)
+          : Effect.fail(
+              new TextGenerationError({
+                operation: "generateDecision",
+                detail: `${input.modelSelection.model} is not available.`,
+              }),
+            ),
+      );
+    }),
     generateCommitMessage: Effect.fn("TextGeneration.generateCommitMessage")(function (input) {
       return generate(
         "generateCommitMessage",

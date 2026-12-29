@@ -6,6 +6,7 @@ import type { PullRequestReviewGuide } from "@t3tools/contracts/pullRequestRevie
 import type { BranchNamingOptions } from "@t3tools/contracts/settings";
 import type * as Duration from "effect/Duration";
 import type * as Effect from "effect/Effect";
+import type * as Schema from "effect/Schema";
 
 import type { TextGenerationPolicy } from "./textGenerationPolicy.ts";
 import type { ChangeProducer, ThreadTitleForkSource } from "./textGenerationPrompts.ts";
@@ -121,7 +122,20 @@ export interface TranscriptionPostProcessingResult {
   transcription: string;
 }
 
+export interface DecisionInput<S extends Schema.Codec<unknown, unknown>> {
+  cwd: string;
+  prompt: string;
+  outputSchema: S;
+  modelSelection: ModelSelection;
+  responseTimeout?: `${number} ${Duration.Unit}` | undefined;
+}
+
 export interface ProviderTextGeneration {
+  /** One answer in the given schema, from exactly the selected model. */
+  readonly generateDecision: <S extends Schema.Codec<unknown, unknown>>(
+    input: DecisionInput<S>,
+  ) => Effect.Effect<S["Type"], TextGenerationError>;
+
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,
   ) => Effect.Effect<TranscriptionPostProcessingResult, TextGenerationError>;

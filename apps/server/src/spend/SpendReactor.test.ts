@@ -42,6 +42,7 @@ interface TestRun {
   threadId: ThreadId;
   userMessageId: string;
   status: string;
+  modelSelection: { model: string };
   boost?: boolean;
   createdBy?: string;
 }
@@ -114,6 +115,7 @@ function makeReactorTestLayer(
         runs: runs.slice(-(filter.latestRunLimit ?? runs.length)),
         messages,
         turnItems,
+        providerSessions: [{ cwd: "/repo" }],
         subagents: [],
       };
       return Effect.succeed(
@@ -251,10 +253,10 @@ describe("SpendReactor", () => {
         { piModels, runs, getWalletConnected: () => funded },
       );
       const decider: BoostAdvisor.BoostAdvisorDecider = {
-        decide: ({ userPrompt, assistantReply, toolErrors, availableCapabilities }) => {
+        decide: ({ userPrompt, assistantReply, tools, availableCapabilities }) => {
           calls.push(userPrompt);
           expect(assistantReply).toBe("Reply to " + userPrompt);
-          expect(toolErrors).toEqual([userPrompt]);
+          expect(tools).toEqual(["tool ok", "tool failed"]);
           return Effect.succeed({
             suggest: true,
             capabilityId: availableCapabilities[0]!.capabilityId,
@@ -276,6 +278,7 @@ describe("SpendReactor", () => {
             ordinal: runs.length + 1,
             userMessageId: id,
             status: "completed",
+            modelSelection: { model: "gpt-6.3-astra" },
             ...patch,
           };
           runs.push(run);

@@ -36,6 +36,7 @@ import {
   resolveBudgetOwner as resolveBudgetOwnerInStore,
 } from "./budgetOwner.ts";
 import * as BoostAdvisor from "./BoostAdvisor.ts";
+import { suggestions, toolSummary } from "./BoostInstigator.ts";
 import * as SpendLedger from "./SpendLedger.ts";
 import * as TempoChannel from "./TempoChannel.ts";
 import * as TempoWallet from "./TempoWallet.ts";
@@ -432,15 +433,22 @@ const make = Effect.gen(function* () {
     if (!settings.boostSuggestionsEnabled || (yield* ledger.remainingMicro(threadId)) <= 0) return;
     const { mercator, models } = yield* catalog;
     if (!mercator && !models.length) return;
-    const { runs, messages, turnItems } = yield* projections.getThreadRecords(
+    const { runs, messages, turnItems, providerSessions } = yield* projections.getThreadRecords(
       threadId,
-      ["runs", "messages", "turnItems"],
+      ["runs", "messages", "turnItems", "providerSessions"],
       {
         latestRunLimit: 1,
         messageRunIds: [runId],
         turnItemRunIds: [runId],
-        turnItemStatuses: ["failed"],
-        turnItemTypes: ["command_execution", "dynamic_tool", "error"],
+        turnItemStatuses: ["completed", "failed"],
+        turnItemTypes: [
+          "command_execution",
+          "dynamic_tool",
+          "error",
+          "file_change",
+          "file_search",
+          "web_search",
+        ],
       },
     );
     const latest = runs[0];
@@ -450,21 +458,31 @@ const make = Effect.gen(function* () {
       (message) => message.role === "assistant" && !message.streaming,
     );
     if (user?.createdBy !== "user" || !reply?.text) return;
-    const availableCapabilities = BoostAdvisor.capabilities(user.text, mercator, models);
+    const availableCapabilities = suggestions(
+      user.text,
+      run.modelSelection.model,
+      mercator,
+      models,
+    );
     if (!availableCapabilities.length || offers.get(threadId) !== offer) return;
-    const toolErrors = turnItems.map((item) => {
-      if (item.type === "error") return item.failure.message;
-      if (item.type === "command_execution") return item.output?.slice(-500) ?? "";
-      return item.type === "dynamic_tool" && typeof item.output === "string"
-        ? item.output.slice(-500)
-        : (item.title ?? "");
-    });
+    const tools = toolSummary(
+      turnItems.map((item) => ({
+        name:
+          item.type === "dynamic_tool"
+            ? (item.toolName ?? "tool")
+            : item.type === "command_execution"
+              ? "bash"
+              : item.type.replace("_", " "),
+        failed: item.status === "failed",
+      })),
+    );
     yield* forkScoped(
       Effect.gen(function* () {
         const decision = yield* advisor.decide({
           userPrompt: user.text,
           assistantReply: reply.text,
-          toolErrors,
+          tools,
+          projectDir: providerSessions.at(-1)?.cwd,
           availableCapabilities,
         });
         if (!decision.suggest) return;
@@ -526,8 +544,8 @@ const make = Effect.gen(function* () {
         raw.monthlyUsedUsd + raw.monthlyHeldUsd < raw.monthlyAllowanceUsd
       ) {
         const { mercator, models } = yield* catalog;
-        const id = suggestion.capabilityId;
-        if (id === "mercator" ? mercator : models.some((model) => model.slug === id)) {
+        const { capabilityId } = suggestion;
+        if (suggestions("", "", mercator, models).some((c) => c.capabilityId === capabilityId)) {
           boostSuggestion = suggestion;
         }
       }

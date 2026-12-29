@@ -400,7 +400,13 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
     });
   const generateReviewGuide: ProviderTextGeneration["generateReviewGuide"] = () =>
     Effect.fail(investigationUnsupported("generateReviewGuide", "Muse Code"));
+  const generateDecision: ProviderTextGeneration["generateDecision"] = ({
+    prompt,
+    outputSchema,
+    modelSelection,
+  }) => runMuseJson({ operation: "generateDecision", prompt, outputSchema, modelSelection });
   return {
+    generateDecision,
     generateCommitMessage,
     generatePrContent,
     generateBranchName,

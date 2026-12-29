@@ -137,6 +137,7 @@ import * as SpendApprovalCard from "./mcp/SpendApprovalCard.ts";
 import * as PaidToolApproval from "./mcp/PaidToolApproval.ts";
 import * as InferenceGatewayHttp from "./spend/InferenceGatewayHttp.ts";
 import * as SpendLedger from "./spend/SpendLedger.ts";
+import * as BoostAdvisor from "./spend/BoostAdvisor.ts";
 import * as SpendReactor from "./spend/SpendReactor.ts";
 import * as TempoChannel from "./spend/TempoChannel.ts";
 import * as TempoWallet from "./spend/TempoWallet.ts";
@@ -1065,6 +1066,7 @@ const layerSpendApprovalCard = SpendApprovalCard.layer.pipe(
 );
 
 const layerSpendReactor = SpendReactor.layer.pipe(
+  Layer.provide(BoostAdvisor.layerLuna),
   Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, layerSpendApprovalCard)),
   Layer.provide(layerServerSettings),
 );
