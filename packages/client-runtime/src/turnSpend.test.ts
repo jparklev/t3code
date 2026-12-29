@@ -369,7 +369,23 @@ describe("summarizeUnifiedTurnSpend", () => {
     expect(formatChargeLabel("openrouter/~deepseek/deepseek-flash-latest")).toBe("DeepSeek Flash");
     expect(formatChargeLabel("deepseek/deepseek-chat-v3.1")).toBe("DeepSeek Chat V3.1");
     expect(formatChargeLabel("anthropic/claude-sonnet-4.5:nitro")).toBe("Claude Sonnet 4.5");
-    expect(formatChargeLabel("exa · POST /search")).toBe("exa · POST /search");
+    expect(formatChargeLabel("exa · POST /search")).toBe("exa · search");
+    expect(formatChargeLabel("x402-x402-apidirect-io-0ed3742f · GET /v1/twitter/posts")).toBe(
+      "apidirect.io · twitter/posts",
+    );
+    expect(
+      formatChargeLabel("x402-x402-apidirect-io-0ed3742f · GET /v1/twitter/posts (+2 more)"),
+    ).toBe("apidirect.io · twitter/posts (+2)");
+    expect(formatChargeLabel("openrouter · POST /v1/chat/completions")).toBe(
+      "openrouter · chat/completions",
+    );
+    expect(formatChargeLabel("glim-sh · POST /api/v1/twitter/tweets/search")).toBe(
+      "glim.sh · twitter/tweets/search",
+    );
+    expect(formatChargeLabel("orth-scrapecreators · GET /v1/youtube/video/transcript")).toBe(
+      "scrapecreators · youtube/video/transcript",
+    );
+    expect(formatChargeLabel("x402-x402-apidirect-io-0ed3742f")).toBe("apidirect.io");
 
     expect(
       formatChargeAmountLabel(

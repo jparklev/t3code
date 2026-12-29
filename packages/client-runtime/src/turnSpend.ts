@@ -272,14 +272,56 @@ const MODEL_BRAND_TOKENS: Readonly<Record<string, string>> = {
   r1: "R1",
 };
 
+const SERVICE_TLD_PATTERN = /-(io|com|ai|sh|dev|org|net|co|app|pro|xyz|gg)$/i;
+const SERVICE_WRAPPER_PREFIX_PATTERN = /^(?:x402-|orth-)+/i;
+const SERVICE_HASH_SUFFIX_PATTERN = /-[0-9a-f]{8}$/i;
+const ENDPOINT_VERB_PREFIX_PATTERN =
+  /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/?(?:(?:api|v\d+)\/)+/i;
+const ENDPOINT_BARE_VERB_PATTERN = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/?/i;
+
+function formatServiceSlug(raw: string): string {
+  const stripped = raw
+    .trim()
+    .replace(SERVICE_HASH_SUFFIX_PATTERN, "")
+    .replace(SERVICE_WRAPPER_PREFIX_PATTERN, "");
+  if (!stripped) return raw.trim();
+  if (SERVICE_TLD_PATTERN.test(stripped)) {
+    return stripped.replace(/^api-/i, "").replace(SERVICE_TLD_PATTERN, ".$1");
+  }
+  return stripped;
+}
+
+function formatEndpointPart(raw: string): string {
+  return raw
+    .trim()
+    .replace(ENDPOINT_VERB_PREFIX_PATTERN, "")
+    .replace(ENDPOINT_BARE_VERB_PATTERN, "")
+    .replace(/\(\+(\d+)\s+more\)$/i, "(+$1)");
+}
+
 /**
- * Formats raw provider/model slugs (e.g. `~deepseek/deepseek-flash-latest`) into readable titles
- * (`DeepSeek Flash`) while leaving non-model tool labels (e.g. `exa · search`) untouched.
+ * Formats raw provider/model slugs (e.g. `~deepseek/deepseek-flash-latest` -> `DeepSeek Flash`)
+ * and Mercator service labels (e.g. `x402-x402-apidirect-io-0ed3742f · GET /v1/twitter/posts` ->
+ * `apidirect.io · twitter/posts`) into concise, readable titles.
  */
 export function formatChargeLabel(raw: string): string {
   const trimmed = raw.trim();
   if (!MODEL_SLUG_PATTERN.test(trimmed)) {
-    return trimmed.replace(/^~/, "");
+    const clean = trimmed.replace(/^~/, "");
+    const sep = clean.indexOf("·");
+    if (sep >= 0) {
+      const service = formatServiceSlug(clean.slice(0, sep));
+      const endpoint = formatEndpointPart(clean.slice(sep + 1));
+      return endpoint ? `${service} · ${endpoint}` : service;
+    }
+    if (
+      SERVICE_WRAPPER_PREFIX_PATTERN.test(clean) ||
+      SERVICE_HASH_SUFFIX_PATTERN.test(clean) ||
+      SERVICE_TLD_PATTERN.test(clean)
+    ) {
+      return formatServiceSlug(clean);
+    }
+    return clean;
   }
   const withoutTilde = trimmed.replace(/^~/, "");
   const modelPart = (withoutTilde.split("/").pop() ?? withoutTilde)

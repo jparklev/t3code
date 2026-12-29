@@ -592,90 +592,107 @@ function AssistantSpend({
             </>
           ) : (
             <>
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="font-medium text-foreground">
-                  {m(spend.isEstimated ? turnSpendCopy.estimatedLabel : turnSpendCopy.billedLabel)}
-                </span>
-                <span className="font-medium text-foreground tabular-nums">{formattedTotal}</span>
-              </div>
-              {models.size > 0 || hasTokens ? (
-                <div className="flex flex-col gap-0.5 text-muted-foreground">
-                  {models.size > 0 ? (
-                    <span className="truncate">
-                      {[...models].map(formatChargeLabel).join(", ")}
-                    </span>
-                  ) : null}
-                  {hasTokens ? (
-                    <span className="tabular-nums">
-                      {cacheShare !== null
-                        ? gt`${{ input: formatTokens(inputTokens, locale) }} in (${{ cached: cacheShare }}% cached) · ${{ output: formatTokens(outputTokens, locale) }} out`
-                        : gt`${{ input: formatTokens(inputTokens, locale) }} in · ${{ output: formatTokens(outputTokens, locale) }} out`}
-                    </span>
-                  ) : null}
+              <div className="flex flex-col gap-0.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="font-medium text-foreground">
+                    {m(
+                      spend.isEstimated ? turnSpendCopy.estimatedLabel : turnSpendCopy.billedLabel,
+                    )}
+                  </span>
+                  <span className="font-medium text-foreground tabular-nums">{formattedTotal}</span>
                 </div>
-              ) : null}
-              {spend.items.map((item) => (
-                <div key={item.id} className="flex flex-col gap-1 border-t border-border/60 pt-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate font-medium text-foreground">{item.label}</span>
-                    <span className="shrink-0 text-muted-foreground tabular-nums">
-                      {formatChargeAmountLabel(
-                        item,
-                        {
-                          settling: m(turnSpendCopy.settlingLabel),
-                          estimated: m(turnSpendCopy.estimatedShortLabel),
-                        },
-                        locale,
-                      )}
-                    </span>
+                {models.size > 0 || hasTokens ? (
+                  <div className="truncate text-2xs text-muted-foreground tabular-nums">
+                    {[
+                      models.size > 0 ? [...models].map(formatChargeLabel).join(", ") : null,
+                      hasTokens
+                        ? cacheShare !== null
+                          ? gt`${{ input: formatTokens(inputTokens, locale) }} in (${{ cached: cacheShare }}% cached) · ${{ output: formatTokens(outputTokens, locale) }} out`
+                          : gt`${{ input: formatTokens(inputTokens, locale) }} in · ${{ output: formatTokens(outputTokens, locale) }} out`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                   </div>
-                  {item.reason ? (
-                    <div className="text-2xs text-muted-foreground">{item.reason}</div>
-                  ) : null}
-                  {item.inputTokens !== undefined || item.outputTokens !== undefined ? (
-                    <div className="text-2xs text-muted-foreground tabular-nums">
-                      {gt`${{ input: formatTokens(item.inputTokens ?? 0, locale) }} in · ${{ output: formatTokens(item.outputTokens ?? 0, locale) }} out`}
-                    </div>
-                  ) : null}
-                  {item.url || item.extraTransactionUrls.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      {item.url ? (
-                        <a
-                          href={item.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="-mx-1 inline-flex items-center gap-1 rounded-xs px-1 py-0.5 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                        >
-                          <span>
-                            {m(
-                              isTempoTransactionUrl(item.url)
-                                ? turnSpendCopy.viewTransaction
-                                : turnSpendCopy.viewReceipt,
-                            )}
+                ) : null}
+              </div>
+              <div className="flex flex-col divide-y divide-border/50 border-t border-border/60">
+                {spend.items.map((item, itemIndex) => {
+                  const amountText = formatChargeAmountLabel(
+                    item,
+                    {
+                      settling: m(turnSpendCopy.settlingLabel),
+                      estimated: m(turnSpendCopy.estimatedShortLabel),
+                    },
+                    locale,
+                  );
+                  const prev = itemIndex > 0 ? spend.items[itemIndex - 1] : undefined;
+                  const showReason =
+                    Boolean(item.reason) &&
+                    !(prev && prev.label === item.label && prev.reason === item.reason);
+                  const receiptLabel = item.url
+                    ? m(
+                        isTempoTransactionUrl(item.url)
+                          ? turnSpendCopy.viewTransaction
+                          : turnSpendCopy.viewReceipt,
+                      )
+                    : undefined;
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex flex-col gap-0.5 py-1.5 first:pt-2 last:pb-0"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-foreground">{item.label}</span>
+                        {item.url ? (
+                          <a
+                            href={item.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`${receiptLabel}: ${item.label}`}
+                            className="-mr-1 inline-flex shrink-0 items-center gap-1 rounded-xs px-1 py-0.5 text-muted-foreground tabular-nums hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                          >
+                            <span>{amountText}</span>
+                            <ExternalLinkIcon aria-hidden className="size-3" />
+                          </a>
+                        ) : (
+                          <span className="shrink-0 text-muted-foreground tabular-nums">
+                            {amountText}
                           </span>
-                          <ExternalLinkIcon className="size-3" />
-                        </a>
+                        )}
+                      </div>
+                      {showReason ? (
+                        <div className="truncate text-2xs text-muted-foreground">{item.reason}</div>
                       ) : null}
-                      {item.extraTransactionUrls.map((txUrl, index) => (
-                        <a
-                          key={txUrl}
-                          href={txUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="-mx-1 inline-flex items-center gap-1 rounded-xs px-1 py-0.5 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                        >
-                          <span>
-                            {item.extraTransactionUrls.length > 1
-                              ? gt`Tempo tx #${{ index: index + 1 }}`
-                              : m(turnSpendCopy.viewTransaction)}
-                          </span>
-                          <ExternalLinkIcon className="size-3" />
-                        </a>
-                      ))}
+                      {item.inputTokens !== undefined || item.outputTokens !== undefined ? (
+                        <div className="text-2xs text-muted-foreground tabular-nums">
+                          {gt`${{ input: formatTokens(item.inputTokens ?? 0, locale) }} in · ${{ output: formatTokens(item.outputTokens ?? 0, locale) }} out`}
+                        </div>
+                      ) : null}
+                      {item.extraTransactionUrls.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {item.extraTransactionUrls.map((txUrl, index) => (
+                            <a
+                              key={txUrl}
+                              href={txUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="-mx-1 inline-flex items-center gap-1 rounded-xs px-1 py-0.5 text-2xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                            >
+                              <span>
+                                {item.extraTransactionUrls.length > 1
+                                  ? gt`Tempo tx #${{ index: index + 1 }}`
+                                  : m(turnSpendCopy.viewTransaction)}
+                              </span>
+                              <ExternalLinkIcon aria-hidden className="size-3" />
+                            </a>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
-                  ) : null}
-                </div>
-              ))}
+                  );
+                })}
+              </div>
             </>
           )}
         </div>

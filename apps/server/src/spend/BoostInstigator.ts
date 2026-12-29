@@ -14,11 +14,11 @@ const OFFERS: Record<string, Offer> = {
   live_social: {
     about:
       "Posts, comments, profiles and follower counts straight from X, Reddit, TikTok, Instagram, LinkedIn, Facebook or YouTube",
-    label: "Get the live posts and numbers",
+    label: "Search live social posts",
     estimatedUsd: 0.02,
-    prompt: "Get the live posts and numbers for my last request.",
+    prompt: "Search live social posts for my last request.",
     guidance:
-      "Finish the user's last request with live data from Mercator. For X/Twitter topic research, pair broad Top-sorted keyword searches (prefer x402-x402-apidirect-io-0ed3742f, or glim-sh for full text) with one semantic X search via openrouter POST /v1/chat/completions using x-ai/grok-4.3 and plugins:[{id:'web',engine:'native',x_search:{from_date}}]. Keep the Grok prompt open-ended and unbiased by earlier turns: ask for major posts, lab blogs, and adjacent framings not yet covered rather than narrowing to Turn 1's findings. Sort X by top unless the news broke today or checking one account; keep keyword queries broad (at most two OR groups, searching standalone short words separately from multi-word phrases); skip zero-like/low-signal reposts unless from primary authors or breaking today; keep half your keyword searches for names and accounts from the first hits. For Reddit use x402-x402-apidirect-io-0ed3742f; for other social networks prefer orth-scrapecreators (at most 4 calls at a time). Spend at most $0.10. Give links and dates, and say what is still missing.",
+      "Finish the user's last request with live data from Mercator. For X/Twitter topic research, pair broad Top-sorted keyword searches (prefer x402-x402-apidirect-io-0ed3742f, or glim-sh for full text) with one semantic X search via openrouter POST /v1/chat/completions using x-ai/grok-4.3 and plugins:[{id:'web',engine:'native',x_search:{from_date}}]. Keep the Grok prompt open-ended and unbiased by earlier turns: ask for major posts, lab blogs, and adjacent framings not yet covered rather than narrowing to Turn 1's findings. Sort X by top unless the news broke today or checking one account; keep keyword queries broad (at most two OR groups, including one query on the standalone root noun alone without a qualifier, e.g. swarm/swarms without requiring 'agent'); skip zero-like/low-signal reposts unless from primary authors or breaking today; keep half your keyword searches for names and accounts from the first hits. For Reddit use x402-x402-apidirect-io-0ed3742f; for other social networks prefer orth-scrapecreators (at most 4 calls at a time). Spend at most $0.10. Give links and dates, and say what is still missing.",
   },
   ad_library: {
     about:
