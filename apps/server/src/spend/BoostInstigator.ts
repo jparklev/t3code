@@ -16,7 +16,7 @@ const OFFERS: Record<string, Offer> = {
     label: "Get the live posts and numbers",
     estimatedUsd: 0.02,
     prompt:
-      "Finish my last request with live data from Mercator. X and Reddit: x402-x402-apidirect-io-0ed3742f, or glim-sh for X searches by date. Profiles and comments on other networks: orth-scrapecreators, at most 4 calls at a time. Spend at most $0.10. Give links and dates, and say what is still missing.",
+      "Finish my last request with live data from Mercator. X and Reddit: prefer x402-x402-apidirect-io-0ed3742f, or glim-sh for full post text. Profiles and comments on other networks: orth-scrapecreators, at most 4 calls at a time. On X, sort by top unless the news broke today, and search the full name and the short word people say separately. Keep half the searches for names and accounts from the first hits. Spend at most $0.10. Give links and dates, and say what is still missing.",
   },
   ad_library: {
     about:
