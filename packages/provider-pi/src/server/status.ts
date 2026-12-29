@@ -514,6 +514,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   cwd?: string,
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
   bundledPiCommand?: ProviderBundledCommand,
+  extraModels: ReadonlyArray<ServerProviderModel> = [],
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const fallbackModels = piModelsFromSettings(piSettings.customModels);
@@ -709,12 +710,18 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   }
 
   const discovery = discoveryExit.value.value;
+  const seenSlugs = new Set(discovery.models.map((m) => m.slug));
+  const mergedDiscovered = [
+    ...extraModels.filter((m) => !seenSlugs.has(m.slug)),
+    ...discovery.models,
+  ];
   const models = piModelsFromSettings(
     piSettings.customModels,
-    discovery.models,
+    mergedDiscovered,
     discovery.defaultModelCapabilities,
   );
-  const message = !discovery.authenticated
+  const authenticated = discovery.authenticated || extraModels.length > 0;
+  const message = !authenticated
     ? "Pi has no usable models. Connect Tempo in Wallet, sign in with OpenRouter in Settings → Providers, or run `pi` and use /login."
     : discovery.unavailableActiveModel === undefined
       ? undefined
@@ -736,8 +743,8 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         installed: true,
         version,
         // Other Pi models still work when only the default is unavailable, so keep the picker usable.
-        status: discovery.authenticated ? "ready" : "warning",
-        auth: { status: discovery.authenticated ? "authenticated" : "unauthenticated", type: "pi" },
+        status: authenticated ? "ready" : "warning",
+        auth: { status: authenticated ? "authenticated" : "unauthenticated", type: "pi" },
         ...(message === undefined ? {} : { message }),
       },
     }),

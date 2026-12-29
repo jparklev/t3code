@@ -135,6 +135,7 @@ export const layer = Layer.effect(
         onNone: () => ({}),
         onSome: (gateway) => ({
           hasInferenceFunding: gateway.hasFunding,
+          listBoundlessModels: gateway.listBoundlessModels,
           inferenceEndpoint: gateway.issueThreadToken,
         }),
       }),

@@ -45,7 +45,7 @@ const THREAD_KEY_EXPIRY_SECONDS = 86_400;
 const THREAD_KEY_EXPIRY_SKEW_SECONDS = 300;
 const BALANCE_CACHE_TTL_MS = 15_000;
 const TEMPO_WALLET_MANAGE_URL = "https://wallet.tempo.xyz";
-const DEFAULT_TEMPO_OPENROUTER_URL = "https://openrouter.mpp.tempo.xyz";
+export const DEFAULT_TEMPO_OPENROUTER_URL = "https://openrouter.mpp.tempo.xyz";
 
 const PRIVATE_KEY_PATTERN = /^0x[0-9a-fA-F]{64}$/;
 const ACCESS_KEY_PATTERN = /^(0x[0-9a-fA-F]{64})@(0x[0-9a-fA-F]{40})$/;
@@ -623,6 +623,75 @@ function normalizeDeviceCode(code: unknown, kind: "connect" | "budget"): SpendTe
   };
 }
 
+function rewriteUnsponsoredTxFeeToken<T>(tx: T, preferredFeeToken: Address): T {
+  if (typeof tx !== "object" || tx === null) return tx;
+  const rec = tx as Record<string, unknown>;
+  if (rec.feePayer || rec.feePayerSignature) return tx;
+  if (
+    typeof rec.feeToken !== "string" ||
+    rec.feeToken.toLowerCase() === preferredFeeToken.toLowerCase()
+  ) {
+    return tx;
+  }
+  return { ...rec, feeToken: preferredFeeToken } as T;
+}
+
+/**
+ * Ensures unsponsored Tempo transactions (e.g. Boundless OUSD sessions advertising `feeToken: USDC.e`)
+ * pay gas in the wallet's own TIP-20 token (OUSD on mainnet), keeping OUSD-only wallets and
+ * OUSD-scoped TIP-1011 access keys working without a separate USDC.e balance.
+ */
+export function withUnsponsoredFeeToken(
+  account: Account,
+  client: Client,
+  preferredFeeToken: Address,
+): { readonly account: Account; readonly client: Client } {
+  const originalSignTransaction = account.signTransaction?.bind(account);
+  const wrappedAccount: Account = originalSignTransaction
+    ? new Proxy(account, {
+        get(target, prop, receiver) {
+          if (prop === "signTransaction") {
+            return (tx: unknown, options?: unknown) =>
+              originalSignTransaction(
+                rewriteUnsponsoredTxFeeToken(tx, preferredFeeToken) as never,
+                options as never,
+              );
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      })
+    : account;
+
+  const originalRequest = client.request.bind(client);
+  const wrappedClient: Client = new Proxy(client, {
+    get(target, prop, receiver) {
+      if (prop === "account") return wrappedAccount;
+      if (prop === "request") {
+        return (args: { readonly method?: unknown; readonly params?: unknown }, opts?: unknown) => {
+          if (
+            (args?.method === "eth_fillTransaction" || args?.method === "eth_estimateGas") &&
+            Array.isArray(args.params) &&
+            args.params.length > 0
+          ) {
+            const first = args.params[0];
+            const rewritten = rewriteUnsponsoredTxFeeToken(first, preferredFeeToken);
+            if (rewritten !== first) {
+              return originalRequest(
+                { ...args, params: [rewritten, ...args.params.slice(1)] } as never,
+                opts as never,
+              );
+            }
+          }
+          return originalRequest(args as never, opts as never);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  return { account: wrappedAccount, client: wrappedClient };
+}
+
 export async function connectTempoSigner(input: {
   readonly account?: Address;
   readonly key: Hex;
@@ -636,16 +705,21 @@ export async function connectTempoSigner(input: {
   readonly chain: typeof Chain.testnet | typeof Chain.mainnet;
 }> {
   const chain = tempoChainForId(input.chainId);
+  const { address: preferredFeeToken } = tempoTokenForChain(input.chainId);
   const transport = http(input.rpcUrl, { retryCount: 0 });
+  const wrap = (account: Account, client: Client) => ({
+    ...withUnsponsoredFeeToken(account, client, preferredFeeToken),
+    chain,
+  });
   if (!input.account) {
     const eoa = privateKeyToAccount(input.key);
-    return { account: eoa, client: createClient({ account: eoa, chain, transport }), chain };
+    return wrap(eoa, createClient({ account: eoa, chain, transport }));
   }
 
   const base = TempoAccount.fromSecp256k1(input.key, { access: input.account });
   const baseClient = createClient({ account: base, chain, transport });
   if (!input.authorization) {
-    return { account: base, client: baseClient, chain };
+    return wrap(base, baseClient);
   }
 
   const probeClient = input.signal
@@ -673,7 +747,7 @@ export async function connectTempoSigner(input: {
         throw new Error("Tempo access key was revoked. Reconnect with your passkey.");
       }
       if (metadata.address.toLowerCase() === base.accessKeyAddress.toLowerCase()) {
-        return { account: base, client: baseClient, chain };
+        return wrap(base, baseClient);
       }
       if (metadata.address === zeroAddress && !lastKnownScopedKeyStatus.get(cacheKey)?.registered) {
         const auth = KeyAuthorization.deserialize(input.authorization);
@@ -682,14 +756,10 @@ export async function connectTempoSigner(input: {
             access: input.account,
             keyAuthorization: { ...auth, signature: auth.signature },
           });
-          return {
-            account: inline,
-            client: createClient({ account: inline, chain, transport }),
-            chain,
-          };
+          return wrap(inline, createClient({ account: inline, chain, transport }));
         }
       }
-      return { account: base, client: baseClient, chain };
+      return wrap(base, baseClient);
     } catch (error) {
       if (input.signal?.aborted) {
         throw new DOMException("Request cancelled.", "AbortError");
@@ -698,7 +768,7 @@ export async function connectTempoSigner(input: {
     }
   }
   if (lastKnownScopedKeyStatus.get(cacheKey)?.registered) {
-    return { account: base, client: baseClient, chain };
+    return wrap(base, baseClient);
   }
   throw new Error(TEMPO_RPC_UNAVAILABLE_MESSAGE);
 }

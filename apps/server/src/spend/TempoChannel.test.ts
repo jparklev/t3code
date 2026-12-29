@@ -594,6 +594,7 @@ async function startSimulatedTempoGateway(opts?: {
 
 function makeTempoWalletLayer(opts: {
   readonly gatewayUrl?: string;
+  readonly chainId?: number;
   readonly rpcUrl?: string;
   readonly openRouterKey?: string;
   readonly scopedKeyConfig?: {
@@ -609,7 +610,7 @@ function makeTempoWalletLayer(opts: {
     ? {
         url: opts.gatewayUrl,
         payerKey: opts.scopedKeyConfig?.payerKey ?? PAYER_PK,
-        chainId: CHAIN_ID,
+        chainId: opts.chainId ?? CHAIN_ID,
         ...(opts.rpcUrl ? { rpcUrl: opts.rpcUrl } : {}),
         ...(opts.scopedKeyConfig
           ? {
@@ -906,6 +907,7 @@ function makeDropFirstAuthorizedOpenFetch(
 
 function makeTempoTestLayer(opts: {
   readonly gatewayUrl?: string;
+  readonly chainId?: number;
   readonly rpcUrl?: string;
   readonly openRouterKey?: string;
   readonly baseFetch?: typeof fetch;
@@ -8670,6 +8672,130 @@ describe("TempoChannel (loopback mppx + simulated chain)", () => {
             "https://openrouter.mpp.tempo.xyz/v1/models",
             "https://openrouter.ai/api/v1/models",
           ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.live(
+    "routes Boundless mainnet streams with x-mpp-metered-stream, omits OpenRouter max_price, and resolves Boundless catalog models in runModelCall",
+    () =>
+      Effect.gen(function* () {
+        const seenRequests: Array<{
+          url: string;
+          meteredHeader: string | null;
+          body: Record<string, unknown> | null;
+        }> = [];
+        const fakeFetch: typeof fetch = async (input, init) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url === "https://inference.boundless.network/api/catalog") {
+            return new Response(
+              JSON.stringify({
+                currency: "USD",
+                unit: "per_million_tokens",
+                data: [
+                  {
+                    id: "deepseek/deepseek-v4.1-flash-1214",
+                    name: "DeepSeek V4.1 Flash 1214",
+                    contextTokens: 1_048_576,
+                    inputPerMillionTokens: 0.098,
+                    outputPerMillionTokens: 0.29,
+                    cachedInputPerMillionTokens: 0.002,
+                    serving: true,
+                    supports: ["text", "reasoning", "tool-use"],
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url === "https://openrouter.ai/api/v1/models") {
+            return new Response("{}", { status: 404 });
+          }
+          const headers = new Headers(
+            init?.headers ?? (input instanceof Request ? input.headers : undefined),
+          );
+          const rawBody =
+            typeof init?.body === "string"
+              ? init.body
+              : input instanceof Request
+                ? await input.clone().text()
+                : null;
+          seenRequests.push({
+            url,
+            meteredHeader: headers.get("x-mpp-metered-stream"),
+            body: rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null,
+          });
+          // Free 200 response verifies probe URL, headers, and payload cleanly without chain spend.
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 4, completion_tokens: 1 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        };
+
+        const layer = makeTempoTestLayer({
+          gatewayUrl: "https://openrouter.mpp.tempo.xyz",
+          chainId: Chain.mainnet.id,
+          baseFetch: fakeFetch,
+          monthlySpendAllowanceUsd: 20,
+        });
+        yield* Effect.gen(function* () {
+          const channel = yield* TempoChannel.TempoChannel;
+          const catalog = yield* channel.listBoundlessModels();
+          expect(catalog.map((m) => m.id)).toEqual(["deepseek/deepseek-v4.1-flash-1214"]);
+
+          // Direct streaming call with backend: "boundless" routes to Boundless MPP with x-mpp-metered-stream: 1.
+          const streamRes = yield* channel.executeChatCompletion({
+            threadId: ThreadId.make("thread-boundless-1"),
+            rootThreadId: ThreadId.make("thread-boundless-1"),
+            backend: "boundless",
+            rawBody: JSON.stringify({
+              model: "deepseek/deepseek-v4.1-flash-1214",
+              stream: true,
+              messages: [{ role: "user", content: "hi" }],
+            }),
+          });
+          expect(streamRes.status).toBe(200);
+
+          // runModelCall auto-routes catalog-matched Boundless models without needing an explicit prefix.
+          const toolRes = yield* channel.runModelCall({
+            threadId: ThreadId.make("thread-boundless-1"),
+            rootThreadId: ThreadId.make("thread-boundless-1"),
+            model: "deepseek/deepseek-v4.1-flash-1214",
+            prompt: "ping",
+            reason: "test boundless routing",
+          });
+          expect(toolRes.text).toBe("ok");
+
+          expect(seenRequests).toHaveLength(2);
+          expect(seenRequests[0]?.url).toBe(
+            "https://api.inference.boundless.network/mpp/v1/chat/completions",
+          );
+          expect(seenRequests[0]?.meteredHeader).toBe("1");
+          expect(seenRequests[0]?.body?.provider).toBeUndefined();
+
+          expect(seenRequests[1]?.url).toBe(
+            "https://api.inference.boundless.network/mpp/v1/chat/completions",
+          );
+          expect(seenRequests[1]?.meteredHeader).toBe("1");
+          expect(seenRequests[1]?.body?.model).toBe("deepseek/deepseek-v4.1-flash-1214");
+
+          // Non-streaming Boundless request omits x-mpp-metered-stream.
+          const nonStreamRes = yield* channel.executeChatCompletion({
+            threadId: ThreadId.make("thread-boundless-1"),
+            rootThreadId: ThreadId.make("thread-boundless-1"),
+            backend: "boundless",
+            rawBody: JSON.stringify({
+              model: "deepseek/deepseek-v4.1-flash-1214",
+              stream: false,
+              messages: [{ role: "user", content: "hi" }],
+            }),
+          });
+          expect(nonStreamRes.status).toBe(200);
+          expect(seenRequests[2]?.meteredHeader).toBeNull();
         }).pipe(Effect.provide(layer));
       }),
   );

@@ -555,6 +555,9 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                 ? {}
                 : {
                     T3_PI_OPENROUTER_URL: walletEndpoint.baseUrl,
+                    ...(walletEndpoint.boundlessBaseUrl
+                      ? { T3_PI_BOUNDLESS_URL: walletEndpoint.boundlessBaseUrl }
+                      : {}),
                     OPENROUTER_API_KEY: walletEndpoint.token,
                   }),
             },

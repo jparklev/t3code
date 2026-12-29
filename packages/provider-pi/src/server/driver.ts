@@ -215,14 +215,23 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
 
     const checkProvider = fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
       Effect.ignore,
-      Effect.andThen(probeEnvForCurrentFunding),
-      Effect.flatMap((currentProbeEnv) =>
+      Effect.andThen(
+        Effect.all({
+          currentProbeEnv: probeEnvForCurrentFunding,
+          boundlessModels:
+            host.listBoundlessModels !== undefined
+              ? host.listBoundlessModels().pipe(Effect.orElseSucceed(() => []))
+              : Effect.succeed([]),
+        }),
+      ),
+      Effect.flatMap(({ currentProbeEnv, boundlessModels }) =>
         checkPiProviderStatus(
           effectiveConfig,
           currentProbeEnv,
           probeCwd,
           host.compatibility,
           host.bundledPiCommand,
+          boundlessModels,
         ),
       ),
       Effect.map(stampIdentity),

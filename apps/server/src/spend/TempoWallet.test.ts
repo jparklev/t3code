@@ -24,6 +24,7 @@ import {
   readScopedKeyStatus,
   recordScopedKeyDeposit,
   verifyBudgetAuthorizationSession,
+  withUnsponsoredFeeToken,
 } from "./TempoWallet.ts";
 
 const OWNER_PK = "0xac0974bec39a17e36ba6a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80" as Hex;
@@ -926,5 +927,54 @@ describe("TempoWallet.verifyBudgetAuthorizationSession", () => {
       { ...config, payerKey: coldPk },
     );
     expect(coldFail).toEqual({ ok: false, reason: TEMPO_RPC_UNAVAILABLE_MESSAGE });
+  });
+
+  it("rewrites unsponsored feeToken to OUSD while leaving sponsored transactions untouched", async () => {
+    const ousdAddr = ousd(Chain.mainnet.id).address;
+    const usdceAddr = "0x20c000000000000000000000b9537d11c60e8b50" as Address;
+    const signed: Array<Record<string, unknown>> = [];
+    const requested: Array<{ method: string; feeToken?: unknown; feePayer?: unknown }> = [];
+    const rawAccount = {
+      address: OWNER.address,
+      signTransaction: async (tx: Record<string, unknown>) => {
+        signed.push(tx);
+        return "0xdeadbeef" as Hex;
+      },
+    };
+    const rawClient = {
+      account: rawAccount,
+      request: async (args: { method: string; params?: Array<Record<string, unknown>> }) => {
+        const first = args.params?.[0];
+        requested.push({
+          method: args.method,
+          feeToken: first?.feeToken,
+          feePayer: first?.feePayer,
+        });
+        return {};
+      },
+    };
+
+    const { account, client } = withUnsponsoredFeeToken(
+      rawAccount as never,
+      rawClient as never,
+      ousdAddr,
+    );
+
+    await client.request({
+      method: "eth_fillTransaction",
+      params: [{ feeToken: usdceAddr }],
+    } as never);
+    await client.request({
+      method: "eth_fillTransaction",
+      params: [{ feeToken: usdceAddr, feePayer: true }],
+    } as never);
+    await account.signTransaction!({ feeToken: usdceAddr } as never);
+    await account.signTransaction!({ feeToken: usdceAddr, feePayer: true } as never);
+
+    expect(requested).toEqual([
+      { method: "eth_fillTransaction", feeToken: ousdAddr, feePayer: undefined },
+      { method: "eth_fillTransaction", feeToken: usdceAddr, feePayer: true },
+    ]);
+    expect(signed).toEqual([{ feeToken: ousdAddr }, { feeToken: usdceAddr, feePayer: true }]);
   });
 });

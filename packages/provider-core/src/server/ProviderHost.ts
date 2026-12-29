@@ -6,6 +6,7 @@ import type {
   ProviderInstanceEnvironmentVariableName,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { ServerSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -35,6 +36,7 @@ export interface ProviderCredentials {
 
 export interface ProviderInferenceEndpoint {
   readonly baseUrl: string;
+  readonly boundlessBaseUrl?: string;
   readonly token: string;
   readonly revoke: Effect.Effect<void>;
 }
@@ -92,6 +94,8 @@ export class ProviderHost extends Context.Service<
     readonly compatibility: ProviderCompatibilityLookup;
     /** Whether the server-owned inference gateway currently has a connected wallet or API key. */
     readonly hasInferenceFunding?: () => Effect.Effect<boolean>;
+    /** Boundless MPP models available when a Tempo mainnet wallet is connected. */
+    readonly listBoundlessModels?: () => Effect.Effect<ReadonlyArray<ServerProviderModel>>;
     /** Issues a thread-scoped credential for T3's server-owned /inference/v1 wallet gateway. */
     readonly inferenceEndpoint?: (input: {
       readonly threadId: ThreadId;

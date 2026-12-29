@@ -282,6 +282,21 @@ it.layer(layerTest)("PiDriver maintenance", (it) => {
         const dynamicHost = ProviderHost.ProviderHost.of({
           ...baseHost,
           hasInferenceFunding: () => Effect.sync(() => funded),
+          listBoundlessModels: () =>
+            Effect.sync(() =>
+              funded
+                ? [
+                    {
+                      slug: "boundless/deepseek/deepseek-v4.1-flash-1214",
+                      name: "DeepSeek V4.1 Flash 1214",
+                      subProvider: "boundless",
+                      isCustom: false,
+                      pricing: { input: 0.098, output: 0.29 },
+                      capabilities: { optionDescriptors: [] },
+                    },
+                  ]
+                : [],
+            ),
           bundledPiCommand: {
             command: "/opt/t3/node",
             args: ["/opt/t3/bin.mjs", "__pi"],
@@ -305,14 +320,27 @@ it.layer(layerTest)("PiDriver maintenance", (it) => {
         assert.isTrue(
           unfundedLaunches.every((cmd) => cmd.options.env?.OPENROUTER_API_KEY === undefined),
         );
+        const unfundedSnap = yield* instance.snapshot.getSnapshot;
+        assert.isFalse(
+          unfundedSnap.models.some((m) => m.slug === "boundless/deepseek/deepseek-v4.1-flash-1214"),
+        );
 
-        // Wallet connects -> next refresh injects OPENROUTER_API_KEY probe dynamically!
+        // Wallet connects -> next refresh injects OPENROUTER_API_KEY probe and merges Boundless models!
         funded = true;
         yield* instance.snapshot.refresh;
         const fundedLaunches = launches.slice(unfundedLaunches.length);
         assert.isTrue(
           fundedLaunches.some(
             (cmd) => cmd.options.env?.OPENROUTER_API_KEY === "t3-wallet-gateway-probe",
+          ),
+        );
+        const fundedSnap = yield* instance.snapshot.getSnapshot;
+        assert.isTrue(
+          fundedSnap.models.some(
+            (m) =>
+              m.slug === "boundless/deepseek/deepseek-v4.1-flash-1214" &&
+              m.subProvider === "boundless" &&
+              m.pricing?.input === 0.098,
           ),
         );
       }).pipe(
