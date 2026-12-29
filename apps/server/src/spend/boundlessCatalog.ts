@@ -1,4 +1,5 @@
 import type { ServerProviderModel } from "@t3tools/contracts/server";
+import { createModelCapabilities } from "@t3tools/shared/model";
 
 export const DEFAULT_TEMPO_BOUNDLESS_URL = "https://api.inference.boundless.network/mpp";
 const BOUNDLESS_CATALOG_URL = "https://inference.boundless.network/api/catalog";
@@ -84,6 +85,25 @@ function parseBoundlessCatalog(raw: unknown): ReadonlyArray<BoundlessModelEntry>
   return models;
 }
 
+const BOUNDLESS_REASONING_CAPABILITIES = createModelCapabilities({
+  optionDescriptors: [
+    {
+      id: "thinking",
+      label: "Thinking",
+      type: "select",
+      options: [
+        { id: "off", label: "Off" },
+        { id: "minimal", label: "Minimal" },
+        { id: "low", label: "Low" },
+        { id: "medium", label: "Medium" },
+        { id: "high", label: "High" },
+      ],
+    },
+  ],
+});
+
+const BOUNDLESS_EMPTY_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
+
 export function toBoundlessServerModels(
   entries: ReadonlyArray<BoundlessModelEntry>,
 ): ReadonlyArray<ServerProviderModel> {
@@ -100,7 +120,7 @@ export function toBoundlessServerModels(
           },
         }
       : {}),
-    capabilities: { optionDescriptors: [] },
+    capabilities: entry.reasoning ? BOUNDLESS_REASONING_CAPABILITIES : BOUNDLESS_EMPTY_CAPABILITIES,
   }));
 }
 
