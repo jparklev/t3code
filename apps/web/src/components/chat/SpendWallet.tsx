@@ -157,7 +157,7 @@ export function SpendWalletView({
       ? gt`Boost only`
       : approvalMode === "ask"
         ? gt`Ask first`
-        : gt`Included first`;
+        : gt`Default tools first`;
 
   const modeDescription = m(
     approvalMode === "boost_only"
@@ -174,7 +174,7 @@ export function SpendWalletView({
       : boostArmed && boostEligible
         ? gt`Boost`
         : includedOnly
-          ? gt`Included only`
+          ? gt`Default only`
           : null;
 
   const isWarningState = Boolean(
@@ -455,7 +455,7 @@ export function SpendWalletView({
                               ? gt`Boost only`
                               : mode === "ask"
                                 ? gt`Ask first`
-                                : gt`Included first`}
+                                : gt`Default tools first`}
                           </span>
                           {approvalMode === mode ? (
                             <CheckIcon aria-hidden className="size-3.5 text-foreground" />
@@ -477,10 +477,10 @@ export function SpendWalletView({
               </span>
               <label className="flex items-center justify-between gap-2 text-xs text-foreground">
                 <span>
-                  <T>Included tools only</T>
+                  <T>Default tools only</T>
                 </span>
                 <Switch
-                  aria-label={gt`Included tools only`}
+                  aria-label={gt`Default tools only`}
                   checked={includedOnly}
                   disabled={togglingId === threadId}
                   onCheckedChange={(checked) => void handleToggleIncludedOnly(threadId, checked)}
@@ -664,7 +664,7 @@ export function SpendWalletView({
                         void handleToggleIncludedOnly(budget.rootThreadId, !budget.includedOnly)
                       }
                     >
-                      {budget.includedOnly ? <T>Allow paid</T> : <T>Included only</T>}
+                      {budget.includedOnly ? <T>Allow paid</T> : <T>Default only</T>}
                     </Button>
                   ) : null}
                 </div>

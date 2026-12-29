@@ -510,7 +510,7 @@ export const turnSpendCopy = {
   estimatedShortLabel: msg("Est."),
   modeAskDesc: msg("Ask once per thread each month."),
   modeBoostOnlyDesc: msg("Paid tools run only when you press Boost."),
-  modeIncludedFirstDesc: msg("Prefer included tools; pay when needed or Boosted."),
+  modeIncludedFirstDesc: msg("Prefer default tools; pay when needed or Boosted."),
   pricingPerMillion: msg("USD per million tokens (input / output)"),
   receiptsLabel: msg("Payment receipts"),
   retryWithBoost: msg("Retry with Boost"),

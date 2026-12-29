@@ -623,7 +623,7 @@ const make = Effect.gen(function* () {
     if (includedOnly) {
       return {
         decision: "deny" as const,
-        reason: `Paid tools are off for this thread. Continue with built-in included tools.${ANTI_BYPASS_SUFFIX}`,
+        reason: `Paid tools are off for this thread. Continue with default tools.${ANTI_BYPASS_SUFFIX}`,
         cfg,
         month,
         unusualAllowed,
@@ -634,7 +634,7 @@ const make = Effect.gen(function* () {
       return {
         decision: "deny" as const,
         boostBlocked: true as const,
-        reason: `Paid tools require Boost for this message (Boost-only mode). Answer with built-in included tools and offer to Boost if helpful.${ANTI_BYPASS_SUFFIX}`,
+        reason: `Paid tools require Boost for this message (Boost-only mode). Answer with default tools and offer to Boost if helpful.${ANTI_BYPASS_SUFFIX}`,
         cfg,
         month,
         unusualAllowed,
@@ -711,7 +711,7 @@ const make = Effect.gen(function* () {
           if (isToolCall) {
             return {
               kind: "denied" as const,
-              reason: `Monthly paid allowance ($${cfg.monthlyAllowanceUsd}) reached. Continue with built-in included tools and let the user know.${ANTI_BYPASS_SUFFIX}`,
+              reason: `Monthly paid allowance ($${cfg.monthlyAllowanceUsd}) reached. Continue with default tools and let the user know.${ANTI_BYPASS_SUFFIX}`,
             };
           }
           return {
@@ -1271,7 +1271,7 @@ const make = Effect.gen(function* () {
         yield* channelStore.set(`${INCLUDED_ONLY_PREFIX}${rootThreadId}`, "1");
         yield* wakeWaiters(rootThreadId, {
           kind: "denied",
-          reason: `Paid tools are off for this thread. Continue with built-in included tools.${ANTI_BYPASS_SUFFIX}`,
+          reason: `Paid tools are off for this thread. Continue with default tools.${ANTI_BYPASS_SUFFIX}`,
         });
         yield* runPauseRevokeHandlers(rootThreadId);
       } else {

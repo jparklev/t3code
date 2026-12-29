@@ -281,7 +281,11 @@ function WalletSheet(props: {
   const isDisconnected = !data.tempoWalletConnected && !pendingConnect;
 
   const modeLabel = (mode: SpendApprovalMode) =>
-    mode === "boost_only" ? gt`Boost only` : mode === "ask" ? gt`Ask first` : gt`Included first`;
+    mode === "boost_only"
+      ? gt`Boost only`
+      : mode === "ask"
+        ? gt`Ask first`
+        : gt`Default tools first`;
   const modeDescription = m(
     data.approvalMode === "boost_only"
       ? turnSpendCopy.modeBoostOnlyDesc
@@ -433,7 +437,7 @@ function WalletSheet(props: {
         {threadId && threadKey && canOperateThread ? (
           <ListSection title={gt`This thread`}>
             <ListActionRow
-              label={gt`Included tools only`}
+              label={gt`Default tools only`}
               detail={includedOnly ? gt`On` : gt`Off`}
               onPress={() => {
                 if (!includedOnly && boostArmed) disarmMobileBoost(threadKey);
@@ -525,7 +529,7 @@ function WalletSheet(props: {
             {visibleBudgets.map((entry) => {
               const title = entry.title ?? gt`Untitled thread`;
               const detail = entry.includedOnly
-                ? `${formatShortUsd(entry.spentUsd, locale)} · ${gt`Included only`}`
+                ? `${formatShortUsd(entry.spentUsd, locale)} · ${gt`Default only`}`
                 : formatShortUsd(entry.spentUsd, locale);
               return (
                 <View
@@ -540,7 +544,7 @@ function WalletSheet(props: {
                   </View>
                   {canOperateThread ? (
                     <Button
-                      label={entry.includedOnly ? gt`Allow paid` : gt`Included only`}
+                      label={entry.includedOnly ? gt`Allow paid` : gt`Default only`}
                       tone="text"
                       onPress={() =>
                         void setIncludedOnly({
@@ -715,7 +719,7 @@ export function ThreadSpendBar(props: {
             : boostArmed && boostEligible
               ? gt`Boost on for next message`
               : includedOnly
-                ? gt`Included tools only`
+                ? gt`Default tools only`
                 : gt`Wallet`;
 
   return (

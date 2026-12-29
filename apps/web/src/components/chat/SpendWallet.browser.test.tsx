@@ -115,7 +115,7 @@ it("shows monthly allowance, pending hold, mode description, Included only switc
   await expect.element(screen.getByText("$1.42 used of $20")).toBeVisible();
   await expect.element(screen.getByText("$0.25 pending")).toBeVisible();
   await expect
-    .element(screen.getByText("Prefer included tools; pay when needed or Boosted."))
+    .element(screen.getByText("Prefer default tools; pay when needed or Boosted."))
     .toBeVisible();
   await expect.element(screen.getByText("Tempo")).toBeVisible();
   await expect.element(screen.getByText("2.50 OUSD")).toBeVisible();
@@ -128,7 +128,7 @@ it("shows monthly allowance, pending hold, mode description, Included only switc
     .element(screen.getByText("Parallel literature sweep requested by user"))
     .toBeVisible();
 
-  const includedSwitch = screen.getByRole("switch", { name: "Included tools only" });
+  const includedSwitch = screen.getByRole("switch", { name: "Default tools only" });
   await expect.element(includedSwitch).not.toBeChecked();
   await userEvent.click(includedSwitch);
   expect(setThreadIncludedOnly).toHaveBeenCalledWith(ThreadId.make("thread-child"), true);

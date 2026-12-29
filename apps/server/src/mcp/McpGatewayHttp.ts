@@ -520,7 +520,7 @@ const makeHandler = Effect.gen(function* () {
     const spendRevokedToolError = () =>
       toolError(
         mercatorRpcId,
-        "Spending was paused or switched to included tools only. Continue with built-in included tools.",
+        "Spending was paused or switched to default tools only. Continue with default tools.",
       );
 
     const routeEndedResponse = Effect.gen(function* () {

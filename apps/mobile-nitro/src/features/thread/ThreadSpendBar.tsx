@@ -210,7 +210,7 @@ function approvalModeLabel(mode: SpendApprovalMode, m: MessageResolver): string 
     case "ask":
       return m(msg("Ask first"));
     case "included_first":
-      return m(msg("Included first"));
+      return m(msg("Default tools first"));
   }
 }
 
@@ -455,7 +455,7 @@ function WalletSheetContent(props: { readonly target: WalletSheetTarget }) {
             layout={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}
           >
             <Text fontSize={14} color={theme.foreground}>
-              {m(msg("Included tools only"))}
+              {m(msg("Default tools only"))}
             </Text>
             <Button
               label={includedOnly ? m(msg("On")) : m(msg("Off"))}
@@ -585,13 +585,13 @@ function WalletSheetContent(props: { readonly target: WalletSheetTarget }) {
                 </Text>
                 <Text fontSize={12} color={theme.muted}>
                   {item.includedOnly
-                    ? `${formatShortUsd(item.spentUsd, locale)} · ${m(msg("Included only"))}`
+                    ? `${formatShortUsd(item.spentUsd, locale)} · ${m(msg("Default only"))}`
                     : formatShortUsd(item.spentUsd, locale)}
                 </Text>
               </View>
               {canOperateThread ? (
                 <Button
-                  label={item.includedOnly ? m(msg("Allow paid")) : m(msg("Included only"))}
+                  label={item.includedOnly ? m(msg("Allow paid")) : m(msg("Default only"))}
                   tone="text"
                   compact
                   onPress={() =>
@@ -832,7 +832,7 @@ export function ThreadSpendBar(props: {
             : boostArmed && boostEligible
               ? m(msg("Boost on for next message"))
               : includedOnly
-                ? m(msg("Included tools only"))
+                ? m(msg("Default tools only"))
                 : m(msg("Wallet"));
 
   return (

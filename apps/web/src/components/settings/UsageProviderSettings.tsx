@@ -124,7 +124,7 @@ export function UsageProviderSettings({
         />
         <SettingsRow
           title={gt`Paid tools mode`}
-          description={gt`Included first lets agents pay only when named, required, or Boosted.`}
+          description={gt`Default tools first lets agents pay only when named, required, or Boosted.`}
           control={
             <Menu>
               <MenuTrigger disabled={readOnly} render={<Button size="xs" variant="outline" />}>
@@ -132,12 +132,12 @@ export function UsageProviderSettings({
                   ? gt`Boost only`
                   : spendApprovalMode === "ask"
                     ? gt`Ask first`
-                    : gt`Included first`}
+                    : gt`Default tools first`}
               </MenuTrigger>
               <MenuPopup align="end">
                 {(
                   [
-                    { mode: "included_first", label: gt`Included first` },
+                    { mode: "included_first", label: gt`Default tools first` },
                     { mode: "boost_only", label: gt`Boost only` },
                     { mode: "ask", label: gt`Ask first` },
                   ] as const

@@ -217,10 +217,10 @@ const make = Effect.gen(function* () {
         break;
       case "unusual_thread":
         heading = `High thread spend · ${formatUsdShort(threadSpentUsd)} of ${formatUsdShort(allowanceUsd)}/mo`;
-        prompt = `${shortfall.label}${reasonLine}\n\nThis thread is passing a quarter of your monthly allowance. Let it keep using paid tools, or switch it to included tools only.`;
+        prompt = `${shortfall.label}${reasonLine}\n\nThis thread is passing a quarter of your monthly allowance. Let it keep using paid tools, or switch it to default tools only.`;
         options = [
           { decision: "accept", label: "Allow this thread" },
-          { decision: "decline", label: "Included tools only" },
+          { decision: "decline", label: "Default tools only" },
         ];
         break;
       case "ask_thread":
@@ -228,7 +228,7 @@ const make = Effect.gen(function* () {
         prompt = `${shortfall.label}${reasonLine}\n\nCovered by your ${formatUsdShort(allowanceUsd)} monthly allowance.`;
         options = [
           { decision: "accept", label: "Allow this thread" },
-          { decision: "decline", label: "Included tools only" },
+          { decision: "decline", label: "Default tools only" },
         ];
         break;
     }
