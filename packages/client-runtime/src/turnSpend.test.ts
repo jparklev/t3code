@@ -4,6 +4,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { createBoostArms } from "./boostArms.ts";
 import {
+  boostSuggestionDismissedAtom,
+  visibleBoostSuggestion,
   canUseBoost,
   formatBalanceAmount,
   formatChargeAmountLabel,
@@ -553,6 +555,35 @@ describe("summarizeUnifiedTurnSpend", () => {
       }),
     ).toBe("prominent");
     const { boostBlockedRunId: _omitBoostBlocked, ...unblockedSnapshot } = baseSnapshot;
+    const offer = {
+      runId: "run-2",
+      capabilityId: "mercator",
+      label: "Search Mercator",
+      prompt: "Search Mercator for an API.",
+    };
+    const snapshot = { ...unblockedSnapshot, boostSuggestion: offer };
+    const completed = { id: "run-2", ordinal: 2, status: "completed" };
+    expect(visibleBoostSuggestion(snapshot, [completed], true)).toBe(offer);
+    expect(visibleBoostSuggestion(snapshot, [completed], false)).toBeUndefined();
+    expect(
+      visibleBoostSuggestion({ ...baseSnapshot, boostSuggestion: offer }, [completed], true),
+    ).toBeUndefined();
+    for (const status of ["running", "cancelled", "failed", "interrupted", "rolled_back"]) {
+      expect(visibleBoostSuggestion(snapshot, [{ ...completed, status }], true)).toBeUndefined();
+    }
+    expect(visibleBoostSuggestion(snapshot, [{ ...completed, boost: true }], true)).toBeUndefined();
+    expect(
+      visibleBoostSuggestion(
+        snapshot,
+        [completed, { id: "new", ordinal: 3, status: "completed" }],
+        true,
+      ),
+    ).toBeUndefined();
+    const registry = AtomRegistry.make();
+    registry.set(boostSuggestionDismissedAtom("env", "run-2"), true);
+    expect(registry.get(boostSuggestionDismissedAtom("env", "run-2"))).toBe(true);
+    expect(registry.get(boostSuggestionDismissedAtom("other", "run-2"))).toBe(false);
+    expect(registry.get(boostSuggestionDismissedAtom("env", "new"))).toBe(false);
     expect(
       resolveRetryWithBoostState({
         snapshot: unblockedSnapshot,

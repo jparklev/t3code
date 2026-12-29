@@ -1,25 +1,24 @@
 import {
-  formatShortUsd,
-  resolveRetryWithBoostState,
-  summarizeThreadRetryContext,
+  boostSuggestionDismissedAtom,
+  boostSuggestionLabel,
+  visibleBoostSuggestion,
+  turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { SpendSnapshot } from "@t3tools/contracts/spend";
-import { useGT } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import { XIcon, ZapIcon } from "lucide-react";
-import { useState } from "react";
+import { useAtom } from "@effect/atom-react";
 
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { useThreadSpendSnapshot } from "../../lib/spendState";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 
-const dismissed = new Set<string>();
-
 interface PillProps {
   readonly enabled: boolean;
   readonly environmentId: EnvironmentId;
-  readonly runs: Parameters<typeof summarizeThreadRetryContext>[0];
+  readonly runs: Parameters<typeof visibleBoostSuggestion>[1];
   readonly onSend: (prompt: string, options: { boost: true }) => Promise<void>;
 }
 
@@ -38,29 +37,16 @@ export function BoostAdvisorPillView({
   onSend,
   snapshot,
 }: PillProps & { readonly snapshot: SpendSnapshot | null }) {
-  const suggestion = snapshot?.boostSuggestion;
   const gt = useGT();
+  const m = useMessages();
   const locale = useFormattingLocale();
-  const [hidden, setHidden] = useState<string | null>(null);
-  if (!enabled || !suggestion) return null;
-  const { runId, prompt, label, estimatedUsd } = suggestion;
-  const key = `${environmentId}\0${runId}`;
-  if (
-    hidden === key ||
-    dismissed.has(key) ||
-    resolveRetryWithBoostState({
-      snapshot,
-      runId,
-      canOperate: enabled,
-      ...summarizeThreadRetryContext(runs, runId),
-    }) !== "subtle"
-  )
-    return null;
-
-  const dismiss = () => {
-    dismissed.add(key);
-    setHidden(key);
-  };
+  const suggestion = visibleBoostSuggestion(snapshot, runs, enabled);
+  const [dismissed, dismiss] = useAtom(
+    boostSuggestionDismissedAtom(environmentId, suggestion?.runId),
+  );
+  if (!suggestion || dismissed) return null;
+  const { prompt } = suggestion;
+  const label = boostSuggestionLabel(suggestion, locale);
   return (
     <div className="mb-1.5 flex w-fit max-w-full items-center rounded-full border bg-card text-muted-foreground">
       <Button
@@ -69,14 +55,14 @@ export function BoostAdvisorPillView({
         size="xs-pill"
         className="min-w-0 shrink"
         title={prompt}
+        aria-label={m(turnSpendCopy.boostAction) + " · " + label}
         onClick={() => {
-          dismiss();
+          dismiss(true);
           void onSend(prompt, { boost: true }).catch((error: unknown) => {
-            dismissed.delete(key);
-            setHidden(null);
+            dismiss(false);
             toastManager.add({
               type: "error",
-              title: gt`Could not retry with Boost`,
+              title: m(turnSpendCopy.boostSuggestionFailure),
               description: error instanceof Error ? error.message : gt`Please try again.`,
             });
           });
@@ -84,14 +70,13 @@ export function BoostAdvisorPillView({
       >
         <ZapIcon aria-hidden className="size-3.5" />
         <span className="truncate">{label}</span>
-        {estimatedUsd !== undefined && <span>(~{formatShortUsd(estimatedUsd, locale)})</span>}
       </Button>
       <Button
         type="button"
         variant="ghost-muted"
         size="icon-xs-pill"
-        aria-label={gt`Dismiss Boost suggestion`}
-        onClick={dismiss}
+        aria-label={m(turnSpendCopy.dismissBoostSuggestion)}
+        onClick={() => dismiss(true)}
       >
         <XIcon aria-hidden className="size-3.5" />
       </Button>

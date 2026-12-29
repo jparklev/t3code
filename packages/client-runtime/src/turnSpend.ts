@@ -12,6 +12,7 @@ import type {
   SpendWalletBalance,
 } from "@t3tools/contracts/spend";
 import { formatCostUsd } from "@t3tools/shared/usageFormat";
+import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
 
 const TEMPO_KEY_EXPIRY_WARN_MS = 5 * 24 * 60 * 60 * 1000;
@@ -144,6 +145,42 @@ export function resolveRetryWithBoostState(input: {
     return "hidden";
   }
   return input.snapshot?.boostBlockedRunId === input.runId ? "prominent" : "subtle";
+}
+
+const dismissal = Atom.family((_key: string) => Atom.make(false).pipe(Atom.keepAlive));
+
+export function boostSuggestionDismissedAtom(environmentId: string, runId: string | undefined) {
+  return dismissal(environmentId + "\0" + (runId ?? ""));
+}
+
+export function visibleBoostSuggestion(
+  snapshot: SpendSnapshot | null | undefined,
+  runs: Parameters<typeof summarizeThreadRetryContext>[0],
+  enabled: boolean,
+) {
+  const suggestion = snapshot?.boostSuggestion;
+  if (!enabled || !suggestion) return;
+  const { runId } = suggestion;
+  if (!runs.some((run) => run.id === runId && run.status === "completed")) return;
+  if (
+    resolveRetryWithBoostState({
+      snapshot,
+      runId,
+      canOperate: enabled,
+      ...summarizeThreadRetryContext(runs, runId),
+    }) === "subtle"
+  )
+    return suggestion;
+}
+
+export function boostSuggestionLabel(
+  suggestion: NonNullable<SpendSnapshot["boostSuggestion"]>,
+  locale?: string,
+) {
+  const { label, estimatedUsd } = suggestion;
+  return estimatedUsd === undefined
+    ? label
+    : label + " (~" + formatShortUsd(estimatedUsd, locale) + ")";
 }
 
 /** Shared visibility predicate for mobile/Nitro thread spend bars (never hides connection errors). */
@@ -513,6 +550,10 @@ export const turnSpendCopy = {
   modeIncludedFirstDesc: msg("Prefer default tools; pay when needed or Boosted."),
   pricingPerMillion: msg("USD per million tokens (input / output)"),
   receiptsLabel: msg("Payment receipts"),
+  boostSuggestions: msg("Boost suggestions"),
+  dismissBoostSuggestion: msg("Dismiss Boost suggestion"),
+  boostSuggestionFailure: msg("Could not send Boost suggestion"),
+  boostAction: msg("Send with Boost"),
   retryWithBoost: msg("Retry with Boost"),
   settlingLabel: msg("Settling"),
   unsettledChannelOne: msg("1 Tempo channel is still settling; retrying automatically."),

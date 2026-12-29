@@ -1,4 +1,4 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtom, useAtomValue } from "@effect/atom-react";
 import { createBoostArms } from "@t3tools/client-runtime/boost-arms";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { isAtomCommandInterrupted, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
@@ -6,6 +6,9 @@ import {
   RETRY_WITH_BOOST_PROMPT,
   SPEND_ALLOWANCE_PRESETS,
   SPEND_APPROVAL_MODES,
+  boostSuggestionDismissedAtom,
+  boostSuggestionLabel,
+  visibleBoostSuggestion,
   canUseBoost,
   formatBalanceAmount,
   formatChargeAmountLabel,
@@ -26,7 +29,10 @@ import {
 } from "@t3tools/contracts/auth";
 import { type EnvironmentId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ProjectedTurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import { DEFAULT_RUNTIME_MODE } from "@t3tools/contracts/providerPolicy";
 import type { SpendApprovalMode, SpendCharge, SpendSnapshot } from "@t3tools/contracts/spend";
 import { formatCostUsd } from "@t3tools/shared/usageFormat";
@@ -102,6 +108,118 @@ const RETRY_ICON_LAYOUT = {
 
 const RETRY_SPINNER_LAYOUT = { width: 14, height: 14 } as const;
 
+function useBoostSend(environmentId: EnvironmentId, threadId: ThreadId) {
+  const [busy, setBusy] = useState(false);
+
+  const send = (
+    threadInfo: Pick<OrchestrationV2AppThread, "runtimeMode" | "interactionMode">,
+    advice?: { prompt: string; dismiss: () => void },
+  ) => {
+    if (busy) return;
+    setBusy(true);
+    impactHaptic();
+    void runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
+      environmentId,
+      input: {
+        threadId,
+        message: {
+          messageId: MessageId.make(randomUUID()),
+          role: "user",
+          text: advice?.prompt ?? RETRY_WITH_BOOST_PROMPT,
+          attachments: [],
+        },
+        runtimeMode: threadInfo.runtimeMode,
+        interactionMode: threadInfo.interactionMode,
+        dispatchMode: "queue",
+        boost: true,
+      },
+    })
+      .then((result) => {
+        if (result._tag === "Success") advice?.dismiss();
+        if (result._tag !== "Success" && !isAtomCommandInterrupted(result)) {
+          void showAlert(
+            mNow(advice ? turnSpendCopy.boostSuggestionFailure : msg("Could not retry with Boost")),
+            mNow(msg("Please try again.")),
+          );
+        }
+      })
+      .finally(() => setBusy(false));
+  };
+
+  return { busy, send };
+}
+
+function BoostAdvisorPill({
+  environmentId,
+  threadId,
+  data,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly data: SpendSnapshot;
+}) {
+  const m = useMessages();
+  const locale = useFormattingLocale();
+  const theme = useTheme();
+  const enabled = useAtomValue(
+    serverEnvironment.settingsValueAtom(environmentId),
+    (s) => s?.boostSuggestionsEnabled,
+  );
+  const projection = useAtomValue(
+    environmentThreadDetails.quietThreadAtom({ environmentId, threadId }),
+    (s) => s?.projection,
+  );
+  const [dismissed, setDismissed] = useAtom(
+    boostSuggestionDismissedAtom(environmentId, data.boostSuggestion?.runId),
+  );
+  const { busy, send } = useBoostSend(environmentId, threadId);
+  if (!projection || dismissed) return null;
+  const suggestion = visibleBoostSuggestion(data, projection.runs, enabled === true);
+  if (!suggestion) return null;
+  const label = boostSuggestionLabel(suggestion, locale);
+  const accessibilityLabel = m(turnSpendCopy.boostAction) + " · " + label;
+  const dismiss = () => setDismissed(true);
+  const onSend = () => send(projection.thread, { prompt: suggestion.prompt, dismiss });
+  return (
+    <View
+      layout={{
+        flexDirection: "row",
+        alignSelf: "flex-start",
+        alignItems: "center",
+        marginBottom: 6,
+        maxWidth: "100%",
+      }}
+      style={{ background: theme.subtle, cornerRadius: 20 }}
+    >
+      <Pressable
+        onPress={onSend}
+        disabled={busy}
+        accessibilityTitle={accessibilityLabel}
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingLeft: 12,
+          minHeight: 38,
+          flexShrink: 1,
+        }}
+      >
+        <Icon name="bolt.circle" size={14} color={theme.iconSubtle} />
+        <Text fontSize={13} color={theme.foreground} numberOfLines={1} layout={{ flexShrink: 1 }}>
+          {label}
+        </Text>
+      </Pressable>
+      <Pressable
+        onPress={dismiss}
+        accessibilityTitle={m(turnSpendCopy.dismissBoostSuggestion)}
+        layout={{ width: 38, height: 38, alignItems: "center", justifyContent: "center" }}
+      >
+        <Icon name="xmark" size={12} color={theme.muted} />
+      </Pressable>
+    </View>
+  );
+}
+
 export const AssistantRetryWithBoostButton = memo(function AssistantRetryWithBoostButton(props: {
   readonly threadRef: ScopedThreadRef;
   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
@@ -110,7 +228,7 @@ export const AssistantRetryWithBoostButton = memo(function AssistantRetryWithBoo
   const { environmentId, threadId } = threadRef;
   const theme = useTheme();
   const m = useMessages();
-  const [busy, setBusy] = useState(false);
+  const { busy, send } = useBoostSend(environmentId, threadId);
   const supported = useSpendSupported(environmentId);
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
@@ -155,33 +273,7 @@ export const AssistantRetryWithBoostButton = memo(function AssistantRetryWithBoo
   if (state === "hidden") return null;
 
   const label = m(turnSpendCopy.retryWithBoost);
-  const handleRetry = () => {
-    if (busy) return;
-    setBusy(true);
-    impactHaptic();
-    void runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
-      environmentId,
-      input: {
-        threadId,
-        message: {
-          messageId: MessageId.make(randomUUID()),
-          role: "user",
-          text: RETRY_WITH_BOOST_PROMPT,
-          attachments: [],
-        },
-        runtimeMode: threadInfo.runtimeMode,
-        interactionMode: threadInfo.interactionMode,
-        dispatchMode: "queue",
-        boost: true,
-      },
-    })
-      .then((result) => {
-        if (result._tag !== "Success" && !isAtomCommandInterrupted(result)) {
-          void showAlert(mNow(msg("Could not retry with Boost")), mNow(msg("Please try again.")));
-        }
-      })
-      .finally(() => setBusy(false));
-  };
+  const handleRetry = () => send(threadInfo);
 
   if (state === "prominent") {
     return <Button label={label} tone="secondary" compact disabled={busy} onPress={handleRetry} />;
@@ -246,6 +338,10 @@ function WalletSheetRoot() {
 
 function WalletSheetContent(props: { readonly target: WalletSheetTarget }) {
   const { target } = props;
+  const suggestions = useAtomValue(
+    serverEnvironment.settingsValueAtom(target.environmentId),
+    (s) => s?.boostSuggestionsEnabled ?? true,
+  );
   const theme = useTheme();
   const m = useMessages();
   const locale = useFormattingLocale();
@@ -444,6 +540,24 @@ function WalletSheetContent(props: { readonly target: WalletSheetTarget }) {
                 }
               />
             ))}
+          </View>
+          <View
+            layout={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+          >
+            <Text fontSize={14} color={theme.foreground}>
+              {m(turnSpendCopy.boostSuggestions)}
+            </Text>
+            <Button
+              label={suggestions ? m(msg("On")) : m(msg("Off"))}
+              compact
+              tone={suggestions ? "primary" : "secondary"}
+              onPress={() =>
+                void runAtomCommand(appAtomRegistry, serverEnvironment.updateSettings, {
+                  environmentId,
+                  input: { patch: { boostSuggestionsEnabled: !suggestions } },
+                })
+              }
+            />
           </View>
         </View>
       ) : null}
@@ -835,7 +949,7 @@ export function ThreadSpendBar(props: {
                 ? m(msg("Default tools only"))
                 : m(msg("Wallet"));
 
-  return (
+  const bar = (
     <View
       layout={{
         flexDirection: "row",
@@ -910,5 +1024,13 @@ export function ThreadSpendBar(props: {
         </>
       )}
     </View>
+  );
+  return (
+    <>
+      {bar}
+      {data.boostSuggestion && canOperateThread ? (
+        <BoostAdvisorPill environmentId={environmentId} threadId={threadId} data={data} />
+      ) : null}
+    </>
   );
 }

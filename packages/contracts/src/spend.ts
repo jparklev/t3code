@@ -65,7 +65,6 @@ export const BoostSuggestion = Schema.Struct({
   label: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
   estimatedUsd: Schema.optionalKey(Schema.Number),
-  confidence: Schema.Number,
 });
 export type BoostSuggestion = typeof BoostSuggestion.Type;
 

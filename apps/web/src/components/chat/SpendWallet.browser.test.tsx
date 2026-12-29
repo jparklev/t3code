@@ -349,10 +349,9 @@ it("dismisses a Boost suggestion for one run and sends the next as a boosted fol
       boostSuggestion: {
         runId,
         capabilityId: "mercator",
-        label: "Find live X posts via Mercator",
+        label: "Search Mercator for a paid API",
         prompt,
         estimatedUsd: 0.007,
-        confidence: 0.95,
       },
     };
     return (
@@ -366,7 +365,7 @@ it("dismisses a Boost suggestion for one run and sends the next as a boosted fol
     );
   };
   await using screen = await render(pill("first"));
-  const action = screen.getByRole("button", { name: /Find live X posts/ });
+  const action = screen.getByRole("button", { name: /Send with Boost.*Search Mercator/ });
   await expect.element(action).toBeVisible();
   expect(action.element().textContent).toContain("$0.007");
   await userEvent.tab();

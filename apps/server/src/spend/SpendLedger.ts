@@ -207,6 +207,7 @@ export interface SpendLedgerShape {
   ) => Effect.Effect<void, SpendLedgerError>;
   readonly isThreadIncludedOnly: (rootThreadId: ThreadId) => Effect.Effect<boolean>;
   readonly activateRunBoost: (rootThreadId: ThreadId, runId: string) => Effect.Effect<boolean>;
+  readonly canSuggestBoost: (rootThreadId: ThreadId, runId: string) => Effect.Effect<boolean>;
   readonly clearRunBoost: (rootThreadId: ThreadId, runId?: string) => Effect.Effect<void>;
   readonly isRunBoosted: (
     rootThreadId: ThreadId,
@@ -307,6 +308,7 @@ const make = Effect.gen(function* () {
     (target: ThreadId | "all") => Effect.Effect<void, SpendLedgerError>
   >();
   const activeBoostRuns = new Map<ThreadId, Set<string>>();
+  const paidToolRuns = new Set<string>();
   const boostBlockedRuns = new Map<ThreadId, string>();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -805,6 +807,7 @@ const make = Effect.gen(function* () {
         return yield* new SpendDeniedError({ message: attempt.reason });
       }
       if (attempt.kind === "ok") {
+        if (input.isToolCall !== false && input.runId) paidToolRuns.add(input.runId);
         if (!attempt.alreadyCharged) yield* emitChange;
         return {
           rootThreadId: input.rootThreadId,
@@ -1302,6 +1305,7 @@ const make = Effect.gen(function* () {
         activeBoostRuns.delete(rootThreadId);
         return;
       }
+      paidToolRuns.delete(runId);
       const runs = activeBoostRuns.get(rootThreadId);
       if (!runs) return;
       runs.delete(runId);
@@ -1610,6 +1614,12 @@ const make = Effect.gen(function* () {
     setThreadIncludedOnly,
     isThreadIncludedOnly,
     activateRunBoost,
+    canSuggestBoost: Effect.fn("SpendLedger.canSuggestBoost")((root, id) =>
+      Effect.sync(
+        () =>
+          !isRunBoostedSync(root, id) && boostBlockedRuns.get(root) !== id && !paidToolRuns.has(id),
+      ),
+    ),
     clearRunBoost,
     isRunBoosted,
     canDispatchPaidCall,
@@ -1653,6 +1663,7 @@ export const layerNoop = Layer.succeed(
     setThreadIncludedOnly: Effect.fn("SpendLedger.noopSetIncludedOnly")(() => Effect.void),
     isThreadIncludedOnly: Effect.fn("SpendLedger.noopIsIncludedOnly")(() => Effect.succeed(false)),
     activateRunBoost: Effect.fn("SpendLedger.noopActivateRunBoost")(() => Effect.succeed(false)),
+    canSuggestBoost: Effect.fn("SpendLedger.noopCanSuggestBoost")(() => Effect.succeed(false)),
     clearRunBoost: Effect.fn("SpendLedger.noopClearRunBoost")(() => Effect.void),
     isRunBoosted: Effect.fn("SpendLedger.noopIsRunBoosted")(() => Effect.succeed(false)),
     canDispatchPaidCall: Effect.fn("SpendLedger.noopCanDispatchPaidCall")(() =>
