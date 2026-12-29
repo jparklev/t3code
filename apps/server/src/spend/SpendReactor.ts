@@ -489,6 +489,7 @@ const make = Effect.gen(function* () {
         const match = availableCapabilities.find((c) => c.capabilityId === decision.capabilityId);
         if (!match || offers.get(threadId) !== offer) return;
         offer.suggestion = { runId, ...match };
+        yield* Effect.logInfo("boost.shown", { capabilityId: match.capabilityId });
         yield* ledger.notifyChanged();
       }),
     );
@@ -763,16 +764,10 @@ const make = Effect.gen(function* () {
     );
 
     yield* forkScoped(
-      tempoChannel
-        .recoverOrphanedChannels()
-        .pipe(
-          Effect.andThen(
-            Effect.repeat(
-              tempoChannel.recoverOrphanedChannels().pipe(Effect.ignore),
-              Schedule.spaced("60 seconds"),
-            ),
-          ),
-        ),
+      Effect.repeat(
+        tempoChannel.recoverOrphanedChannels().pipe(Effect.ignore),
+        Schedule.spaced("60 seconds"),
+      ),
     );
 
     yield* forkScoped(

@@ -263,13 +263,21 @@ export function SpendWalletView({
               type="button"
               size={triggerLabel ? "sm" : "icon-sm"}
               variant={isWarningState ? "ghost-warning" : "ghost"}
+              className={!triggerLabel ? "relative" : undefined}
               aria-label={triggerLabel ? `${gt`Wallet`}: ${triggerLabel}` : gt`Wallet`}
             />
           )
         }
       >
         {paused || pendingConnect || lastConnectError || recoveryWarning || allowanceReached ? (
-          <span aria-hidden className="size-1.5 rounded-full bg-warning" />
+          <span
+            aria-hidden
+            className={
+              triggerLabel
+                ? "size-1.5 rounded-full bg-warning"
+                : "pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-warning"
+            }
+          />
         ) : null}
         <WalletIcon aria-hidden className="size-4" />
         {triggerLabel ? <span className="text-xs">{triggerLabel}</span> : null}

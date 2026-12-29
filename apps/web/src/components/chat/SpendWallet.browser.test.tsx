@@ -111,6 +111,14 @@ it("shows monthly allowance, pending hold, mode description, Included only switc
 
   const trigger = screen.getByRole("button", { name: /^Wallet$/i });
   await expect.element(trigger).toBeVisible();
+  const triggerEl = trigger.element();
+  const iconEl = triggerEl.querySelector("svg")!;
+  const btnRect = triggerEl.getBoundingClientRect();
+  const iconRect = iconEl.getBoundingClientRect();
+  expect(triggerEl.scrollWidth).toBeLessThanOrEqual(triggerEl.clientWidth);
+  expect(
+    Math.abs(iconRect.left + iconRect.width / 2 - (btnRect.left + btnRect.width / 2)),
+  ).toBeLessThanOrEqual(1);
   await userEvent.click(trigger);
 
   await expect.element(screen.getByText("$1.42 used of $20")).toBeVisible();

@@ -1,4 +1,4 @@
-import { Receipt } from "mppx";
+import { Challenge, Receipt } from "mppx";
 import { Mppx, tempo } from "mppx/client";
 import { Session } from "mppx/tempo";
 import type { ChannelStore } from "mppx/tempo/client";
@@ -308,6 +308,7 @@ async function tryPayerExitOnChain(input: {
   readonly client: Client;
   readonly account: Awaited<ReturnType<typeof connectTempoSigner>>["account"];
   readonly chain: typeof Chain.testnet | typeof Chain.mainnet;
+  readonly feeToken: Address;
   readonly channelId: Hex;
   readonly descriptor: unknown;
   readonly cumulativeAmount: bigint;
@@ -345,6 +346,7 @@ async function tryPayerExitOnChain(input: {
       await Actions.channel.requestCloseSync(input.client as never, {
         account: input.account as never,
         chain: input.chain,
+        feeToken: input.feeToken,
         channel: channelArg,
       });
       return { resolved: false };
@@ -365,6 +367,7 @@ async function tryPayerExitOnChain(input: {
       const submittedTxHash = await Actions.channel.withdraw(input.client as never, {
         account: input.account as never,
         chain: input.chain,
+        feeToken: input.feeToken,
         channel: channelArg,
       });
       await input.onWithdrawalAttempt?.(attemptAtMs, submittedTxHash).catch(() => undefined);
@@ -477,6 +480,11 @@ export async function closeTempoChannel(input: {
   readonly notifyChanged: () => Promise<void>;
 }): Promise<{ readonly closed: boolean; readonly txUrl?: string }> {
   const { address: tokenAddress } = tempoTokenForChain(input.chainId);
+  const channelToken = (
+    typeof (input.descriptor as { readonly token?: unknown } | undefined)?.token === "string"
+      ? (input.descriptor as { readonly token: string }).token
+      : tokenAddress
+  ).toLowerCase();
   const createdAtMs = input.createdAtMs ?? (await input.nowMs());
   const opened = input.opened !== false;
   const rpcClient: Client =
@@ -491,9 +499,32 @@ export async function closeTempoChannel(input: {
           }),
         })
       : input.client;
+  const closeFetch: typeof fetch = async (req, init) => {
+    const res = await input.fetchFn(req, init);
+    if (res.status !== 402) return res;
+    try {
+      const challenges = Challenge.fromResponseList(res);
+      if (challenges.length <= 1) return res;
+      const matched = challenges.filter(
+        (c) =>
+          String((c.request as { readonly currency?: unknown }).currency ?? "").toLowerCase() ===
+          channelToken,
+      );
+      if (matched.length === 0 || matched.length === challenges.length) return res;
+      const headers = new Headers(res.headers);
+      headers.set("www-authenticate", matched.map((c) => Challenge.serialize(c)).join(", "));
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    } catch {
+      return res;
+    }
+  };
   const closeMppx = Mppx.create({
     polyfill: false,
-    fetch: input.fetchFn,
+    fetch: closeFetch,
     methods: [
       tempo.session({
         account: input.account as never,
@@ -680,6 +711,7 @@ export async function closeTempoChannel(input: {
       client: rpcClient,
       account: input.account,
       chain: input.chain,
+      feeToken: tokenAddress,
       channelId: input.channelId,
       descriptor: input.descriptor,
       cumulativeAmount: input.cumulativeAmount,

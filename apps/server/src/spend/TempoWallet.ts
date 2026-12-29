@@ -646,7 +646,7 @@ function rewriteUnsponsoredTxFeeToken<T>(tx: T, preferredFeeToken: Address): T {
   const rec = tx as Record<string, unknown>;
   if (rec.feePayer || rec.feePayerSignature) return tx;
   if (
-    typeof rec.feeToken !== "string" ||
+    typeof rec.feeToken === "string" &&
     rec.feeToken.toLowerCase() === preferredFeeToken.toLowerCase()
   ) {
     return tx;

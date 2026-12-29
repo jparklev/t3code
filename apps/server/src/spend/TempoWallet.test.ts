@@ -967,16 +967,26 @@ describe("TempoWallet.verifyBudgetAuthorizationSession", () => {
     } as never);
     await client.request({
       method: "eth_fillTransaction",
+      params: [{}],
+    } as never);
+    await client.request({
+      method: "eth_fillTransaction",
       params: [{ feeToken: usdceAddr, feePayer: true }],
     } as never);
     await account.signTransaction!({ feeToken: usdceAddr } as never);
+    await account.signTransaction!({} as never);
     await account.signTransaction!({ feeToken: usdceAddr, feePayer: true } as never);
 
     expect(requested).toEqual([
       { method: "eth_fillTransaction", feeToken: ousdAddr, feePayer: undefined },
+      { method: "eth_fillTransaction", feeToken: ousdAddr, feePayer: undefined },
       { method: "eth_fillTransaction", feeToken: usdceAddr, feePayer: true },
     ]);
-    expect(signed).toEqual([{ feeToken: ousdAddr }, { feeToken: usdceAddr, feePayer: true }]);
+    expect(signed).toEqual([
+      { feeToken: ousdAddr },
+      { feeToken: ousdAddr },
+      { feeToken: usdceAddr, feePayer: true },
+    ]);
   });
 
   it("accepts the 4 escrow scopes plus token transfer for on-chain key registration and rejects other token scopes", async () => {

@@ -83,7 +83,6 @@ export const layerLuna = Layer.effect(
             confidence: answer.confidence,
             against: answer.against,
             show: answer.show,
-            shown: Boolean(capabilityId),
             ...(capabilityId ? { capabilityId } : {}),
           });
           return capabilityId ? { suggest: true as const, capabilityId } : nothing;
