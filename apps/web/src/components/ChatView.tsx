@@ -372,6 +372,7 @@ import {
   useThreadCheckpointSummaries,
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
+import { BoostAdvisorPill } from "./chat/BoostAdvisorPill";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import {
   buildComposerPromptHistoryEntries,
@@ -4493,6 +4494,20 @@ export default function ChatView(props: ChatViewProps) {
                         "in-data-[mobile-composer-route-transition=true]:[view-transition-name:t3-mobile-composer]",
                     )}
                   >
+                    {composerMounted && isServerThread && activeThreadId !== null ? (
+                      <BoostAdvisorPill
+                        enabled={
+                          settings.boostSuggestionsEnabled &&
+                          canOperateThread &&
+                          !isWorking &&
+                          !queuedRunEdit.isSaving
+                        }
+                        environmentId={environmentId}
+                        threadId={activeThreadId}
+                        runs={serverProjection?.runs ?? EMPTY_RUNS}
+                        onSend={sendAppMessageStable}
+                      />
+                    ) : null}
                     <ChildThreadApprovals
                       threadRef={activeThreadRef}
                       onOpenThread={onOpenRelatedThreadStable}

@@ -44,6 +44,7 @@ function makeReactorTestLayer(
     readonly lifecycleQueue?: Queue.Queue<OrchestrationV2DomainEvent>;
     readonly getWalletConnected?: () => boolean;
     readonly onPiRefresh?: () => void;
+    readonly piModels?: string[];
     readonly initialProviderInstances?: Record<string, unknown>;
   },
 ) {
@@ -64,7 +65,15 @@ function makeReactorTestLayer(
             }
           : undefined,
       ),
-    getThreadRecords: () => Effect.undefined,
+    getThreadRecords: () =>
+      Effect.succeed({
+        messages: [
+          { id: "request", createdBy: "user", role: "user", text: "Run a parallel sweep" },
+          { role: "assistant", text: "I couldn't run those models." },
+        ],
+        subagents: [],
+        turnItems: [],
+      }),
     getRunningTurnContext: (id: ThreadId) => {
       const runId = options?.activeRunByThread?.get(id);
       return Effect.succeed({
@@ -127,7 +136,21 @@ function makeReactorTestLayer(
   );
 
   const registryLayer = Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
-    getInstance: () => Effect.undefined,
+    getInstance: () =>
+      Effect.succeed(
+        options?.piModels
+          ? ({
+              snapshot: {
+                getSnapshot: Effect.sync(() => ({
+                  enabled: true,
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  models: options.piModels?.map((slug) => ({ slug })),
+                })),
+              },
+            } as never)
+          : undefined,
+      ),
     listInstances: Effect.succeed(
       options?.onPiRefresh
         ? [
@@ -163,6 +186,37 @@ function makeReactorTestLayer(
 }
 
 describe("SpendReactor", () => {
+  it.effect(
+    "publishes advice for the completed run and withdraws it when the model disappears",
+    () => {
+      const threadId = ThreadId.make("thread:advisor");
+      const piModels = ["openrouter/deepseek/deepseek-chat-v3.1"];
+      const { layer } = makeReactorTestLayer(
+        [{ id: threadId, parentThreadId: null, relationshipToParent: "root" }],
+        { piModels, getWalletConnected: () => true },
+      );
+      return Effect.gen(function* () {
+        const reactor = yield* SpendReactor.SpendReactor;
+        const ledger = yield* SpendLedger.SpendLedger;
+        const changed = yield* Effect.forkChild(Stream.runHead(ledger.changes));
+        yield* Effect.yieldNow;
+        yield* reactor.handleEvent({
+          type: "run.updated",
+          threadId,
+          payload: { threadId, id: "run:advisor", userMessageId: "request", status: "completed" },
+        } as never);
+        yield* Fiber.join(changed);
+        const read = reactor.snapshot({ activeThreadId: threadId });
+        expect((yield* read).boostSuggestion).toMatchObject({
+          runId: "run:advisor",
+          capabilityId: piModels[0],
+        });
+        expect((yield* reactor.snapshot()).boostSuggestion).toBeUndefined();
+        piModels.pop();
+        expect((yield* read).boostSuggestion).toBeUndefined();
+      }).pipe(Effect.provide(layer));
+    },
+  );
   it.effect(
     "walks subagent lineage to root, but gives forked threads an independent budget",
     () => {

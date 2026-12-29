@@ -1587,6 +1587,7 @@ export const ServerSettings = Schema.Struct({
   spendApprovalMode: SpendApprovalMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("included_first")),
   ),
+  boostSuggestionsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Global emergency switch that blocks new paid work and stops active paid runs. */
   spendingPaused: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Holds an OS sleep inhibitor while any run is active; closing a laptop lid still sleeps it. */
@@ -2415,6 +2416,7 @@ export const ServerSettingsPatch = Schema.Struct({
     ),
   ),
   spendApprovalMode: Schema.optionalKey(SpendApprovalMode),
+  boostSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
   spendingPaused: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   requireConnectDeviceApproval: Schema.optionalKey(Schema.Boolean),

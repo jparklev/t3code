@@ -30,7 +30,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 
-import { useUpdateEnvironmentSettings } from "../../hooks/useSettings";
+import { useEnvironmentSettings, useUpdateEnvironmentSettings } from "../../hooks/useSettings";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { type EnvironmentSpendState, useEnvironmentSpend } from "../../lib/spendState";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -67,6 +67,10 @@ export function SpendWallet({
   const navigate = useNavigate();
   const spend = useEnvironmentSpend(environmentId, isServerThread ? threadId : undefined);
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
+  const boostSuggestionsEnabled = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.boostSuggestionsEnabled,
+  );
   const threadKey = scopedThreadKey(scopeThreadRef(environmentId, threadId));
   const boostArmed = useBoostArmed(threadKey);
 
@@ -76,6 +80,7 @@ export function SpendWallet({
       isServerThread={isServerThread}
       spend={spend}
       boostArmed={boostArmed}
+      boostSuggestionsEnabled={boostSuggestionsEnabled}
       onDisarmBoost={() => disarmBoost(threadKey)}
       onUpdateSettings={(patch) => void updateSettings(patch)}
       onOpenThread={(targetThreadId) =>
@@ -93,6 +98,7 @@ export function SpendWalletView({
   isServerThread = true,
   spend,
   boostArmed,
+  boostSuggestionsEnabled = true,
   onDisarmBoost,
   onUpdateSettings,
   onOpenThread,
@@ -101,9 +107,11 @@ export function SpendWalletView({
   readonly isServerThread?: boolean;
   readonly spend: EnvironmentSpendState;
   readonly boostArmed: boolean;
+  readonly boostSuggestionsEnabled?: boolean;
   readonly onDisarmBoost?: () => void;
   readonly onUpdateSettings: (patch: {
     readonly spendingPaused?: boolean;
+    readonly boostSuggestionsEnabled?: boolean;
     readonly monthlySpendAllowanceUsd?: number;
     readonly spendApprovalMode?: SpendApprovalMode;
   }) => void;
@@ -467,6 +475,15 @@ export function SpendWalletView({
                 </Menu>
               </div>
               <p className="text-2xs leading-snug text-muted-foreground">{modeDescription}</p>
+              <label className="mt-1 flex items-center justify-between gap-2 text-xs text-foreground">
+                <T>Boost suggestions</T>
+                <Switch
+                  checked={boostSuggestionsEnabled}
+                  onCheckedChange={(checked) =>
+                    onUpdateSettings({ boostSuggestionsEnabled: checked })
+                  }
+                />
+              </label>
             </div>
           ) : null}
 

@@ -1,4 +1,4 @@
-import { IsoDateTime, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, IsoDateTime, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   resolveRetryWithBoostState,
@@ -9,6 +9,7 @@ import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
+import { BoostAdvisorPillView } from "./BoostAdvisorPill";
 import { SpendWalletView } from "./SpendWallet";
 import { useStableHandoffRuns } from "./useTimelineRows";
 
@@ -127,6 +128,11 @@ it("shows monthly allowance, pending hold, mode description, Included only switc
   await expect
     .element(screen.getByText("Parallel literature sweep requested by user"))
     .toBeVisible();
+
+  const suggestions = screen.getByRole("switch", { name: "Boost suggestions" });
+  await expect.element(suggestions).toBeChecked();
+  await userEvent.click(suggestions);
+  expect(onUpdateSettings).toHaveBeenCalledWith({ boostSuggestionsEnabled: false });
 
   const includedSwitch = screen.getByRole("switch", { name: "Default tools only" });
   await expect.element(includedSwitch).not.toBeChecked();
@@ -322,4 +328,59 @@ it("preserves run status through useStableHandoffRuns so Retry with Boost stays 
   await expect
     .element(screen.getByTestId("retry-state"))
     .toHaveTextContent("run-1:prominent:false");
+});
+
+it("dismisses a Boost suggestion for one run and sends the next as a boosted follow-up", async () => {
+  const onSend = vi.fn(async () => {});
+  const prompt = "Check Mercator for an API that can retrieve the requested posts.";
+  const pill = (runId: string, enabled = true, blocked = false) => {
+    const snapshot = {
+      paused: false,
+      tempoWalletConnected: true,
+      monthlyAllowanceUsd: 20,
+      monthlyUsedUsd: 0,
+      monthlyHeldUsd: 0,
+      monthResetsAt: IsoDateTime.make("2027-01-01T00:00:00.000Z"),
+      approvalMode: "boost_only" as const,
+      balances: [],
+      budgets: [],
+      charges: [],
+      ...(blocked ? { boostBlockedRunId: runId } : {}),
+      boostSuggestion: {
+        runId,
+        capabilityId: "mercator",
+        label: "Find live X posts via Mercator",
+        prompt,
+        estimatedUsd: 0.007,
+        confidence: 0.95,
+      },
+    };
+    return (
+      <BoostAdvisorPillView
+        environmentId={EnvironmentId.make("env:test")}
+        snapshot={snapshot}
+        enabled={enabled}
+        runs={[{ id: runId, ordinal: 1, status: "completed" }]}
+        onSend={onSend}
+      />
+    );
+  };
+  await using screen = await render(pill("first"));
+  const action = screen.getByRole("button", { name: /Find live X posts/ });
+  await expect.element(action).toBeVisible();
+  expect(action.element().textContent).toContain("$0.007");
+  await userEvent.tab();
+  await expect.element(action).toHaveFocus();
+  await userEvent.click(screen.getByRole("button", { name: "Dismiss Boost suggestion" }));
+  await screen.rerender(pill("first"));
+  await expect.element(action).not.toBeInTheDocument();
+  await screen.rerender(pill("next", false));
+  await expect.element(action).not.toBeInTheDocument();
+  await screen.rerender(pill("next", true, true));
+  await expect.element(action).not.toBeInTheDocument();
+  expect(onSend).not.toHaveBeenCalled();
+  await screen.rerender(pill("next"));
+  await userEvent.click(action);
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(prompt, { boost: true });
+  await expect.element(action).not.toBeInTheDocument();
 });
