@@ -38,12 +38,14 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
   const presentation = APPROVAL_PRESENTATION[approval.requestKind];
   // T3 Code's own question reads as the app asking: a plain sentence, then what it names.
   const { pushHooks } = approval;
-  const label = pushHooks ? PUSH_HOOKS_APPROVAL_LABEL : presentation.label;
+  const heading = pushHooks
+    ? m(PUSH_HOOKS_APPROVAL_LABEL)
+    : (approval.heading ?? m(presentation.label));
   const canRespond = approval.responseCapability === "live";
   return (
     <div
       role="group"
-      aria-label={m(label)}
+      aria-label={heading}
       data-v2-item-type="approval_request"
       className="my-1.5 flex min-w-0 flex-col gap-2.5 rounded-xl border border-border/60 bg-card p-3 text-xs"
     >
@@ -52,7 +54,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
           <ShieldIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
             <span className="min-w-0 text-sm font-medium text-foreground wrap-anywhere">
-              {m(label)}
+              {heading}
             </span>
             {approval.appName ? (
               <span className="min-w-0 truncate text-muted-foreground">{approval.appName}</span>

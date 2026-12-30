@@ -56,3 +56,31 @@ it("shows a failed decision and clears the error when the user retries", async (
   await screen.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
 });
+
+it("renders custom approval headings on child-thread paid tool approvals", async () => {
+  const thread = setup();
+  state.approvalsAtom = Atom.make<ReadonlyArray<ChildThreadApproval>>([
+    {
+      thread,
+      title: "Research fan-out",
+      approval: {
+        requestId: RuntimeRequestId.make("runtime-request:paid:child"),
+        requestKind: "mcp-elicitation",
+        heading: "Paid tools · up to $0.18",
+        appName: "Mercator",
+        detail: "openrouter · POST /v1/chat/completions × 10",
+        createdAt: "2026-11-01T00:00:00.000Z",
+        responseCapability: "live",
+        options: [
+          { decision: "decline", label: "Decline" },
+          { decision: "accept", label: "Approve · up to $0.18" },
+        ],
+      },
+    },
+  ]);
+  await using screen = await render(
+    <ChildThreadApprovals threadRef={thread} onOpenThread={() => {}} />,
+  );
+  await expect.element(screen.getByText("Paid tools · up to $0.18")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Approve · up to $0.18" })).toBeVisible();
+});

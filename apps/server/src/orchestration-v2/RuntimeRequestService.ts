@@ -93,6 +93,8 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
+          // T3-raised requests (such as gateway paid-tool approvals) have no provider-side handle.
+          if (request.nativeRequestRef === null) return;
           if (
             request.responseCapability.type !== "live" ||
             request.responseCapability.providerSessionId !== input.providerSessionId

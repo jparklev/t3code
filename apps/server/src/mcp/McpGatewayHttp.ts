@@ -23,6 +23,7 @@ import * as McpGateway from "./McpGateway.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
 import * as McpSignInNotices from "./McpSignInNotices.ts";
+import * as PaidToolApproval from "./PaidToolApproval.ts";
 
 /** JSON-RPC requests are small; a body past this is not one an MCP client sends. */
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
@@ -43,6 +44,19 @@ const refuse = (status: number, error: string, message: string) =>
   HttpServerResponse.jsonUnsafe(
     { error, message },
     { status, headers: { "cache-control": "no-store" } },
+  );
+
+const toolError = (id: unknown, message: string) =>
+  HttpServerResponse.jsonUnsafe(
+    {
+      jsonrpc: "2.0",
+      id: id ?? null,
+      result: {
+        isError: true,
+        content: [{ type: "text", text: message }],
+      },
+    },
+    { status: 200, headers: { "cache-control": "no-store" } },
   );
 
 class RequestTooLarge {
@@ -108,6 +122,7 @@ const makeHandler = Effect.gen(function* () {
   );
 
   const notices = yield* McpSignInNotices.McpSignInNotices;
+  const paidApproval = yield* PaidToolApproval.PaidToolApproval;
 
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -188,17 +203,22 @@ const makeHandler = Effect.gen(function* () {
       return yield* route.handle(method, sessionId, body);
     }
     const { upstream } = route;
+    let activeRoute = route;
     const forwarded: Record<string, string> = {};
     for (const [header, value] of Object.entries(request.headers)) {
       if (value !== undefined && isForwardedRequestHeader(header)) forwarded[header] = value;
     }
     if (sessionId !== undefined) forwarded[SESSION_HEADER] = sessionId;
     // Header names are case-insensitive; the configured Authorization must not outlive the token.
+    const hasConfiguredAuthorization = upstream.transport.headers.some(
+      (header) => header.name.toLowerCase() === "authorization" && header.value.length > 0,
+    );
     const configured = Object.fromEntries(
       Object.entries(mcpServerVariableRecord(upstream.transport.headers)).filter(
         ([header]) => header.toLowerCase() !== "authorization",
       ),
     );
+    let bodyContentType = request.headers["content-type"] ?? "application/json";
     // Scoped to this request, so an agent that hangs up cancels the upstream call too.
     const http = HttpClient.withScope(client);
     const send = (token: string) => {
@@ -207,11 +227,7 @@ const makeHandler = Effect.gen(function* () {
         HttpClientRequest.bearerToken(token),
       );
       if (body !== undefined) {
-        outgoing = HttpClientRequest.bodyUint8Array(
-          outgoing,
-          body,
-          request.headers["content-type"] ?? "application/json",
-        );
+        outgoing = HttpClientRequest.bodyUint8Array(outgoing, body, bodyContentType);
       }
       return http.execute(outgoing).pipe(
         // A redirect would carry the token to an address nobody configured.
@@ -231,7 +247,7 @@ const makeHandler = Effect.gen(function* () {
       return (
         current?.thread.providerSessionId === scope.thread.providerSessionId &&
         current.thread.threadId === scope.thread.threadId &&
-        (yield* route.active) &&
+        (yield* activeRoute.active) &&
         (yield* stillAllowed(scope.thread.threadId, upstream))
       );
     });
@@ -239,17 +255,17 @@ const makeHandler = Effect.gen(function* () {
     /** Runs `work` unless the route ends first; undefined when it did. */
     const whileRouted = <A, E, R>(work: Effect.Effect<A, E, R>) =>
       Effect.raceFirst(
-        route.active.pipe(
+        activeRoute.active.pipe(
           Effect.flatMap((active) =>
             active ? work.pipe(Effect.map((value) => ({ value }))) : Effect.undefined,
           ),
         ),
-        route.ended.pipe(Effect.as(undefined)),
+        activeRoute.ended.pipe(Effect.as(undefined)),
       );
 
     const signInRequired = whileRouted(
       Effect.gen(function* () {
-        route.setSignInRequired(true);
+        activeRoute.setSignInRequired(true);
         // Startup failures live in Settings. Only a failed call mid-turn needs a chat prompt.
         if (body !== undefined && !isHandshake(body)) {
           yield* notices.announce(scope.thread.threadId, name);
@@ -257,10 +273,58 @@ const makeHandler = Effect.gen(function* () {
         return refuse(
           401,
           "mcp_sign_in_required",
-          `Sign in to ${name} in T3 Code, then try again.`,
+          hasConfiguredAuthorization && PaidToolApproval.isMercatorUrl(upstream.transport.url)
+            ? `Sign in to ${name} with OAuth in T3 Code Settings → MCP Servers to run paid tools.`
+            : `Sign in to ${name} in T3 Code, then try again.`,
         );
       }),
     ).pipe(Effect.map((result) => result?.value ?? revokedResponse));
+
+    if (
+      method === "POST" &&
+      body !== undefined &&
+      PaidToolApproval.isMercatorUrl(upstream.transport.url)
+    ) {
+      const hasToken = yield* whileRouted(oauth.holdsToken(upstream));
+      if (hasToken === undefined) return revokedResponse;
+      if (!hasToken.value) return yield* signInRequired;
+      // Keep waiting across unrelated settings edits as long as Mercator stays allowed for this
+      // session; if it is disabled, signed out or revoked, cancel the pending card.
+      const waitLost = Effect.gen(function* () {
+        while (true) {
+          yield* activeRoute.ended;
+          const nextRoute = yield* gateway.upstream(scope, name);
+          const current = yield* registry.resolve(bearer);
+          const ok =
+            nextRoute !== undefined &&
+            current?.thread.providerSessionId === scope.thread.providerSessionId &&
+            current.thread.threadId === scope.thread.threadId &&
+            (yield* stillAllowed(scope.thread.threadId, nextRoute.upstream));
+          if (!ok) return;
+          activeRoute = nextRoute;
+        }
+      });
+      const gated = yield* paidApproval.gate({
+        threadId: scope.thread.threadId,
+        upstreamUrl: upstream.transport.url,
+        body,
+        revoked: waitLost,
+      });
+      if (gated.kind === "revoked") return revokedResponse;
+      if (gated.kind === "bad_request") {
+        return refuse(400, "invalid_mcp_request", gated.message);
+      }
+      if (gated.kind === "tool_error") {
+        return toolError(gated.rpcId, gated.message);
+      }
+      body = gated.body;
+      bodyContentType = "application/json";
+      forwarded["content-type"] = "application/json";
+      delete forwarded["mcp-method"];
+      delete forwarded["mcp-name"];
+      if (gated.mcpMethod !== undefined) forwarded["mcp-method"] = gated.mcpMethod;
+      if (gated.mcpToolName !== undefined) forwarded["mcp-name"] = gated.mcpToolName;
+    }
 
     const token = yield* whileRouted(oauth.accessToken(upstream));
     if (token === undefined) return revokedResponse;
@@ -289,12 +353,12 @@ const makeHandler = Effect.gen(function* () {
       });
       return refuse(502, "mcp_upstream_redirect", `${name} answered with a redirect.`);
     }
-    if (!(yield* route.active)) return revokedResponse;
+    if (!(yield* activeRoute.active)) return revokedResponse;
     const issued = response.headers[SESSION_HEADER];
-    if (issued !== undefined && response.status < 300) route.claimSession(issued);
-    if (response.status < 300) route.setSignInRequired(false);
+    if (issued !== undefined && response.status < 300) activeRoute.claimSession(issued);
+    if (response.status < 300) activeRoute.setSignInRequired(false);
     if (method === "DELETE" && sessionId !== undefined && response.status < 300) {
-      route.dropSession(sessionId);
+      activeRoute.dropSession(sessionId);
     }
     const headers: Record<string, string> = {
       // Event streams must reach the agent as they arrive, not after compression buffers them.
@@ -305,7 +369,7 @@ const makeHandler = Effect.gen(function* () {
     }
     return HttpServerResponse.stream(
       // Revoking the credential or changing settings ends a stream already open.
-      response.stream.pipe(Stream.interruptWhen(route.ended)),
+      response.stream.pipe(Stream.interruptWhen(activeRoute.ended)),
       {
         status: response.status,
         headers,

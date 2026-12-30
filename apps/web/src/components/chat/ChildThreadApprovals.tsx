@@ -50,6 +50,7 @@ function ChildApproval({
           Approval needed from <Var>{childLink}</Var>
         </T>
       </p>
+      {approval.heading ? <p className="mb-1 font-medium">{approval.heading}</p> : null}
       {approval.pushHooks ? (
         <>
           <p className="mb-1">{messages(PUSH_HOOKS_APPROVAL_QUESTION)}</p>

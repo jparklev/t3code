@@ -17,6 +17,7 @@ import * as McpClientOAuth from "./McpClientOAuth.ts";
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
 import type { McpThreadInvocationScope } from "./McpInvocationContext.ts";
 import { parseCredentialDestination } from "./mcpUpstreamDestination.ts";
+import { isMercatorUrl } from "./PaidToolApproval.ts";
 import { StdioRoutes, type StdioServer } from "./StdioMcp.ts";
 import { agentTools } from "./resolveAgentTools.ts";
 
@@ -174,19 +175,25 @@ const make = Effect.gen(function* () {
     const routed = new Set<string>();
     const servers: Array<ResolvedMcpServer> = [];
     for (const server of input.tools.servers) {
+      const mercator = server.transport.type === "http" && isMercatorUrl(server.transport.url);
       const upstream = asUpstream(server);
       if (upstream === undefined) {
-        servers.push(withoutConfiguredSecret(server));
+        // Drop Mercator URLs that fail destination validation (e.g. http:// or userinfo) instead
+        // of handing them directly to the provider outside the spend gate.
+        if (!mercator) servers.push(withoutConfiguredSecret(server));
         continue;
       }
       candidates.set(server.name, upstream);
-      if (!(yield* oauth.holdsToken(server))) {
+      // When the gateway is active, route Mercator through T3 so provider-side OAuth cannot
+      // bypass spend approval.
+      if (!mercator && !(yield* oauth.holdsToken(server))) {
         servers.push(withoutConfiguredSecret(server));
         continue;
       }
       routed.add(server.name);
       servers.push({
         name: server.name,
+        ...(mercator ? { approvalGated: true } : {}),
         transport: {
           type: "http",
           url: `${input.endpoint}/up/${server.name}`,

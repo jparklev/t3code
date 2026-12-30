@@ -2561,6 +2561,57 @@ it("shows an approval's characters that a screen would not draw, and the beginni
   expect(cut!.textContent).not.toContain("Scroll to read");
 });
 
+it("shows paid tool approval heading, Mercator plan details, and spend options", async () => {
+  setup();
+  const fixture = makeStreamingTimelineFixture();
+  const responses: Array<{ requestId: RuntimeRequestId; decision: string }> = [];
+  const requestId = RuntimeRequestId.make("paid-approval");
+  const approval: PendingApproval = {
+    requestId,
+    requestKind: "mcp-elicitation",
+    createdAt: fixture.time(6),
+    heading: "Paid tools · up to $0.18",
+    appName: "Mercator",
+    detail: 'openrouter · POST /v1/chat/completions × 5\n\nRequest\n{"nodes":[]}',
+    options: [
+      { decision: "decline", label: "Decline" },
+      {
+        decision: "acceptForSession",
+        label: "Allow up to $2 in this thread",
+        warning: "Later calls to these same tools can send other text without asking.",
+      },
+      { decision: "accept", label: "Approve · up to $0.18" },
+    ],
+    responseCapability: "live",
+  };
+  await using screen = await renderElement(
+    <MessagesTimeline
+      {...baseProps()}
+      timelineEntries={[]}
+      pendingApprovals={[approval]}
+      canOperateThread
+      onRespondToApproval={async (id, decision) => {
+        responses.push({ requestId: id, decision });
+      }}
+    />,
+  );
+  const card = screen.getByRole("group", { name: "Paid tools · up to $0.18" });
+  await expect.element(card).toBeVisible();
+  await expect.element(card.getByText("Mercator")).toBeVisible();
+  await expect
+    .element(card.getByText(/openrouter · POST \/v1\/chat\/completions × 5/))
+    .toBeVisible();
+  await card.getByRole("button", { name: "Approve · up to $0.18" }).click();
+  await card.getByRole("button", { name: "Decline" }).click();
+  await card.getByRole("button", { name: "More approval options" }).click();
+  await page.getByRole("menuitem", { name: "Allow up to $2 in this thread" }).click();
+  expect(responses).toEqual([
+    { requestId, decision: "accept" },
+    { requestId, decision: "decline" },
+    { requestId, decision: "acceptForSession" },
+  ]);
+});
+
 it("shows T3 Code's push hooks approval as its own question and another server's as before", async () => {
   setup();
   const fixture = makeStreamingTimelineFixture();
