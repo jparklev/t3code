@@ -373,6 +373,8 @@ describe("runMigrations", () => {
 
       yield* runMigrations();
 
+      assert.deepStrictEqual(yield* history, migrationManifest);
+      assert.isFalse((yield* history).some(([, name]) => name.startsWith("SpendLedger")));
       const cols = (yield* sql<{ readonly name: string }>`PRAGMA table_info(spend_ledger)`).map(
         (c) => c.name,
       );

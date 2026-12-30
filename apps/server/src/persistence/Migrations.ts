@@ -20,6 +20,8 @@ import {
   reconcileV2PreviewMigration,
 } from "./reconcileV2PreviewMigration.ts";
 
+import { legacySpendStart, migrateSpend, spendMigrationsPending } from "./spendMigrations.ts";
+
 const migrationEntries = [
   [1, "OrchestrationEvents", () => import("./Migrations/001_OrchestrationEvents.ts")],
   [
@@ -549,12 +551,6 @@ const migrationEntries = [
   ],
   [190, "LaunchNotices", () => import("./Migrations/190_LaunchNotices.ts")],
   [191, "SubagentThreadIndex", () => import("./Migrations/191_SubagentThreadIndex.ts")],
-  [192, "SpendLedger", () => import("./Migrations/192_SpendLedger.ts")],
-  [
-    193,
-    "SpendLedgerMonthlyAllowance",
-    () => import("./Migrations/193_SpendLedgerMonthlyAllowance.ts"),
-  ],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -644,7 +640,10 @@ export function checkMigrationHistory(
   recorded: ReadonlyArray<MigrationRow>,
   throughId = BUILD_MIGRATION_HEAD,
 ) {
-  const unknown = recorded.findLast(
+  const spendStart = legacySpendStart(recorded);
+  const upstream =
+    spendStart === undefined ? recorded : recorded.filter((row) => row.id < spendStart);
+  const unknown = upstream.findLast(
     ({ id }) => id >= FIRST_V2_MIGRATION_ID && !manifestNames.has(id),
   );
   if (unknown) {
@@ -655,7 +654,7 @@ export function checkMigrationHistory(
 
   // Preview ids move before the migrator skips everything up to the highest recorded id.
   const history =
-    throughId < FIRST_V2_MIGRATION_ID ? recorded : reconciledV2PreviewHistory(recorded);
+    throughId < FIRST_V2_MIGRATION_ID ? upstream : reconciledV2PreviewHistory(upstream);
   if (history === null) {
     return {
       reason:
@@ -673,7 +672,7 @@ export function checkMigrationHistory(
       };
     }
   }
-  return { history, latest, preview: history !== recorded };
+  return { history, latest, preview: history !== upstream, spendStart };
 }
 
 /**
@@ -688,10 +687,11 @@ class UnsupportedMigrationHistoryError extends Migrator.MigrationError {
 
 export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId?: number) {
   const sql = yield* SqlClient.SqlClient;
-  const tables = yield* sql`
-    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
+  const tables = yield* sql<{ name: string }>`
+    SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('effect_sql_migrations', 'spend_migrations')
   `;
-  if (tables.length === 0) return { latest: 0, preview: false };
+  if (!tables.some((row) => row.name === "effect_sql_migrations"))
+    return { latest: 0, preview: false, spendPending: true, spendStart: undefined };
   const recorded = yield* sql<MigrationRow>`
     SELECT migration_id AS id, name FROM effect_sql_migrations ORDER BY migration_id
   `;
@@ -711,7 +711,16 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
       "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
     ).pipe(Effect.annotateLogs({ divergent }));
   }
-  return { latest: result.latest, preview: result.preview };
+  const spendPending =
+    result.spendStart !== undefined ||
+    !tables.some((row) => row.name === "spend_migrations") ||
+    (yield* spendMigrationsPending);
+  return {
+    latest: result.latest,
+    preview: result.preview,
+    spendPending,
+    spendStart: result.spendStart,
+  };
 });
 
 export const isDatabaseBusy = (cause: unknown) =>
@@ -747,7 +756,14 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   toMigrationInclusive,
 }: RunMigrationsOptions = {}) {
   const progress = yield* Effect.serviceOption(DatabaseMigrationProgress.DatabaseMigrationProgress);
-  const { latest: latestRecordedId, preview } = yield* checkMigrations(toMigrationInclusive);
+  const {
+    latest: latestRecordedId,
+    preview,
+    spendPending,
+    spendStart,
+  } = yield* checkMigrations(toMigrationInclusive);
+  if (spendPending && (toMigrationInclusive === undefined || spendStart !== undefined))
+    yield* migrateSpend(spendStart);
   // The desktop waits past its readiness budget until the finished line follows this one.
   if (preview || latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
