@@ -3708,6 +3708,199 @@ describe("TempoChannel (loopback mppx + simulated chain)", () => {
   );
 
   it.live(
+    "closes OUSD channels cooperatively on multi-currency 402 challenges and passes OUSD feeToken on mainnet payer exit",
+    () =>
+      Effect.promise(async () => {
+        const mainnetId = Chain.mainnet.id;
+        const ousdAddr = "0x20c0000000000000000000006a37DA5C996874BE" as Address;
+        const usdceAddr = "0x20c000000000000000000000b9537d11c60e8b50" as Address;
+        const payee = "0x323075C60574080466691d9FE155e1bB80622f65" as Address;
+        const operator = "0x515D66247528710Bd536FD46082e74C2C416E647" as Address;
+        const descriptor = {
+          payer: PAYER.address,
+          payee,
+          operator,
+          token: ousdAddr,
+          authorizedSigner: PAYER.address,
+          salt: zeroHash,
+          expiringNonceHash: zeroHash,
+        };
+        const channelId = Session.Precompile.Channel.computeId({
+          ...descriptor,
+          chainId: mainnetId,
+          escrow: ESCROW,
+        });
+        const closeTxHash = `0x${"7".repeat(64)}` as Hex;
+        const makeChallenge = (id: string, currency: Address) => {
+          const req = Buffer.from(
+            JSON.stringify({
+              amount: "1",
+              currency,
+              methodDetails: {
+                chainId: mainnetId,
+                escrowContract: ESCROW,
+                feeToken: usdceAddr,
+                operator,
+                sessionProtocol: "v2",
+              },
+              recipient: payee,
+              suggestedDeposit: "250000",
+              unitType: "request",
+            }),
+          ).toString("base64url");
+          return `Payment id="${id}", realm="api.inference.boundless.network", method="tempo", intent="session", request="${req}"`;
+        };
+        const multiHeader = [
+          makeChallenge("ch-usdce", usdceAddr),
+          makeChallenge("ch-ousd", ousdAddr),
+        ].join(", ");
+
+        let seenCloseAuth = false;
+        const multiFetch: typeof fetch = async (_url, init) => {
+          const auth = new Headers(init?.headers).get("authorization");
+          if (!auth) {
+            return new Response("payment required", {
+              status: 402,
+              headers: { "www-authenticate": multiHeader },
+            });
+          }
+          seenCloseAuth = true;
+          const receiptHeader = Buffer.from(
+            JSON.stringify({
+              method: "tempo",
+              reference: channelId,
+              timestamp: "2026-12-29T00:00:00.000Z",
+              channelId,
+              txHash: closeTxHash,
+              spent: "8997",
+              status: "success",
+            }),
+          ).toString("base64url");
+          return new Response("", {
+            status: 200,
+            headers: { "payment-receipt": receiptHeader },
+          });
+        };
+
+        const memStore = new Map<string, unknown>();
+        const channelStore = {
+          get: async (k: string) => memStore.get(k) ?? null,
+          set: async (k: string, v: unknown) => {
+            memStore.set(k, v);
+          },
+          delete: async (k: string) => {
+            memStore.delete(k);
+          },
+          update: async () => null,
+        } as never;
+
+        let attached: { readonly spent: number | undefined; readonly confirmed: boolean } | null =
+          null;
+        const mainnetClient = createClient({
+          chain: Chain.mainnet,
+          transport: http("http://mock-rpc.local", {
+            fetchFn: async () =>
+              new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x0" }), {
+                headers: { "content-type": "application/json" },
+              }),
+          }),
+        });
+        const coopRes = await closeTempoChannel({
+          fetchFn: multiFetch,
+          channelId,
+          descriptor,
+          cumulativeAmount: 8_997n,
+          chatUrl: "https://api.inference.boundless.network/mpp/v1/chat/completions",
+          chainId: mainnetId,
+          storeNamespace: "ns:multi-currency-close",
+          signerAddress: PAYER.address,
+          account: PAYER,
+          client: mainnetClient,
+          chain: Chain.mainnet,
+          channelStore,
+          opened: true,
+          createdAtMs: 1_000,
+          failedAttempts: 0,
+          nowMs: async () => 2_000,
+          attachChannelTxUrl: async (_id, _url, spent, confirmed) => {
+            attached = { spent, confirmed };
+          },
+          persistOpeningRecord: async () => undefined,
+          cleanupClosedChannel: async () => undefined,
+          notifyChanged: async () => undefined,
+        });
+        expect(seenCloseAuth).toBe(true);
+        expect(coopRes.closed).toBe(true);
+        expect(attached).toEqual({ spent: 8_997, confirmed: true });
+
+        // When cooperative close is down on mainnet, unilateral requestClose MUST pass OUSD feeToken.
+        const seenFeeTokens: Array<unknown> = [];
+        const exitClient = createClient({
+          chain: Chain.mainnet,
+          transport: http("http://mock-rpc.local", {
+            fetchFn: async (_input, init) => {
+              const req = JSON.parse(String(init?.body ?? "{}")) as {
+                readonly id?: unknown;
+                readonly method?: string;
+                readonly params?: ReadonlyArray<Record<string, unknown>>;
+              };
+              const ok = (result: unknown) =>
+                new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id ?? 1, result }), {
+                  headers: { "content-type": "application/json" },
+                });
+              if (req.method === "eth_chainId") return ok(`0x${mainnetId.toString(16)}`);
+              if (req.method === "eth_call") {
+                const encoded = encodeAbiParameters(
+                  [{ type: "uint96" }, { type: "uint96" }, { type: "uint64" }],
+                  [0n, 250_000n, 0n],
+                );
+                return ok(encoded);
+              }
+              if (req.method === "eth_fillTransaction" || req.method === "eth_estimateGas") {
+                seenFeeTokens.push(req.params?.[0]?.feeToken);
+                return new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: req.id ?? 1,
+                    error: { code: -32000, message: "stop-after-inspect" },
+                  }),
+                  { headers: { "content-type": "application/json" } },
+                );
+              }
+              return ok("0x1");
+            },
+          }),
+        });
+        await closeTempoChannel({
+          fetchFn: async () => new Response("down", { status: 503 }),
+          channelId,
+          descriptor,
+          cumulativeAmount: 8_997n,
+          chatUrl: "https://api.inference.boundless.network/mpp/v1/chat/completions",
+          chainId: mainnetId,
+          storeNamespace: "ns:mainnet-payer-exit",
+          signerAddress: PAYER.address,
+          account: PAYER,
+          client: exitClient,
+          chain: Chain.mainnet,
+          channelStore,
+          opened: true,
+          createdAtMs: 1_000,
+          failedAttempts: 3,
+          nowMs: async () => 2_000,
+          attachChannelTxUrl: async () => undefined,
+          persistOpeningRecord: async () => undefined,
+          cleanupClosedChannel: async () => undefined,
+          notifyChanged: async () => undefined,
+        });
+        expect(seenFeeTokens.length).toBeGreaterThan(0);
+        expect(
+          seenFeeTokens.every((t) => String(t ?? "").toLowerCase() === ousdAddr.toLowerCase()),
+        ).toBe(true);
+      }),
+  );
+
+  it.live(
     "spills slow parallel headers onto concurrent lanes so fast siblings never stall behind slow calls",
     () =>
       Effect.acquireUseRelease(

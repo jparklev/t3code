@@ -8,7 +8,10 @@ import {
   ProviderDriverKind,
   defaultInstanceIdForDriver,
 } from "@t3tools/contracts/providerInstance";
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
 import type { ProviderApprovalOption } from "@t3tools/contracts/providerPolicy";
 import type { SpendSnapshot, SpendSource, SpendWalletBalance } from "@t3tools/contracts/spend";
 import * as Clock from "effect/Clock";
@@ -32,6 +35,8 @@ import {
   resolveBudgetContext as resolveBudgetContextInStore,
   resolveBudgetOwner as resolveBudgetOwnerInStore,
 } from "./budgetOwner.ts";
+import * as BoostAdvisor from "./BoostAdvisor.ts";
+import { suggestions, toolSummary } from "./BoostInstigator.ts";
 import * as SpendLedger from "./SpendLedger.ts";
 import * as TempoChannel from "./TempoChannel.ts";
 import * as TempoWallet from "./TempoWallet.ts";
@@ -365,7 +370,16 @@ const make = Effect.gen(function* () {
         const isOpenRouter = manageUrl?.includes("openrouter.ai") === true;
         const isMercator = manageUrl?.includes("mercator.sh") === true;
         if (!isOpenRouter && !isMercator) continue;
-        const primaryBalance = account.balances?.[0];
+        const primaryBalance = account.balances?.reduce<
+          NonNullable<typeof account.balances>[number] | undefined
+        >(
+          (best, next) =>
+            !best ||
+            (next.amount ?? Number.NEGATIVE_INFINITY) > (best.amount ?? Number.NEGATIVE_INFINITY)
+              ? next
+              : best,
+          undefined,
+        );
         if (!primaryBalance) continue;
         balances.push({
           source: isOpenRouter ? "openrouter" : "mercator",
@@ -378,6 +392,121 @@ const make = Effect.gen(function* () {
       }
     }
     return balances;
+  });
+
+  const advisor = yield* BoostAdvisor.BoostAdvisor;
+  type Offer = { runId: string; ordinal: number; suggestion?: SpendSnapshot["boostSuggestion"] };
+  const offers = new Map<ThreadId, Offer>();
+
+  const catalog = Effect.gen(function* () {
+    const sources = Option.isSome(usageLimitsOpt) ? yield* usageLimitsOpt.value.current : [];
+    const mercator = sources.some(
+      (source) =>
+        source.id.startsWith("mcp:") &&
+        !source.error &&
+        source.quotaAccounts?.some(
+          (account) =>
+            account.manageUrl === "https://mercator.sh/account" &&
+            account.balances?.some((balance) => (balance.amount ?? 0) > 0),
+        ),
+    );
+    const pi = Option.isSome(providerRegistryOpt)
+      ? yield* providerRegistryOpt.value.getInstance(
+          defaultInstanceIdForDriver(ProviderDriverKind.make("pi")),
+        )
+      : undefined;
+    const provider = pi && (yield* pi.snapshot.getSnapshot);
+    const models =
+      provider?.enabled &&
+      provider.status === "ready" &&
+      provider.auth.status === "authenticated" &&
+      !provider.modelsRetained
+        ? provider.models.filter(
+            (model) => !model.isCustom && model.supportsTextGeneration !== false,
+          )
+        : [];
+    if (!models.length || (yield* wallet.isConnected())) return { mercator, models };
+    const openRouter = models.filter((model) => model.slug.startsWith("openrouter/"));
+    return {
+      mercator,
+      models: openRouter.length && (yield* wallet.getOpenRouterApiKey()) ? openRouter : [],
+    };
+  });
+
+  const advise = Effect.fn("SpendReactor.advise")(function* (
+    run: OrchestrationV2Run,
+    offer: Offer,
+  ) {
+    const settings = yield* settingsService.getSettings;
+    const { threadId, id: runId } = run;
+    if (!settings.boostSuggestionsEnabled || (yield* ledger.remainingMicro(threadId)) <= 0) return;
+    const { mercator, models } = yield* catalog;
+    if (!mercator && !models.length) return;
+    const { runs, messages, turnItems, providerSessions } = yield* projections.getThreadRecords(
+      threadId,
+      ["runs", "messages", "turnItems", "providerSessions"],
+      {
+        latestRunLimit: 1,
+        messageRunIds: [runId],
+        turnItemRunIds: [runId],
+        turnItemStatuses: ["completed", "failed"],
+        turnItemTypes: [
+          "command_execution",
+          "dynamic_tool",
+          "error",
+          "file_change",
+          "file_search",
+          "web_search",
+        ],
+      },
+    );
+    const latest = runs[0];
+    if (latest?.id !== runId || latest.status !== "completed" || latest.boost) return;
+    const user = messages.find((message) => message.id === run.userMessageId);
+    const reply = messages.findLast(
+      (message) => message.role === "assistant" && !message.streaming,
+    );
+    if (user?.createdBy !== "user" || !reply?.text) return;
+    const availableCapabilities = suggestions(
+      user.text,
+      run.modelSelection.model,
+      mercator,
+      models,
+    );
+    if (!availableCapabilities.length || offers.get(threadId) !== offer) return;
+    const tools = toolSummary(
+      turnItems.map((item) => ({
+        name:
+          item.type === "dynamic_tool"
+            ? (item.toolName ?? "tool")
+            : item.type === "command_execution"
+              ? "bash"
+              : item.type.replace("_", " "),
+        failed: item.status === "failed",
+      })),
+    );
+    yield* forkScoped(
+      Effect.gen(function* () {
+        const decision = yield* advisor.decide({
+          userPrompt: user.text,
+          assistantReply: reply.text,
+          tools,
+          projectDir: providerSessions.at(-1)?.cwd,
+          availableCapabilities,
+        });
+        if (!decision.suggest) return;
+        const match = availableCapabilities.find((c) => c.capabilityId === decision.capabilityId);
+        if (!match || offers.get(threadId) !== offer) return;
+        const { guidance, ...publicSuggestion } = match;
+        offer.suggestion = { runId, ...publicSuggestion };
+        yield* ledger.setPendingBoostHint(
+          threadId,
+          guidance ? { prompt: publicSuggestion.prompt, guidance } : null,
+        );
+        yield* Effect.logInfo("boost.shown", { capabilityId: match.capabilityId });
+        yield* ledger.notifyChanged();
+      }),
+    );
   });
 
   const snapshot: SpendReactorShape["snapshot"] = Effect.fn("SpendReactor.snapshot")(
@@ -420,6 +549,21 @@ const make = Effect.gen(function* () {
         },
       });
 
+      const suggestion = input?.activeThreadId && offers.get(input.activeThreadId)?.suggestion;
+      let boostSuggestion: SpendSnapshot["boostSuggestion"];
+      if (
+        suggestion &&
+        suggestion.runId !== raw.boostBlockedRunId &&
+        !raw.paused &&
+        !raw.currentThreadIncludedOnly &&
+        raw.monthlyUsedUsd + raw.monthlyHeldUsd < raw.monthlyAllowanceUsd
+      ) {
+        const { mercator, models } = yield* catalog;
+        const { capabilityId } = suggestion;
+        if (suggestions("", "", mercator, models).some((c) => c.capabilityId === capabilityId)) {
+          boostSuggestion = suggestion;
+        }
+      }
       const threadIds = new Set<ThreadId>();
       if (raw.currentThreadBudget) threadIds.add(raw.currentThreadBudget.rootThreadId);
       for (const b of raw.budgets) threadIds.add(b.rootThreadId);
@@ -452,6 +596,7 @@ const make = Effect.gen(function* () {
 
       return {
         ...raw,
+        ...(boostSuggestion ? { boostSuggestion } : {}),
         ...(raw.currentThreadBudget
           ? { currentThreadBudget: enrichBudget(raw.currentThreadBudget) }
           : {}),
@@ -474,6 +619,21 @@ const make = Effect.gen(function* () {
         }
         return;
       }
+      if (event.type === "thread.deleted" || event.type === "thread.archived") {
+        offers.delete(event.threadId);
+      }
+      if (event.type === "run.created" || event.type === "run.updated") {
+        const previous = offers.get(event.threadId);
+        const run = event.payload;
+        if (
+          previous &&
+          (run.ordinal > previous.ordinal ||
+            (run.id === previous.runId && (run.status !== "completed" || run.boost)))
+        ) {
+          offers.set(event.threadId, { runId: previous.runId, ordinal: previous.ordinal });
+          if (previous.suggestion) yield* ledger.notifyChanged();
+        }
+      }
       if (event.type === "thread.archived") {
         // Only archiving the root thread clears its Boost state; sub-agent archive must not touch parent Boost.
         const root = yield* resolveBudgetOwner(event.threadId);
@@ -484,7 +644,20 @@ const make = Effect.gen(function* () {
       }
       if (event.type === "run.updated" && isTerminalRunStatus(event.payload.status)) {
         const root = yield* resolveBudgetOwner(event.threadId);
-        yield* ledger.clearRunBoost(root, event.payload.id).pipe(Effect.ignore);
+        const run = event.payload;
+        const eligible = yield* ledger.canSuggestBoost(root, run.id);
+        yield* ledger.clearRunBoost(root, run.id);
+        const previous = offers.get(root);
+        if (
+          advisor === BoostAdvisor.silent ||
+          root !== event.threadId ||
+          (previous && (previous.runId === run.id || run.ordinal <= previous.ordinal))
+        )
+          return;
+        const offer: Offer = { runId: run.id, ordinal: run.ordinal };
+        offers.set(root, offer);
+        if (eligible && run.status === "completed" && !run.boost)
+          yield* advise(run, offer).pipe(Effect.ignore);
         return;
       }
       if (event.type !== "provider-turn.updated") return;
@@ -605,16 +778,10 @@ const make = Effect.gen(function* () {
     );
 
     yield* forkScoped(
-      tempoChannel
-        .recoverOrphanedChannels()
-        .pipe(
-          Effect.andThen(
-            Effect.repeat(
-              tempoChannel.recoverOrphanedChannels().pipe(Effect.ignore),
-              Schedule.spaced("60 seconds"),
-            ),
-          ),
-        ),
+      Effect.repeat(
+        tempoChannel.recoverOrphanedChannels().pipe(Effect.ignore),
+        Schedule.spaced("60 seconds"),
+      ),
     );
 
     yield* forkScoped(
@@ -622,12 +789,21 @@ const make = Effect.gen(function* () {
     );
 
     const initial = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+    let suggestionsEnabled = initial?.boostSuggestionsEnabled ?? true;
     let lastPaused = initial?.spendingPaused === true;
     let lastAllowance = initial?.monthlySpendAllowanceUsd ?? 20;
     let lastMode = initial?.spendApprovalMode ?? "included_first";
     yield* forkScoped(
       Stream.runForEach(settingsService.streamChanges, (settings) =>
         Effect.gen(function* () {
+          if (suggestionsEnabled && !settings.boostSuggestionsEnabled && offers.size) {
+            for (const [threadId, { runId, ordinal }] of offers) {
+              offers.set(threadId, { runId, ordinal });
+              yield* ledger.setPendingBoostHint(threadId, null);
+            }
+            yield* ledger.notifyChanged();
+          }
+          suggestionsEnabled = settings.boostSuggestionsEnabled;
           if (settings.spendingPaused !== lastPaused) {
             lastPaused = settings.spendingPaused;
             yield* ledger.notifyPauseChanged(settings.spendingPaused);

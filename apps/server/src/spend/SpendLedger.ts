@@ -207,6 +207,7 @@ export interface SpendLedgerShape {
   ) => Effect.Effect<void, SpendLedgerError>;
   readonly isThreadIncludedOnly: (rootThreadId: ThreadId) => Effect.Effect<boolean>;
   readonly activateRunBoost: (rootThreadId: ThreadId, runId: string) => Effect.Effect<boolean>;
+  readonly canSuggestBoost: (rootThreadId: ThreadId, runId: string) => Effect.Effect<boolean>;
   readonly clearRunBoost: (rootThreadId: ThreadId, runId?: string) => Effect.Effect<void>;
   readonly isRunBoosted: (
     rootThreadId: ThreadId,
@@ -217,6 +218,18 @@ export interface SpendLedgerShape {
     readonly runId?: string;
     readonly isToolCall?: boolean;
   }) => Effect.Effect<boolean>;
+  readonly planToolDenial: (input: {
+    readonly rootThreadId: ThreadId;
+    readonly runId?: string;
+  }) => Effect.Effect<string | null>;
+  readonly setPendingBoostHint: (
+    rootThreadId: ThreadId,
+    hint: { readonly prompt: string; readonly guidance: string } | null,
+  ) => Effect.Effect<void>;
+  readonly consumePendingBoostHint: (
+    rootThreadId: ThreadId,
+    userText: string,
+  ) => Effect.Effect<string | undefined>;
   readonly awaitKeyReauthorization: (input: {
     readonly rootThreadId: ThreadId;
     readonly threadId: ThreadId;
@@ -307,7 +320,12 @@ const make = Effect.gen(function* () {
     (target: ThreadId | "all") => Effect.Effect<void, SpendLedgerError>
   >();
   const activeBoostRuns = new Map<ThreadId, Set<string>>();
+  const paidToolRuns = new Set<string>();
   const boostBlockedRuns = new Map<ThreadId, string>();
+  const pendingBoostHints = new Map<
+    ThreadId,
+    { readonly prompt: string; readonly guidance: string }
+  >();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const currentMonth = Effect.map(DateTime.now, monthWindow);
@@ -634,7 +652,7 @@ const make = Effect.gen(function* () {
       return {
         decision: "deny" as const,
         boostBlocked: true as const,
-        reason: `Paid tools require Boost for this message (Boost-only mode). Answer with default tools and offer to Boost if helpful.${ANTI_BYPASS_SUFFIX}`,
+        reason: `Paid tools require Boost for this message (Boost-only mode). Answer as well as you can with default tools, then close with one short sentence naming what paid API access would add if the user enables Boost.${ANTI_BYPASS_SUFFIX}`,
         cfg,
         month,
         unusualAllowed,
@@ -652,6 +670,22 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const outcome = yield* decideSpendPolicy(input);
     return outcome.decision === "allow";
+  });
+
+  const planToolDenial: SpendLedgerShape["planToolDenial"] = Effect.fn(
+    "SpendLedger.planToolDenial",
+  )(function* (input) {
+    const outcome = yield* decideSpendPolicy({ ...input, isToolCall: true });
+    if (outcome.decision === "paused") {
+      return `Spending is paused in T3 Wallet. Answer with default tools only; do not search, quote, or ask to pay.${ANTI_BYPASS_SUFFIX}`;
+    }
+    if (outcome.decision === "deny") {
+      return outcome.reason;
+    }
+    if (outcome.cfg.monthlyAllowanceMicro <= 0) {
+      return `Monthly spend allowance is $0 in T3 Wallet. Answer with default tools only.${ANTI_BYPASS_SUFFIX}`;
+    }
+    return null;
   });
 
   const tryAtomicReserve = Effect.fn("SpendLedger.tryAtomicReserve")(function* (
@@ -805,6 +839,7 @@ const make = Effect.gen(function* () {
         return yield* new SpendDeniedError({ message: attempt.reason });
       }
       if (attempt.kind === "ok") {
+        if (input.isToolCall !== false && input.runId) paidToolRuns.add(input.runId);
         if (!attempt.alreadyCharged) yield* emitChange;
         return {
           rootThreadId: input.rootThreadId,
@@ -1302,6 +1337,7 @@ const make = Effect.gen(function* () {
         activeBoostRuns.delete(rootThreadId);
         return;
       }
+      paidToolRuns.delete(runId);
       const runs = activeBoostRuns.get(rootThreadId);
       if (!runs) return;
       runs.delete(runId);
@@ -1610,9 +1646,31 @@ const make = Effect.gen(function* () {
     setThreadIncludedOnly,
     isThreadIncludedOnly,
     activateRunBoost,
+    canSuggestBoost: Effect.fn("SpendLedger.canSuggestBoost")((root, id) =>
+      Effect.sync(
+        () =>
+          !isRunBoostedSync(root, id) && boostBlockedRuns.get(root) !== id && !paidToolRuns.has(id),
+      ),
+    ),
     clearRunBoost,
     isRunBoosted,
     canDispatchPaidCall,
+    planToolDenial,
+    setPendingBoostHint: Effect.fn("SpendLedger.setPendingBoostHint")((rootThreadId, hint) =>
+      Effect.sync(() => {
+        if (hint === null) pendingBoostHints.delete(rootThreadId);
+        else pendingBoostHints.set(rootThreadId, hint);
+      }),
+    ),
+    consumePendingBoostHint: Effect.fn("SpendLedger.consumePendingBoostHint")(
+      (rootThreadId, userText) =>
+        Effect.sync(() => {
+          const hint = pendingBoostHints.get(rootThreadId);
+          if (!hint || hint.prompt.trim() !== userText.trim()) return undefined;
+          pendingBoostHints.delete(rootThreadId);
+          return hint.guidance;
+        }),
+    ),
     awaitKeyReauthorization,
     completeKeyReauthorization,
     deny,
@@ -1653,10 +1711,16 @@ export const layerNoop = Layer.succeed(
     setThreadIncludedOnly: Effect.fn("SpendLedger.noopSetIncludedOnly")(() => Effect.void),
     isThreadIncludedOnly: Effect.fn("SpendLedger.noopIsIncludedOnly")(() => Effect.succeed(false)),
     activateRunBoost: Effect.fn("SpendLedger.noopActivateRunBoost")(() => Effect.succeed(false)),
+    canSuggestBoost: Effect.fn("SpendLedger.noopCanSuggestBoost")(() => Effect.succeed(false)),
     clearRunBoost: Effect.fn("SpendLedger.noopClearRunBoost")(() => Effect.void),
     isRunBoosted: Effect.fn("SpendLedger.noopIsRunBoosted")(() => Effect.succeed(false)),
     canDispatchPaidCall: Effect.fn("SpendLedger.noopCanDispatchPaidCall")(() =>
       Effect.succeed(true),
+    ),
+    planToolDenial: Effect.fn("SpendLedger.noopPlanToolDenial")(() => Effect.succeed(null)),
+    setPendingBoostHint: Effect.fn("SpendLedger.noopSetPendingBoostHint")(() => Effect.void),
+    consumePendingBoostHint: Effect.fn("SpendLedger.noopConsumePendingBoostHint")(
+      () => Effect.undefined,
     ),
     awaitKeyReauthorization: Effect.fn("SpendLedger.noopAwaitKeyReauth")(() => Effect.void),
     completeKeyReauthorization: Effect.fn("SpendLedger.noopCompleteKeyReauth")(() => Effect.void),

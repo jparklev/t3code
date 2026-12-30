@@ -38,6 +38,7 @@ export function UsageProviderSettings({
   sources,
   monthlySpendAllowanceUsd,
   spendApprovalMode,
+  boostSuggestionsEnabled,
   spendingPaused,
   readOnly,
 }: {
@@ -46,6 +47,7 @@ export function UsageProviderSettings({
   readonly sources: UnifiedSettings["usageLimitSources"];
   readonly monthlySpendAllowanceUsd: UnifiedSettings["monthlySpendAllowanceUsd"];
   readonly spendApprovalMode: UnifiedSettings["spendApprovalMode"];
+  readonly boostSuggestionsEnabled: boolean;
   readonly spendingPaused: UnifiedSettings["spendingPaused"];
   readonly readOnly: boolean;
 }) {
@@ -148,6 +150,16 @@ export function UsageProviderSettings({
                 ))}
               </MenuPopup>
             </Menu>
+          }
+        />
+        <SettingsRow
+          title={gt`Boost suggestions`}
+          control={
+            <Switch
+              checked={boostSuggestionsEnabled}
+              disabled={readOnly}
+              onCheckedChange={(checked) => updateSettings({ boostSuggestionsEnabled: checked })}
+            />
           }
         />
         <SettingsRow

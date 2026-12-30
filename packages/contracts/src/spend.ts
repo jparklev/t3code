@@ -60,6 +60,14 @@ export const SpendTempoPendingConnect = Schema.Struct({
 });
 export type SpendTempoPendingConnect = typeof SpendTempoPendingConnect.Type;
 
+export const BoostSuggestion = Schema.Struct({
+  capabilityId: TrimmedNonEmptyString,
+  label: TrimmedNonEmptyString,
+  prompt: TrimmedNonEmptyString,
+  estimatedUsd: Schema.optionalKey(Schema.Number),
+});
+export type BoostSuggestion = typeof BoostSuggestion.Type;
+
 export const SpendSnapshot = Schema.Struct({
   paused: Schema.Boolean,
   tempoWalletConnected: Schema.Boolean,
@@ -73,6 +81,9 @@ export const SpendSnapshot = Schema.Struct({
   approvalMode: SpendApprovalMode,
   currentThreadIncludedOnly: Schema.optionalKey(Schema.Boolean),
   boostBlockedRunId: Schema.optionalKey(TrimmedNonEmptyString),
+  boostSuggestion: Schema.optionalKey(
+    Schema.Struct({ runId: TrimmedNonEmptyString, ...BoostSuggestion.fields }),
+  ),
   currentThreadBudget: Schema.optionalKey(SpendThreadBudget),
   balances: Schema.Array(SpendWalletBalance),
   budgets: Schema.Array(SpendThreadBudget),

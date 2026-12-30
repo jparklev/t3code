@@ -4,6 +4,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { createBoostArms } from "./boostArms.ts";
 import {
+  boostSuggestionDismissedAtom,
+  visibleBoostSuggestion,
   canUseBoost,
   formatBalanceAmount,
   formatChargeAmountLabel,
@@ -367,7 +369,23 @@ describe("summarizeUnifiedTurnSpend", () => {
     expect(formatChargeLabel("openrouter/~deepseek/deepseek-flash-latest")).toBe("DeepSeek Flash");
     expect(formatChargeLabel("deepseek/deepseek-chat-v3.1")).toBe("DeepSeek Chat V3.1");
     expect(formatChargeLabel("anthropic/claude-sonnet-4.5:nitro")).toBe("Claude Sonnet 4.5");
-    expect(formatChargeLabel("exa · POST /search")).toBe("exa · POST /search");
+    expect(formatChargeLabel("exa · POST /search")).toBe("exa · search");
+    expect(formatChargeLabel("x402-x402-apidirect-io-0ed3742f · GET /v1/twitter/posts")).toBe(
+      "apidirect.io · twitter/posts",
+    );
+    expect(
+      formatChargeLabel("x402-x402-apidirect-io-0ed3742f · GET /v1/twitter/posts (+2 more)"),
+    ).toBe("apidirect.io · twitter/posts (+2)");
+    expect(formatChargeLabel("openrouter · POST /v1/chat/completions")).toBe(
+      "openrouter · chat/completions",
+    );
+    expect(formatChargeLabel("glim-sh · POST /api/v1/twitter/tweets/search")).toBe(
+      "glim.sh · twitter/tweets/search",
+    );
+    expect(formatChargeLabel("orth-scrapecreators · GET /v1/youtube/video/transcript")).toBe(
+      "scrapecreators · youtube/video/transcript",
+    );
+    expect(formatChargeLabel("x402-x402-apidirect-io-0ed3742f")).toBe("apidirect.io");
 
     expect(
       formatChargeAmountLabel(
@@ -553,6 +571,35 @@ describe("summarizeUnifiedTurnSpend", () => {
       }),
     ).toBe("prominent");
     const { boostBlockedRunId: _omitBoostBlocked, ...unblockedSnapshot } = baseSnapshot;
+    const offer = {
+      runId: "run-2",
+      capabilityId: "mercator",
+      label: "Search Mercator",
+      prompt: "Search Mercator for an API.",
+    };
+    const snapshot = { ...unblockedSnapshot, boostSuggestion: offer };
+    const completed = { id: "run-2", ordinal: 2, status: "completed" };
+    expect(visibleBoostSuggestion(snapshot, [completed], true)).toBe(offer);
+    expect(visibleBoostSuggestion(snapshot, [completed], false)).toBeUndefined();
+    expect(
+      visibleBoostSuggestion({ ...baseSnapshot, boostSuggestion: offer }, [completed], true),
+    ).toBeUndefined();
+    for (const status of ["running", "cancelled", "failed", "interrupted", "rolled_back"]) {
+      expect(visibleBoostSuggestion(snapshot, [{ ...completed, status }], true)).toBeUndefined();
+    }
+    expect(visibleBoostSuggestion(snapshot, [{ ...completed, boost: true }], true)).toBeUndefined();
+    expect(
+      visibleBoostSuggestion(
+        snapshot,
+        [completed, { id: "new", ordinal: 3, status: "completed" }],
+        true,
+      ),
+    ).toBeUndefined();
+    const registry = AtomRegistry.make();
+    registry.set(boostSuggestionDismissedAtom("env", "run-2"), true);
+    expect(registry.get(boostSuggestionDismissedAtom("env", "run-2"))).toBe(true);
+    expect(registry.get(boostSuggestionDismissedAtom("other", "run-2"))).toBe(false);
+    expect(registry.get(boostSuggestionDismissedAtom("env", "new"))).toBe(false);
     expect(
       resolveRetryWithBoostState({
         snapshot: unblockedSnapshot,

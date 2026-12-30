@@ -247,7 +247,11 @@ export function fromRunner(
     });
   });
 
+  const generateDecision: ProviderTextGeneration["generateDecision"] = (input) =>
+    run({ operation: "generateDecision", ...input });
+
   return {
+    generateDecision,
     generateCommitMessage,
     generatePrContent,
     generateBranchName,

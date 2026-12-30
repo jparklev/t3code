@@ -802,6 +802,7 @@ export function EnvironmentProviderSettings({
         sources={settings.usageLimitSources}
         monthlySpendAllowanceUsd={settings.monthlySpendAllowanceUsd}
         spendApprovalMode={settings.spendApprovalMode}
+        boostSuggestionsEnabled={settings.boostSuggestionsEnabled}
         spendingPaused={settings.spendingPaused}
         readOnly={readOnly}
       />

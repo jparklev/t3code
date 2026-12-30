@@ -24,15 +24,28 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import * as BoostAdvisor from "./BoostAdvisor.ts";
 import * as SpendLedger from "./SpendLedger.ts";
 import * as SpendReactor from "./SpendReactor.ts";
 import * as TempoChannel from "./TempoChannel.ts";
 import { TempoWallet } from "./TempoWallet.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 
 interface FakeThreadMeta {
   readonly id: ThreadId;
   readonly parentThreadId: ThreadId | null;
   readonly relationshipToParent: "root" | "subagent" | "fork";
+}
+
+interface TestRun {
+  id: RunId;
+  ordinal: number;
+  threadId: ThreadId;
+  userMessageId: string;
+  status: string;
+  modelSelection: { model: string };
+  boost?: boolean;
+  createdBy?: string;
 }
 
 function makeReactorTestLayer(
@@ -44,6 +57,8 @@ function makeReactorTestLayer(
     readonly lifecycleQueue?: Queue.Queue<OrchestrationV2DomainEvent>;
     readonly getWalletConnected?: () => boolean;
     readonly onPiRefresh?: () => void;
+    readonly piModels?: string[];
+    readonly runs?: TestRun[];
     readonly initialProviderInstances?: Record<string, unknown>;
   },
 ) {
@@ -64,7 +79,50 @@ function makeReactorTestLayer(
             }
           : undefined,
       ),
-    getThreadRecords: () => Effect.undefined,
+    getThreadRecords: (
+      threadId: ThreadId,
+      fields: readonly string[],
+      filter: ProjectionStore.ProjectionRecordFilter = {},
+    ) => {
+      const runs = (options?.runs ?? []).filter((r) => r.threadId === threadId);
+      const messages = runs.flatMap((r) => {
+        if (filter.messageRunIds && !filter.messageRunIds.includes(r.id)) return [];
+        return [
+          {
+            id: r.userMessageId,
+            createdBy: r.createdBy ?? "user",
+            role: "user",
+            text: r.userMessageId,
+          },
+          { role: "assistant", text: "Reply to " + r.id },
+        ];
+      });
+      const turnItems = runs
+        .flatMap((r) =>
+          ["completed", "failed"].map((status) => ({
+            type: "dynamic_tool" as const,
+            runId: r.id,
+            status,
+            output: r.id,
+          })),
+        )
+        .filter(
+          (item) =>
+            (!filter.turnItemRunIds || filter.turnItemRunIds.includes(item.runId)) &&
+            (!filter.turnItemStatuses || filter.turnItemStatuses.some((s) => s === item.status)) &&
+            (!filter.turnItemTypes || filter.turnItemTypes.includes(item.type)),
+        );
+      const records = {
+        runs: runs.slice(-(filter.latestRunLimit ?? runs.length)),
+        messages,
+        turnItems,
+        providerSessions: [{ cwd: "/repo" }],
+        subagents: [],
+      };
+      return Effect.succeed(
+        Object.fromEntries(Object.entries(records).filter(([field]) => fields.includes(field))),
+      );
+    },
     getRunningTurnContext: (id: ThreadId) => {
       const runId = options?.activeRunByThread?.get(id);
       return Effect.succeed({
@@ -127,7 +185,21 @@ function makeReactorTestLayer(
   );
 
   const registryLayer = Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
-    getInstance: () => Effect.undefined,
+    getInstance: () =>
+      Effect.succeed(
+        options?.piModels
+          ? ({
+              snapshot: {
+                getSnapshot: Effect.sync(() => ({
+                  enabled: true,
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  models: options.piModels?.map((slug) => ({ slug, name: slug })),
+                })),
+              },
+            } as never)
+          : undefined,
+      ),
     listInstances: Effect.succeed(
       options?.onPiRefresh
         ? [
@@ -163,6 +235,171 @@ function makeReactorTestLayer(
 }
 
 describe("SpendReactor", () => {
+  it.effect(
+    "only evaluates fresh, unpaid user completions and scopes advice to the latest run",
+    () => {
+      const a = ThreadId.make("a");
+      const b = ThreadId.make("b");
+      const child = ThreadId.make("child");
+      const runs: TestRun[] = [];
+      const calls: string[] = [];
+      const piModels = ["openrouter/deepseek/deepseek-chat-v3.1"];
+      let funded = true;
+      const { layer } = makeReactorTestLayer(
+        [
+          { id: a, parentThreadId: null, relationshipToParent: "root" },
+          { id: b, parentThreadId: null, relationshipToParent: "root" },
+          { id: child, parentThreadId: a, relationshipToParent: "subagent" },
+        ],
+        { piModels, runs, getWalletConnected: () => funded },
+      );
+      const decider: BoostAdvisor.BoostAdvisorDecider = {
+        decide: ({ userPrompt, assistantReply, tools, availableCapabilities }) => {
+          calls.push(userPrompt);
+          expect(assistantReply).toBe("Reply to " + userPrompt);
+          expect(tools).toEqual(["tool ok", "tool failed"]);
+          return Effect.succeed({
+            suggest: true,
+            capabilityId: availableCapabilities[0]!.capabilityId,
+          });
+        },
+      };
+      return Effect.gen(function* () {
+        const reactor = yield* SpendReactor.SpendReactor;
+        const ledger = yield* SpendLedger.SpendLedger;
+        const settings = yield* ServerSettingsService;
+        yield* reactor.start();
+        const offer = (activeThreadId = a) =>
+          reactor.snapshot({ activeThreadId }).pipe(Effect.map((s) => s.boostSuggestion?.runId));
+        const add = (threadId = a, patch: Partial<TestRun> = {}) => {
+          const id = RunId.make("run-" + runs.length);
+          const run = {
+            id,
+            threadId,
+            ordinal: runs.length + 1,
+            userMessageId: id,
+            status: "completed",
+            modelSelection: { model: "gpt-6.3-astra" },
+            ...patch,
+          };
+          runs.push(run);
+          return run;
+        };
+        const send = (payload: TestRun, type = "run.updated") =>
+          reactor.handleEvent({ type, threadId: payload.threadId, payload } as never);
+        const old = add();
+        const current = add();
+        yield* send(old);
+        expect(calls).toEqual([]);
+        yield* send(current);
+        yield* send(current);
+        yield* send(old);
+        expect(calls).toEqual([current.id]);
+        expect(yield* offer()).toBe(current.id);
+        const published = (yield* reactor.snapshot({ activeThreadId: a })).boostSuggestion;
+        expect(published?.prompt).toBeDefined();
+        expect(published?.prompt).not.toMatch(/x402-|t3_run_model|\/v1\//);
+        expect(yield* ledger.consumePendingBoostHint(a, published!.prompt)).toBeDefined();
+        expect(yield* ledger.consumePendingBoostHint(a, published!.prompt)).toBeUndefined();
+        expect((yield* reactor.snapshot()).boostSuggestion).toBeUndefined();
+        const other = add(b);
+        yield* send(other);
+        expect(yield* offer(b)).toBe(other.id);
+        expect(yield* offer()).toBe(current.id);
+        for (const reason of [
+          "interrupted",
+          "rolled_back",
+          "failed",
+          "cancelled",
+          "boosted",
+          "new",
+          "deleted",
+          "archived",
+          "disconnected",
+        ]) {
+          const run = add();
+          yield* send(run);
+          expect(yield* offer(), reason).toBe(run.id);
+          if (reason === "new") yield* send(add(a, { status: "running" }), "run.created");
+          else if (reason === "deleted" || reason === "archived")
+            yield* send(run, "thread." + reason);
+          else if (reason === "disconnected") piModels.pop();
+          else
+            yield* send(
+              reason === "boosted" ? { ...run, boost: true } : { ...run, status: reason },
+            );
+          expect(yield* offer(), reason).toBeUndefined();
+        }
+        piModels.push("openrouter/deepseek/deepseek-chat-v3.1");
+        expect(yield* offer(b)).toBe(other.id);
+        const disabled = yield* Effect.forkChild(Stream.runHead(ledger.changes));
+        yield* Effect.yieldNow;
+        yield* settings.updateSettings({ boostSuggestionsEnabled: false });
+        yield* Fiber.join(disabled);
+        expect(yield* offer(b)).toBeUndefined();
+        calls.length = 0;
+        for (const reason of [
+          "disabled",
+          "paused",
+          "default",
+          "agent",
+          "boosted",
+          "child",
+          "unfunded",
+          "armed",
+          "projected-failed",
+          "projected-boosted",
+          "blocked",
+          "mercator",
+          "tempo",
+        ]) {
+          yield* settings.updateSettings({
+            boostSuggestionsEnabled: reason !== "disabled",
+            spendingPaused: reason === "paused",
+            spendApprovalMode: reason === "blocked" ? "boost_only" : "included_first",
+          });
+          yield* ledger.setThreadIncludedOnly(a, reason === "default");
+          funded = reason !== "unfunded";
+          const run = add(reason === "child" ? child : a, {
+            boost: reason === "boosted",
+            createdBy: reason === "agent" ? "agent" : "user",
+          });
+          if (reason === "armed") yield* ledger.activateRunBoost(a, run.id);
+          if (reason === "blocked" || reason === "mercator" || reason === "tempo") {
+            const outcome = yield* ledger
+              .reserve({
+                threadId: a,
+                rootThreadId: a,
+                runId: run.id,
+                chargeId: run.id,
+                source: reason === "tempo" ? "tempo" : "mercator",
+                label: reason,
+                amountMicro: 1000,
+                ...(reason === "tempo" ? {} : { isToolCall: true }),
+              })
+              .pipe(Effect.result);
+            expect(outcome._tag).toBe(reason === "blocked" ? "Failure" : "Success");
+          }
+          const event = { ...run };
+          if (reason === "projected-failed") run.status = "failed";
+          if (reason === "projected-boosted") run.boost = true;
+          yield* send(event);
+          yield* send(event);
+          expect(calls, reason).toEqual([]);
+          expect(yield* offer(), reason).toBeUndefined();
+        }
+        expect(yield* offer(b)).toBeUndefined();
+        const last = add();
+        yield* send(last);
+        expect(calls).toEqual([last.id]);
+      }).pipe(
+        Effect.provide(
+          layer.pipe(Layer.provide(Layer.succeed(BoostAdvisor.BoostAdvisor, decider))),
+        ),
+      );
+    },
+  );
+
   it.effect(
     "walks subagent lineage to root, but gives forked threads an independent budget",
     () => {
@@ -520,5 +757,38 @@ describe("SpendReactor", () => {
           expect((yield* settings.getSettings).providerInstances[piId]).toBeUndefined();
         }).pipe(Effect.provide(disabledLayer));
       }),
+  );
+
+  it.effect(
+    "prefers the highest positive Mercator token balance over a zero-balance first token",
+    () => {
+      const { layer } = makeReactorTestLayer([]);
+      const usageLimits = Layer.succeed(UsageLimitSources.UsageLimitSources, {
+        current: Effect.succeed([
+          {
+            id: "mcp:mercator",
+            quotaAccounts: [
+              {
+                id: "wallet",
+                label: "0x3B09…d33F",
+                manageUrl: "https://mercator.sh/account",
+                windows: [],
+                balances: [
+                  { unit: "MACH", amount: 0 },
+                  { unit: "USDC.e", amount: 3.45 },
+                ],
+              },
+            ],
+          },
+        ]),
+      } as never);
+      return Effect.gen(function* () {
+        const reactor = yield* SpendReactor.SpendReactor;
+        const snap = yield* reactor.snapshot();
+        const mercator = snap.balances.find((b) => b.source === "mercator");
+        expect(mercator?.availableUsd).toBe(3.45);
+        expect(mercator?.unit).toBe("USDC.e");
+      }).pipe(Effect.provide(layer.pipe(Layer.provide(usageLimits))));
+    },
   );
 });

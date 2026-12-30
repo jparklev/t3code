@@ -12,6 +12,7 @@ import type {
   SpendWalletBalance,
 } from "@t3tools/contracts/spend";
 import { formatCostUsd } from "@t3tools/shared/usageFormat";
+import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
 
 const TEMPO_KEY_EXPIRY_WARN_MS = 5 * 24 * 60 * 60 * 1000;
@@ -146,6 +147,42 @@ export function resolveRetryWithBoostState(input: {
   return input.snapshot?.boostBlockedRunId === input.runId ? "prominent" : "subtle";
 }
 
+const dismissal = Atom.family((_key: string) => Atom.make(false).pipe(Atom.keepAlive));
+
+export function boostSuggestionDismissedAtom(environmentId: string, runId: string | undefined) {
+  return dismissal(environmentId + "\0" + (runId ?? ""));
+}
+
+export function visibleBoostSuggestion(
+  snapshot: SpendSnapshot | null | undefined,
+  runs: Parameters<typeof summarizeThreadRetryContext>[0],
+  enabled: boolean,
+) {
+  const suggestion = snapshot?.boostSuggestion;
+  if (!enabled || !suggestion) return;
+  const { runId } = suggestion;
+  if (!runs.some((run) => run.id === runId && run.status === "completed")) return;
+  if (
+    resolveRetryWithBoostState({
+      snapshot,
+      runId,
+      canOperate: enabled,
+      ...summarizeThreadRetryContext(runs, runId),
+    }) === "subtle"
+  )
+    return suggestion;
+}
+
+export function boostSuggestionLabel(
+  suggestion: NonNullable<SpendSnapshot["boostSuggestion"]>,
+  locale?: string,
+) {
+  const { label, estimatedUsd } = suggestion;
+  return estimatedUsd === undefined
+    ? label
+    : label + " (~" + formatShortUsd(estimatedUsd, locale) + ")";
+}
+
 /** Shared visibility predicate for mobile/Nitro thread spend bars (never hides connection errors). */
 export function shouldShowThreadSpendBar(
   snapshot: SpendSnapshot | null | undefined,
@@ -235,14 +272,56 @@ const MODEL_BRAND_TOKENS: Readonly<Record<string, string>> = {
   r1: "R1",
 };
 
+const SERVICE_TLD_PATTERN = /-(io|com|ai|sh|dev|org|net|co|app|pro|xyz|gg)$/i;
+const SERVICE_WRAPPER_PREFIX_PATTERN = /^(?:x402-|orth-)+/i;
+const SERVICE_HASH_SUFFIX_PATTERN = /-[0-9a-f]{8}$/i;
+const ENDPOINT_VERB_PREFIX_PATTERN =
+  /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/?(?:(?:api|v\d+)\/)+/i;
+const ENDPOINT_BARE_VERB_PATTERN = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/?/i;
+
+function formatServiceSlug(raw: string): string {
+  const stripped = raw
+    .trim()
+    .replace(SERVICE_HASH_SUFFIX_PATTERN, "")
+    .replace(SERVICE_WRAPPER_PREFIX_PATTERN, "");
+  if (!stripped) return raw.trim();
+  if (SERVICE_TLD_PATTERN.test(stripped)) {
+    return stripped.replace(/^api-/i, "").replace(SERVICE_TLD_PATTERN, ".$1");
+  }
+  return stripped;
+}
+
+function formatEndpointPart(raw: string): string {
+  return raw
+    .trim()
+    .replace(ENDPOINT_VERB_PREFIX_PATTERN, "")
+    .replace(ENDPOINT_BARE_VERB_PATTERN, "")
+    .replace(/\(\+(\d+)\s+more\)$/i, "(+$1)");
+}
+
 /**
- * Formats raw provider/model slugs (e.g. `~deepseek/deepseek-flash-latest`) into readable titles
- * (`DeepSeek Flash`) while leaving non-model tool labels (e.g. `exa · search`) untouched.
+ * Formats raw provider/model slugs (e.g. `~deepseek/deepseek-flash-latest` -> `DeepSeek Flash`)
+ * and Mercator service labels (e.g. `x402-x402-apidirect-io-0ed3742f · GET /v1/twitter/posts` ->
+ * `apidirect.io · twitter/posts`) into concise, readable titles.
  */
 export function formatChargeLabel(raw: string): string {
   const trimmed = raw.trim();
   if (!MODEL_SLUG_PATTERN.test(trimmed)) {
-    return trimmed.replace(/^~/, "");
+    const clean = trimmed.replace(/^~/, "");
+    const sep = clean.indexOf("·");
+    if (sep >= 0) {
+      const service = formatServiceSlug(clean.slice(0, sep));
+      const endpoint = formatEndpointPart(clean.slice(sep + 1));
+      return endpoint ? `${service} · ${endpoint}` : service;
+    }
+    if (
+      SERVICE_WRAPPER_PREFIX_PATTERN.test(clean) ||
+      SERVICE_HASH_SUFFIX_PATTERN.test(clean) ||
+      SERVICE_TLD_PATTERN.test(clean)
+    ) {
+      return formatServiceSlug(clean);
+    }
+    return clean;
   }
   const withoutTilde = trimmed.replace(/^~/, "");
   const modelPart = (withoutTilde.split("/").pop() ?? withoutTilde)
@@ -513,6 +592,10 @@ export const turnSpendCopy = {
   modeIncludedFirstDesc: msg("Prefer default tools; pay when needed or Boosted."),
   pricingPerMillion: msg("USD per million tokens (input / output)"),
   receiptsLabel: msg("Payment receipts"),
+  boostSuggestions: msg("Boost suggestions"),
+  dismissBoostSuggestion: msg("Dismiss Boost suggestion"),
+  boostSuggestionFailure: msg("Could not send Boost suggestion"),
+  boostAction: msg("Send with Boost"),
   retryWithBoost: msg("Retry with Boost"),
   settlingLabel: msg("Settling"),
   unsettledChannelOne: msg("1 Tempo channel is still settling; retrying automatically."),
