@@ -10,6 +10,7 @@ import {
   approvalTextParts,
   FULL_ACCESS_OVERRIDE_QUESTION,
   fullAccessOverrideExplanation,
+  parsePaidApprovalPrompt,
   PROJECT_APPROVAL_LABEL,
   PUSH_HOOKS_APPROVAL_QUESTION,
   pushHooksApprovalRows,
@@ -53,8 +54,11 @@ export function PendingApprovalCard(props: PendingApprovalCardProps) {
   const [explanationOpen, setExplanationOpen] = useState(false);
   // T3 Code's own question reads as the app asking: a plain sentence, then what it names.
   const { pushHooks } = props.approval;
-  const detail =
-    !pushHooks && props.approval.detail ? approvalTextParts(props.approval.detail) : null;
+  const paidPrompt = pushHooks
+    ? null
+    : parsePaidApprovalPrompt(props.approval.requestId, props.approval.detail);
+  const detailSource = paidPrompt ? paidPrompt.requestPayload : props.approval.detail;
+  const detail = !pushHooks && detailSource ? approvalTextParts(detailSource) : null;
   return (
     <View className="gap-2.5 rounded-[20px] border border-border bg-card-alt p-4">
       <Text className="font-t3-bold text-2xs tracking-[1.1px] text-foreground-secondary">
@@ -65,6 +69,21 @@ export function PendingApprovalCard(props: PendingApprovalCardProps) {
           ? m(PUSH_HOOKS_APPROVAL_QUESTION)
           : (props.approval.heading ?? props.approval.appName ?? props.approval.requestKind)}
       </Text>
+      {paidPrompt ? (
+        <View className="gap-1">
+          {paidPrompt.summaryLines.map((line, index) => (
+            // oxlint-disable-next-line react/no-array-index-key -- static summary lines per card
+            <Text key={index} selectable className="font-t3-medium text-sm text-foreground">
+              {line}
+            </Text>
+          ))}
+          {paidPrompt.bodyNote ? (
+            <Text selectable className="font-sans text-xs leading-normal text-foreground-muted">
+              {paidPrompt.bodyNote}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
       {pushHooks ? (
         <View className="gap-1.5">
           {pushHooksApprovalRows(pushHooks, m).map((row, index) => (

@@ -1,3 +1,4 @@
+import type { ProviderInstanceConfig } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import {
   noCompatibilityPolicy,
@@ -77,6 +78,30 @@ export const layer = (
             };
           });
         }),
+        setInstanceVariable: Effect.fn("ProviderHost.setInstanceVariable")(
+          function* (instanceId, driver, name, value) {
+            yield* Ref.update(settings, (current) => {
+              const existing = current.providerInstances[instanceId];
+              const kept = (existing?.environment ?? []).filter((entry) => entry.name !== name);
+              const environment =
+                value === null ? kept : [...kept, { name, value, sensitive: true }];
+              const base = existing ? { ...existing } : { driver };
+              delete (base as { environment?: unknown }).environment;
+              const instance: ProviderInstanceConfig = {
+                ...base,
+                driver: existing?.driver ?? driver,
+                ...(environment.length > 0 ? { environment } : {}),
+              };
+              return {
+                ...current,
+                providerInstances: {
+                  ...current.providerInstances,
+                  [instanceId]: instance,
+                },
+              };
+            });
+          },
+        ),
       });
       return Context.make(ProviderHost.ProviderHost, host).pipe(
         Context.add(TestProviderHostSettings, {

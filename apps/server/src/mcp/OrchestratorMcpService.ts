@@ -197,6 +197,7 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as PaidSubagents from "./PaidSubagents.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -1786,6 +1787,12 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const paidSubagents = yield* PaidSubagents.PaidSubagents;
+
+  const driverForInstance = (
+    providers: ReadonlyArray<ServerProvider>,
+    instanceId: ModelSelection["instanceId"],
+  ) => providers.find((provider) => provider.instanceId === instanceId)?.driver ?? "";
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -3543,6 +3550,17 @@ const make = Effect.gen(function* () {
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
+        if (
+          PaidSubagents.isPaidSubagentTarget({
+            driver: input.target.driverKind ?? "",
+            model: input.target.model ?? "",
+          })
+        ) {
+          return yield* failure(
+            "invalid_request",
+            "Paid OpenRouter sub-agents must run locally so spend can be tracked and capped.",
+          );
+        }
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
@@ -3594,6 +3612,18 @@ const make = Effect.gen(function* () {
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
+      if (!isRetryOfAcceptedDelegation) {
+        yield* paidSubagents
+          .gate({
+            callerThreadId: scope.thread.threadId,
+            target: {
+              driver: driverForInstance(providers, target.modelSelection.instanceId),
+              model: target.modelSelection.model,
+            },
+            ...(title === undefined ? {} : { title }),
+          })
+          .pipe(Effect.mapError((message) => failure("invalid_request", message)));
+      }
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -4043,6 +4073,18 @@ const make = Effect.gen(function* () {
                 skipProjectEnablementFilter: isRetryOfAcceptedCreation,
                 skipAgentModeRefusal: isRetryOfAcceptedCreation,
               });
+              if (!isRetryOfAcceptedCreation) {
+                yield* paidSubagents
+                  .gate({
+                    callerThreadId: scope.thread.threadId,
+                    target: {
+                      driver: driverForInstance(providers, target.modelSelection.instanceId),
+                      model: target.modelSelection.model,
+                    },
+                    ...(request.title === undefined ? {} : { title: request.title }),
+                  })
+                  .pipe(Effect.mapError((message) => failure("invalid_request", message)));
+              }
               const runtimeMode = yield* resolveRuntimeMode(
                 parent.thread.runtimeMode,
                 request.runtimeMode,
@@ -4558,6 +4600,28 @@ const make = Effect.gen(function* () {
 
       const mode = input.mode ?? "auto";
       const key = yield* requestKey(input.clientRequestId);
+      const sendCommandId = stableCommandId({
+        scope,
+        requestKey: key,
+        operation: "thread-send",
+      });
+      if (
+        parent !== undefined &&
+        target.thread.lineage.relationshipToParent === "subagent" &&
+        !(yield* threadManagement.hasReceipt(sendCommandId))
+      ) {
+        const providers = yield* loadProviders;
+        yield* paidSubagents
+          .gate({
+            callerThreadId: parent.thread.id,
+            target: {
+              driver: driverForInstance(providers, target.thread.modelSelection.instanceId),
+              model: target.thread.modelSelection.model,
+            },
+            title: target.thread.title,
+          })
+          .pipe(Effect.mapError((message) => failure("invalid_request", message)));
+      }
       const messageId = stableOperationMessageId({
         scope,
         requestKey: key,
@@ -4566,11 +4630,7 @@ const make = Effect.gen(function* () {
       const result = yield* threadManagement
         .sendToThread({
           projectId: target.thread.projectId,
-          commandId: stableCommandId({
-            scope,
-            requestKey: key,
-            operation: "thread-send",
-          }),
+          commandId: sendCommandId,
           threadId: input.threadId,
           ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
           // A linked environment's agent has no thread here; the link names it.
@@ -4882,4 +4942,5 @@ export const layer: Layer.Layer<
   | SecretRequests.SecretRequests
   | ServerSettings.ServerSettingsService
   | RemoteDelegation.RemoteDelegation
+  | PaidSubagents.PaidSubagents
 > = Layer.effect(OrchestratorMcpService, make);

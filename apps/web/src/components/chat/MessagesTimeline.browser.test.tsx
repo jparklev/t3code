@@ -2565,7 +2565,7 @@ it("shows paid tool approval heading, Mercator plan details, and spend options",
   setup();
   const fixture = makeStreamingTimelineFixture();
   const responses: Array<{ requestId: RuntimeRequestId; decision: string }> = [];
-  const requestId = RuntimeRequestId.make("paid-approval");
+  const requestId = RuntimeRequestId.make("runtime-request:paid:tool-1");
   const approval: PendingApproval = {
     requestId,
     requestKind: "mcp-elicitation",
@@ -2601,6 +2601,9 @@ it("shows paid tool approval heading, Mercator plan details, and spend options",
   await expect
     .element(card.getByText(/openrouter · POST \/v1\/chat\/completions × 5/))
     .toBeVisible();
+  // Payload stays tucked inside a collapsible disclosure until opened.
+  const details = card.element().querySelector("details");
+  expect(details?.open).toBe(false);
   await card.getByRole("button", { name: "Approve · up to $0.18" }).click();
   await card.getByRole("button", { name: "Decline" }).click();
   await card.getByRole("button", { name: "More approval options" }).click();
@@ -2610,6 +2613,46 @@ it("shows paid tool approval heading, Mercator plan details, and spend options",
     { requestId, decision: "decline" },
     { requestId, decision: "acceptForSession" },
   ]);
+});
+
+it("renders paid sub-agent approvals as clean prose without a nested code box", async () => {
+  setup();
+  const fixture = makeStreamingTimelineFixture();
+  const requestId = RuntimeRequestId.make("runtime-request:paid:agents:0:2000000:abc");
+  const approval: PendingApproval = {
+    requestId,
+    requestKind: "mcp-elicitation",
+    createdAt: fixture.time(6),
+    heading: "Paid sub-agents",
+    appName: "OpenRouter",
+    detail:
+      "DeepSeek Flash · 4 sub-agents\n\nBilled per token. Running sub-agents stop when the thread cap is reached.",
+    options: [
+      { decision: "decline", label: "Decline" },
+      { decision: "accept", label: "Allow $2" },
+      { decision: "acceptForSession", label: "Allow $5 in this thread" },
+    ],
+    responseCapability: "live",
+  };
+  await using screen = await renderElement(
+    <MessagesTimeline
+      {...baseProps()}
+      timelineEntries={[]}
+      pendingApprovals={[approval]}
+      canOperateThread
+      onRespondToApproval={async () => {}}
+    />,
+  );
+  const card = screen.getByRole("group", { name: "Paid sub-agents" });
+  await expect.element(card).toBeVisible();
+  await expect.element(card.getByText("DeepSeek Flash · 4 sub-agents")).toBeVisible();
+  await expect
+    .element(
+      card.getByText("Billed per token. Running sub-agents stop when the thread cap is reached."),
+    )
+    .toBeVisible();
+  expect(card.element().querySelector("code")).toBeNull();
+  await expect.element(card.getByRole("button", { name: "Allow $2" })).toBeVisible();
 });
 
 it("shows T3 Code's push hooks approval as its own question and another server's as before", async () => {

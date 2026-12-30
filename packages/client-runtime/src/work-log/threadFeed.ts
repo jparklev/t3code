@@ -777,7 +777,7 @@ function itemSummary(
     case "web_search":
       return resolve(msg("Searched the web"));
     case "approval_request":
-      return resolve(msg("Approval requested"));
+      return item.heading?.trim() || resolve(msg("Approval requested"));
     case "user_input_request":
       return resolve(msg("Input requested"));
     case "checkpoint":
@@ -842,7 +842,7 @@ function itemPreview(item: OrchestrationV2TurnItem, resolve: M, locale?: string)
     case "web_search":
       return item.patterns?.join(", ") ?? null;
     case "approval_request":
-      return item.prompt ?? null;
+      return item.heading?.trim() ? null : (item.prompt ?? null);
     case "user_input_request":
       return item.questions.map((question) => question.question).join(" · ") || null;
     case "checkpoint": {

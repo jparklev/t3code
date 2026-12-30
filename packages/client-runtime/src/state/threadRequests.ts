@@ -57,6 +57,53 @@ export async function declinePendingApprovals(
   return true;
 }
 
+export interface ParsedPaidApprovalPrompt {
+  readonly summaryLines: ReadonlyArray<string>;
+  readonly bodyNote: string | null;
+  readonly requestPayload: string | null;
+}
+
+/** Parses server-authored paid spend approval prompts into clean prose + optional collapsible payload. */
+export function parsePaidApprovalPrompt(
+  requestId: RuntimeRequestId,
+  detail: string | undefined,
+): ParsedPaidApprovalPrompt | null {
+  if (!requestId.startsWith("runtime-request:paid:")) return null;
+  const trimmed = detail?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return { summaryLines: [], bodyNote: null, requestPayload: null };
+  }
+  const requestMarker = "\n\nRequest\n";
+  const requestIndex = trimmed.indexOf(requestMarker);
+  if (requestIndex >= 0) {
+    const summaryLines = trimmed
+      .slice(0, requestIndex)
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const payload = trimmed.slice(requestIndex + requestMarker.length).trim();
+    return {
+      summaryLines,
+      bodyNote: null,
+      requestPayload: payload.length > 0 ? payload : null,
+    };
+  }
+  const blocks = trimmed
+    .split(/\n\n+/)
+    .map((block) => block.trim())
+    .filter((block) => block.length > 0);
+  const first = blocks[0] ?? "";
+  const rest = blocks.slice(1).join("\n\n");
+  return {
+    summaryLines: first
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0),
+    bodyNote: rest.length > 0 ? rest : null,
+    requestPayload: null,
+  };
+}
+
 export interface ThreadPendingApproval {
   readonly requestId: RuntimeRequestId;
   readonly requestKind: ProviderRequestKind;

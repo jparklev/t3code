@@ -3769,6 +3769,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return yield* emitProviderTurn(turn, {
             ...turn.providerTurn,
             tokenUsage: stepTokenUsage(tokens, stepWindow, yield* DateTime.now),
+            ...(turn.usage.costUsd > 0 ? { turnTokenUsage: turnTokenUsage(turn, "running") } : {}),
           });
         }
         case "session.retry.scheduled":

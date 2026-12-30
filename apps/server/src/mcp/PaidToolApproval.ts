@@ -1,14 +1,7 @@
-import { CommandId, RuntimeRequestId, type ThreadId } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2ExecutionNode,
-  OrchestrationV2RuntimeRequest,
-  OrchestrationV2TurnItem,
-} from "@t3tools/contracts/orchestrationV2";
+import { RuntimeRequestId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderApprovalOption } from "@t3tools/contracts/providerPolicy";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
@@ -17,8 +10,8 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as SpendApprovalCard from "./SpendApprovalCard.ts";
 
 const MERCATOR_HOST = "mercator.sh";
 const AMOUNT_PATTERN = /^\d+(?:\.\d{1,6})?$/;
@@ -30,7 +23,6 @@ const MAX_PLAN_PATH_CHARS = 2_048;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const THREAD_ALLOWANCE_MICRO_USD = 2_000_000;
 const MAX_PROMPT_PLAN_CHARS = 32_768;
-const POLL_INTERVAL = "250 millis";
 
 /** Known free / non-charging Mercator tools. Any other tools/call must be explicitly gated. */
 const FREE_MERCATOR_TOOLS = new Set([
@@ -181,7 +173,6 @@ function summarizePlan(
   const summaryLines = [...counts.values()].map(({ label, count }) =>
     count > 1 ? `${label} × ${count}` : label,
   );
-  // Pretty-print outside Effect via standard formatter; fallback stays valid JSON.
   const rawPlan = JSON.stringify(plan, null, 2);
   const renderedPlan =
     rawPlan.length > MAX_PROMPT_PLAN_CHARS
@@ -193,14 +184,9 @@ function summarizePlan(
   };
 }
 
-function isApprovedDecision(decision: OrchestrationV2RuntimeRequest["decision"]): boolean {
-  return decision === "accept" || decision === "acceptForSession" || decision === "acceptAlways";
-}
-
 const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const eventSink = yield* EventSink.EventSinkV2;
-  const ids = yield* IdAllocator.IdAllocatorV2;
+  const spendCard = yield* SpendApprovalCard.SpendApprovalCard;
   const digest = yield* Digest.Digest;
 
   const locks = new Map<ThreadId, Semaphore.Semaphore>();
@@ -357,13 +343,11 @@ const make = Effect.gen(function* () {
         const requestId = RuntimeRequestId.make(
           `runtime-request:paid:${Hex.encode(hashBytes).slice(0, 32)}`,
         );
-        const existing = yield* projections.getRuntimeRequest(input.threadId, requestId);
 
-        if (existing !== undefined && existing.status !== "pending") {
-          if (existing.status === "resolved" && isApprovedDecision(existing.decision)) {
-            if (existing.decision === "acceptForSession") {
-              grantThreadAllowance(input.threadId, requestId, capMicroUsd, endpointKeys);
-            }
+        const existing = yield* projections.getRuntimeRequest(input.threadId, requestId);
+        const allowance = allowances.get(input.threadId);
+        if (existing === undefined && allowance !== undefined) {
+          if (allowance.chargedRequests.has(requestId)) {
             return {
               kind: "forward",
               body: forwardedBody,
@@ -371,266 +355,66 @@ const make = Effect.gen(function* () {
               mcpToolName,
             } as const;
           }
+          if (
+            allowance.leftMicroUsd >= capMicroUsd &&
+            [...endpointKeys].every((endpoint) => allowance.endpoints.has(endpoint))
+          ) {
+            allowance.leftMicroUsd -= capMicroUsd;
+            allowance.chargedRequests.add(requestId);
+            return {
+              kind: "forward",
+              body: forwardedBody,
+              mcpMethod,
+              mcpToolName,
+            } as const;
+          }
+        }
+
+        const remainingThreadBudget =
+          allowance === undefined ? THREAD_ALLOWANCE_MICRO_USD : allowance.leftMicroUsd;
+        const options: ReadonlyArray<ProviderApprovalOption> = [
+          { decision: "decline", label: "Decline" },
+          ...(capMicroUsd <= remainingThreadBudget
+            ? [
+                {
+                  decision: "acceptForSession" as const,
+                  label: "Allow up to $2 in this thread",
+                  warning: "Later calls to these same tools can send other text without asking.",
+                },
+              ]
+            : []),
+          { decision: "accept", label: `Approve · up to $${normalizedCap}` },
+        ];
+
+        const outcome = yield* spendCard.request({
+          threadId: input.threadId,
+          run,
+          providerThread: {
+            ...providerThread,
+            providerSessionId: providerThread.providerSessionId,
+          },
+          providerTurn,
+          requestId,
+          heading: `Paid tools · up to $${normalizedCap}`,
+          appName: "Mercator",
+          prompt,
+          options,
+          ...(input.revoked === undefined ? {} : { revoked: input.revoked }),
+        });
+
+        if (outcome.kind === "revoked") return { kind: "revoked" } as const;
+        if (outcome.kind === "declined") {
           return { kind: "tool_error", rpcId, message: DECLINED_TOOL_ERROR } as const;
         }
-
-        let createdCard:
-          | {
-              readonly node: OrchestrationV2ExecutionNode;
-              readonly runtimeRequest: OrchestrationV2RuntimeRequest;
-              readonly turnItem: OrchestrationV2TurnItem;
-            }
-          | undefined;
-
-        if (existing === undefined) {
-          const allowance = allowances.get(input.threadId);
-          if (allowance !== undefined) {
-            if (allowance.chargedRequests.has(requestId)) {
-              return {
-                kind: "forward",
-                body: forwardedBody,
-                mcpMethod,
-                mcpToolName,
-              } as const;
-            }
-            if (
-              allowance.leftMicroUsd >= capMicroUsd &&
-              [...endpointKeys].every((endpoint) => allowance.endpoints.has(endpoint))
-            ) {
-              allowance.leftMicroUsd -= capMicroUsd;
-              allowance.chargedRequests.add(requestId);
-              return {
-                kind: "forward",
-                body: forwardedBody,
-                mcpMethod,
-                mcpToolName,
-              } as const;
-            }
-          }
-
-          const remainingThreadBudget =
-            allowance === undefined ? THREAD_ALLOWANCE_MICRO_USD : allowance.leftMicroUsd;
-          const now = yield* DateTime.now;
-          const ordinal = yield* projections.getNextTurnItemOrdinal(input.threadId);
-          const nodeId = ids.derive.approvalNode({ requestId });
-          const turnItemId = ids.derive.approvalTurnItem({ requestId });
-          const commandId = CommandId.make(`command:paid-tool-approval:${requestId}`);
-          const options: ReadonlyArray<ProviderApprovalOption> = [
-            { decision: "decline", label: "Decline" },
-            ...(capMicroUsd <= remainingThreadBudget
-              ? [
-                  {
-                    decision: "acceptForSession" as const,
-                    label: "Allow up to $2 in this thread",
-                    warning: "Later calls to these same tools can send other text without asking.",
-                  },
-                ]
-              : []),
-            { decision: "accept", label: `Approve · up to $${normalizedCap}` },
-          ];
-          const node: OrchestrationV2ExecutionNode = {
-            id: nodeId,
-            threadId: input.threadId,
-            runId: run.id,
-            parentNodeId: run.rootNodeId,
-            rootNodeId: run.rootNodeId ?? nodeId,
-            kind: "approval_request",
-            status: "waiting",
-            countsForRun: false,
-            providerThreadId: providerThread.id,
-            providerTurnId: providerTurn.id,
-            nativeItemRef: null,
-            runtimeRequestId: requestId,
-            checkpointScopeId: null,
-            startedAt: now,
-            completedAt: null,
-          };
-          const runtimeRequest: OrchestrationV2RuntimeRequest = {
-            id: requestId,
-            nodeId,
-            providerTurnId: providerTurn.id,
-            nativeRequestRef: null,
-            kind: "mcp-elicitation",
-            status: "pending",
-            responseCapability: {
-              type: "live",
-              providerSessionId: providerThread.providerSessionId,
-            },
-            createdAt: now,
-            resolvedAt: null,
-          };
-          const turnItem: OrchestrationV2TurnItem = {
-            id: turnItemId,
-            threadId: input.threadId,
-            runId: run.id,
-            nodeId,
-            providerThreadId: providerThread.id,
-            providerTurnId: providerTurn.id,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal,
-            status: "waiting",
-            title: null,
-            heading: `Paid tools · up to $${normalizedCap}`,
-            startedAt: now,
-            completedAt: null,
-            updatedAt: now,
-            type: "approval_request",
-            requestId,
-            requestKind: "mcp-elicitation",
-            appName: "Mercator",
-            prompt,
-            options,
-          };
-          createdCard = { node, runtimeRequest, turnItem };
-          yield* eventSink.write({
-            events: [
-              {
-                id: yield* ids.allocate.event({
-                  threadId: input.threadId,
-                  commandId: CommandId.make(`${commandId}:node`),
-                }),
-                type: "node.updated",
-                threadId: input.threadId,
-                runId: run.id,
-                nodeId,
-                providerInstanceId: run.providerInstanceId,
-                occurredAt: now,
-                payload: node,
-              },
-              {
-                id: yield* ids.allocate.event({
-                  threadId: input.threadId,
-                  commandId: CommandId.make(`${commandId}:request`),
-                }),
-                type: "runtime-request.updated",
-                threadId: input.threadId,
-                runId: run.id,
-                nodeId,
-                providerInstanceId: run.providerInstanceId,
-                occurredAt: now,
-                payload: runtimeRequest,
-              },
-              {
-                id: yield* ids.allocate.event({
-                  threadId: input.threadId,
-                  commandId: CommandId.make(`${commandId}:item`),
-                }),
-                type: "turn-item.updated",
-                threadId: input.threadId,
-                runId: run.id,
-                nodeId,
-                providerInstanceId: run.providerInstanceId,
-                occurredAt: now,
-                payload: turnItem,
-              },
-            ],
-          });
+        if (outcome.decision === "acceptForSession") {
+          grantThreadAllowance(input.threadId, requestId, capMicroUsd, endpointKeys);
         }
-
-        const waitForDecision: Effect.Effect<
-          PaidToolGateResult,
-          ProjectionStore.ProjectionStoreV2Error
-        > = Effect.gen(function* () {
-          while (true) {
-            const current = yield* projections.getRuntimeRequest(input.threadId, requestId);
-            if (current === undefined) {
-              return { kind: "tool_error", rpcId, message: DECLINED_TOOL_ERROR } as const;
-            }
-            if (current.status !== "pending") {
-              if (current.status === "resolved" && isApprovedDecision(current.decision)) {
-                if (current.decision === "acceptForSession") {
-                  grantThreadAllowance(input.threadId, requestId, capMicroUsd, endpointKeys);
-                }
-                return {
-                  kind: "forward",
-                  body: forwardedBody,
-                  mcpMethod,
-                  mcpToolName,
-                } as const;
-              }
-              return { kind: "tool_error", rpcId, message: DECLINED_TOOL_ERROR } as const;
-            }
-            yield* Effect.sleep(POLL_INTERVAL);
-          }
-        });
-
-        const cancelPending = Effect.gen(function* () {
-          const current = yield* projections.getRuntimeRequest(input.threadId, requestId);
-          if (current === undefined || current.status !== "pending") return;
-          const cancelledAt = yield* DateTime.now;
-          const commandId = CommandId.make(`command:paid-tool-approval-cancel:${requestId}`);
-          const cancelEvents = [
-            {
-              id: yield* ids.allocate.event({
-                threadId: input.threadId,
-                commandId: CommandId.make(`${commandId}:request`),
-              }),
-              type: "runtime-request.updated" as const,
-              threadId: input.threadId,
-              runId: run.id,
-              nodeId: current.nodeId,
-              providerInstanceId: run.providerInstanceId,
-              occurredAt: cancelledAt,
-              payload: {
-                ...current,
-                status: "cancelled" as const,
-                resolvedAt: cancelledAt,
-              },
-            },
-            ...(createdCard === undefined
-              ? []
-              : [
-                  {
-                    id: yield* ids.allocate.event({
-                      threadId: input.threadId,
-                      commandId: CommandId.make(`${commandId}:node`),
-                    }),
-                    type: "node.updated" as const,
-                    threadId: input.threadId,
-                    runId: run.id,
-                    nodeId: createdCard.node.id,
-                    providerInstanceId: run.providerInstanceId,
-                    occurredAt: cancelledAt,
-                    payload: {
-                      ...createdCard.node,
-                      status: "cancelled" as const,
-                      completedAt: cancelledAt,
-                    },
-                  },
-                  {
-                    id: yield* ids.allocate.event({
-                      threadId: input.threadId,
-                      commandId: CommandId.make(`${commandId}:item`),
-                    }),
-                    type: "turn-item.updated" as const,
-                    threadId: input.threadId,
-                    runId: run.id,
-                    nodeId: createdCard.node.id,
-                    providerInstanceId: run.providerInstanceId,
-                    occurredAt: cancelledAt,
-                    payload: {
-                      ...createdCard.turnItem,
-                      status: "cancelled" as const,
-                      completedAt: cancelledAt,
-                      updatedAt: cancelledAt,
-                    },
-                  },
-                ]),
-          ];
-          yield* eventSink.write({ events: cancelEvents });
-        });
-
-        if (input.revoked === undefined) {
-          return yield* waitForDecision;
-        }
-        return yield* Effect.raceFirst(
-          waitForDecision,
-          input.revoked.pipe(
-            Effect.andThen(cancelPending),
-            Effect.as({ kind: "revoked" } as const),
-          ),
-        );
+        return {
+          kind: "forward",
+          body: forwardedBody,
+          mcpMethod,
+          mcpToolName,
+        } as const;
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("paid-tool-approval.failed", {

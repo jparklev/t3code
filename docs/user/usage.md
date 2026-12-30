@@ -76,7 +76,7 @@ If Claude threads run through the hub, also [set it up to keep Claude's prompt c
 
 ## Connect OpenRouter credits
 
-Open **Settings → Providers → Usage sources → Add source → OpenRouter** (**Add usage source** on mobile), choose the environment, and enter your OpenRouter API key. T3 Code reads `/api/v1/credits` and `/api/v1/key` to display your USD credit balance and key limit in **Usage → Limits**, and shows your balance in the web/desktop thread details card and alongside subscription limits in `/usage-limits`.
+Open **Settings → Providers → Usage sources → Add source → OpenRouter** (**Add usage source** on mobile), choose the environment, and enter your OpenRouter API key. T3 Code reads `/api/v1/credits` and `/api/v1/key` to display your USD credit balance and key limit in **Usage → Limits**, and shows your balance in the web/desktop thread details card and alongside subscription limits in `/usage-limits`. When a run hits OpenRouter's out-of-credits error (`402`), the composer shows an **Add credits** link so you can top up and try again.
 
 > Non-admin inference keys and workspace-scoped management keys cannot read `/api/v1/credits` (HTTP 403); when a key still carries a spending cap, T3 Code shows the cap in **Usage → Limits**.
 

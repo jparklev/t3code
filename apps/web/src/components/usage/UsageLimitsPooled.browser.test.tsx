@@ -2,6 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { expect, it } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -87,4 +88,89 @@ it.each([
     default: await popoverBadge(/12% left/, "12%"),
     second: await popoverBadge(/100% left/, "100%"),
   }).toEqual({ default: defaultBadge, second: secondBadge });
+});
+
+it("renders Mercator wallet and OpenRouter balance cards with cap bars and expiry", async () => {
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <UsageLimitsPooled
+        now={now}
+        presentations={
+          new Map([
+            [
+              EnvironmentId.make("primary"),
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: {
+                  providers: [],
+                  usageLimitSources: [
+                    {
+                      id: UsageLimitSourceId.make("mcp:mercator"),
+                      kind: "http",
+                      label: "Mercator",
+                      checkedAt: "2026-01-01T00:00:00.000Z",
+                      accounts: [],
+                      quotaAccounts: [
+                        {
+                          id: "wallet",
+                          label: "0x3b09…d33f",
+                          manageUrl: "https://mercator.sh/account",
+                          expiresAt: "2027-01-25T03:38:48.000Z",
+                          balances: [
+                            { unit: "MACH", amount: 4.99 },
+                            { unit: "USDC.e", amount: 0.5 },
+                          ],
+                          windows: [
+                            {
+                              id: "mercator:mach",
+                              kind: "other",
+                              label: "50 MACH limit",
+                              usedPercent: 1,
+                              resetsAt: "2027-01-25T03:38:48.000Z",
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                    {
+                      id: UsageLimitSourceId.make("http-openrouter"),
+                      kind: "http",
+                      label: "OpenRouter",
+                      checkedAt: "2026-01-01T00:00:00.000Z",
+                      accounts: [],
+                      quotaAccounts: [
+                        {
+                          id: "openrouter",
+                          label: "Credits",
+                          manageUrl: "https://openrouter.ai/settings/credits",
+                          balances: [{ unit: "USD", amount: 7.42 }],
+                          windows: [
+                            {
+                              id: "openrouter:limit",
+                              kind: "other",
+                              label: "$20 limit",
+                              usedPercent: 25,
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          ])
+        }
+      />
+    </RegistryContext.Provider>,
+  );
+
+  await expect.element(screen.getByText("Mercator")).toBeVisible();
+  await expect.element(screen.getByText("0x3b09…d33f")).toBeVisible();
+  await expect.element(screen.getByText("4.99 MACH · 0.50 USDC.e")).toBeVisible();
+  await expect.element(screen.getByText("50 MACH limit")).toBeVisible();
+  await expect.element(screen.getByText(/Access expires/)).toBeVisible();
+  await expect.element(screen.getByText("OpenRouter")).toBeVisible();
+  await expect.element(screen.getByText("$7.42")).toBeVisible();
+  await expect.element(screen.getByText("$20 limit")).toBeVisible();
 });

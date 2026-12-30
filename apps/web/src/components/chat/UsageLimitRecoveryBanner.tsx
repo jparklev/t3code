@@ -12,10 +12,13 @@ import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-ex
 import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
+  OPENROUTER_CREDITS_CODE,
+  OPENROUTER_CREDITS_URL,
 } from "@t3tools/shared/usageLimits";
-import { GaugeIcon } from "lucide-react";
+import { CoinsIcon, ExternalLinkIcon, GaugeIcon } from "lucide-react";
 import { useState } from "react";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
+import { ensureLocalApi } from "../../localApi";
 import { OpenAI } from "../Icons";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
 import { Button, InlineButton } from "../ui/button";
@@ -116,6 +119,40 @@ function usageLimitRecoveryBannerItem(
             ? resolve(msg`Reset ${{ time: formattedTime }}`)
             : resolve(msg`Resets ${{ time: formattedTime }}`)
         : resolve(msg("Reset time unavailable; retry manually"));
+  if (errorCode === OPENROUTER_CREDITS_CODE) {
+    return {
+      id: `usage-limit-recovery:${runId}`,
+      variant: "warning",
+      group: "environment",
+      icon: <CoinsIcon aria-hidden="true" />,
+      title: resolve(msg("OpenRouter is out of credits")),
+      description: resolve(msg("Add credits, then try again.")),
+      actions: (
+        <>
+          {recoveryActions}
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() =>
+              void ensureLocalApi()
+                .shell.openExternal(OPENROUTER_CREDITS_URL)
+                .catch(() => {
+                  toastManager.add({
+                    type: "error",
+                    title: resolve(
+                      msg("Could not open OpenRouter. Go to openrouter.ai/settings/credits."),
+                    ),
+                  });
+                })
+            }
+          >
+            <T>Add credits</T>
+            <ExternalLinkIcon className="size-3.5" aria-hidden="true" />
+          </Button>
+        </>
+      ),
+    };
+  }
   if (!chatGptLimit) {
     return {
       id: `usage-limit-recovery:${runId}`,

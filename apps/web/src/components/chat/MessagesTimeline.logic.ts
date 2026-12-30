@@ -134,6 +134,9 @@ function singleToolCallLabel(entry: WorkLogEntry, resolve: MessageResolver): str
   const toolPresentation = resolveWorkEntryToolPresentation(entry, "completed", resolve);
   if (toolPresentation) return toolPresentation.displayName;
   const item = entry.structuredPayload;
+  if (item?.type === "approval_request" && item.heading?.trim()) {
+    return item.heading.trim();
+  }
   const title =
     item?.type === "dynamic_tool"
       ? dynamicToolTitle(item.toolName, item.input, item.title, resolve)
@@ -208,6 +211,9 @@ export function workEntryDisplayLabel(
   const providerRetry =
     entry.projectedItem?.item.type === "error" && entry.projectedItem.item.retry !== undefined;
   const item = entry.structuredPayload;
+  if (item?.type === "approval_request" && item.heading?.trim()) {
+    return item.heading.trim();
+  }
   const title =
     item?.type === "dynamic_tool"
       ? dynamicToolTitle(item.toolName, item.input, item.title, resolve)

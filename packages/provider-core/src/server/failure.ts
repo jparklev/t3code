@@ -1,4 +1,5 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import { OPENROUTER_CREDITS_CODE } from "@t3tools/shared/usageLimits";
 
 import type {
   NodeId,
@@ -53,6 +54,10 @@ const REQUEST_TOO_LARGE_STATUS = /^\s*(?:(?:API Error|Error|HTTP|status)(?:\s*:)
 const REQUEST_TOO_LARGE_REASON = /\b(?:Request Entity|Payload|Content) Too Large\b/u;
 const REQUEST_TOO_LARGE_MESSAGE =
   "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.";
+// OpenRouter's 402 insufficient-credits errors link to the credits page; key-limit errors link to /settings/keys.
+const OPENROUTER_CREDITS = /\bopenrouter\.ai\/(?:settings\/)?credits\b/iu;
+// Temporary concurrent-spend 402s send Retry-After and clear on their own.
+const OPENROUTER_INFLIGHT = /\bin-flight\b/iu;
 
 const PROVIDER_FAILURE_CATEGORIES: Partial<
   Record<string, { readonly summary: string; readonly guidance: string }>
@@ -401,18 +406,26 @@ export function makeProviderFailure(input: {
   const rawMessage = requestTooLarge
     ? REQUEST_TOO_LARGE_MESSAGE
     : (quoted ?? curated.known ?? curated.category ?? DEFAULT_PROVIDER_FAILURE_MESSAGE);
+  const openRouterCredits =
+    !requestTooLarge &&
+    OPENROUTER_CREDITS.test(rawMessage) &&
+    !OPENROUTER_INFLIGHT.test(rawMessage);
   const message = boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
-  const rawCode = input.code ?? stringField(input.cause, "code") ?? curated.code ?? null;
+  const failureClass = openRouterCredits ? "usage_limit" : (input.class ?? "unknown");
+  const rawCode = openRouterCredits
+    ? OPENROUTER_CREDITS_CODE
+    : (input.code ?? stringField(input.cause, "code") ?? curated.code ?? null);
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
   const verificationUrl = Option.getOrUndefined(decodeVerificationUrl(input.verificationUrl));
 
   return {
-    class: input.class ?? "unknown",
+    class: failureClass,
     message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
     code,
-    retryable: requestTooLarge ? false : (input.retryable ?? null),
-    ...(input.class === "usage_limit" &&
+    retryable: requestTooLarge || openRouterCredits ? false : (input.retryable ?? null),
+    ...(!openRouterCredits &&
+    failureClass === "usage_limit" &&
     input.resetAt != null &&
     Number.isFinite(Date.parse(input.resetAt))
       ? { resetAt: DateTime.formatIso(DateTime.makeUnsafe(input.resetAt)) }

@@ -38,6 +38,7 @@ import * as ThreadHandoff from "../src/peer/handoff/ThreadHandoff.ts";
 import * as PeerForwarding from "../src/peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../src/peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../src/peer/PeerLinks.ts";
+import * as PaidSubagents from "../src/mcp/PaidSubagents.ts";
 import * as PeerMcpClient from "../src/peer/PeerMcpClient.ts";
 import * as RemoteDelegation from "../src/peer/RemoteDelegation.ts";
 import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
@@ -160,8 +161,9 @@ const layerLaunch = ThreadLaunch.layer.pipe(Layer.provideMerge(layerProjectOrche
  * environment's own SQLite database, settings, secrets, orchestration, and peer-link layers.
  * Tests that customize a service can provide their override before providing this layer.
  */
-export const layerMcpToolkitSupport = ScheduledTaskService.layer.pipe(
-  Layer.provideMerge(layerLaunch),
+export const layerMcpToolkitSupport = Layer.mergeAll(
+  ScheduledTaskService.layer.pipe(Layer.provideMerge(layerLaunch)),
+  PaidSubagents.layerNoop,
 );
 
 const defaultEnvironmentDescriptor: ExecutionEnvironmentDescriptor = {

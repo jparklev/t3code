@@ -4,6 +4,7 @@ import {
   approvalTextParts,
   FULL_ACCESS_OVERRIDE_QUESTION,
   fullAccessOverrideExplanation,
+  parsePaidApprovalPrompt,
   PROJECT_APPROVAL_LABEL,
   PUSH_HOOKS_APPROVAL_QUESTION,
   pushHooksApprovalRows,
@@ -206,7 +207,11 @@ export function PendingApprovalCard(props: {
   const warning = options.find((option) => option.warning)?.warning;
   const canRespond = approval.responseCapability === "live";
   const { pushHooks } = approval;
-  const detail = !pushHooks && approval.detail ? approvalTextParts(approval.detail) : null;
+  const paidPrompt = pushHooks
+    ? null
+    : parsePaidApprovalPrompt(approval.requestId, approval.detail);
+  const detailSource = paidPrompt ? paidPrompt.requestPayload : approval.detail;
+  const detail = !pushHooks && detailSource ? approvalTextParts(detailSource) : null;
   const detailText = (parts: ReadonlyArray<{ readonly text: string }>) =>
     parts.map((part) => part.text).join("");
   return (
@@ -217,6 +222,20 @@ export function PendingApprovalCard(props: {
           ? m(PUSH_HOOKS_APPROVAL_QUESTION)
           : (approval.heading ?? approval.appName ?? approval.requestKind)}
       </Text>
+      {paidPrompt ? (
+        <View layout={{ gap: 4 }}>
+          {paidPrompt.summaryLines.length > 0 ? (
+            <Text fontSize={14} fontWeight="medium" lineHeight={20} color={theme.foreground}>
+              {paidPrompt.summaryLines.join("\n")}
+            </Text>
+          ) : null}
+          {paidPrompt.bodyNote ? (
+            <Text fontSize={12} lineHeight={18} color={theme.muted}>
+              {paidPrompt.bodyNote}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
       {pushHooks ? (
         <View layout={{ gap: 6 }}>
           {pushHooksApprovalRows(pushHooks, m).map((row) => (

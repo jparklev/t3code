@@ -312,7 +312,7 @@ interface OpenPiSubagentTask {
 
 interface ActivePiTurn {
   readonly turnInput: ProviderAdapter.ProviderAdapterTurnInput;
-  readonly providerTurn: OrchestrationV2ProviderTurn;
+  providerTurn: OrchestrationV2ProviderTurn;
   readonly startedAt: DateTime.Utc;
   readonly itemOrdinals: Map<string, number>;
   nextItemOrdinal: number;
@@ -344,8 +344,10 @@ interface ActivePiTurn {
     cacheRead: number;
     cacheWrite: number;
     output: number;
-    billedUsd: number;
-    unbilled: boolean;
+    costUsd: number;
+    sawBilled: boolean;
+    estimated: boolean;
+    emittedCostUsd: number;
   };
   usedSubagents: boolean;
   settleProbeGeneration: number;
@@ -1012,15 +1014,15 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         if (!zeroTokenError) {
           const cost = recordField(usage, "cost");
           const total = recordField(cost, "total");
-          if (
-            recordField(cost, "totalFromProvider") === true &&
-            typeof total === "number" &&
-            Number.isFinite(total) &&
-            total >= 0
-          ) {
-            turn.usage.billedUsd += total;
+          if (typeof total === "number" && Number.isFinite(total) && total >= 0) {
+            turn.usage.costUsd += total;
+            if (recordField(cost, "totalFromProvider") === true) {
+              turn.usage.sawBilled = true;
+            } else {
+              turn.usage.estimated = true;
+            }
           } else {
-            turn.usage.unbilled = true;
+            turn.usage.estimated = true;
           }
         }
         if (input === undefined || output === undefined) return;
@@ -1052,9 +1054,14 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           cacheCreationTokens: usage.cacheWrite,
           outputTokens: usage.output,
           hasSubagents: turn.usedSubagents,
-          ...(usage.unbilled || usage.billedUsd <= 0
-            ? {}
-            : { cost: { usd: usage.billedUsd, source: "billed" as const } }),
+          ...(usage.sawBilled && usage.costUsd > 0
+            ? {
+                cost: {
+                  usd: usage.costUsd,
+                  source: usage.estimated ? ("estimated" as const) : ("billed" as const),
+                },
+              }
+            : {}),
         };
       };
 
@@ -1195,21 +1202,37 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           }
           turn.lastLiveUsedTokens = usedTokens;
           const updatedAt = yield* DateTime.now;
+          turn.providerTurn = {
+            ...turn.providerTurn,
+            tokenUsage: {
+              usedTokens,
+              maxTokens: contextWindow,
+              ...turn.lastMessageUsage,
+              updatedAt: DateTime.formatIso(updatedAt),
+            },
+          };
           yield* emit({
             type: "provider_turn.updated",
             driver: PI_PROVIDER,
             threadId: turn.turnInput.threadId,
-            providerTurn: {
-              ...turn.providerTurn,
-              tokenUsage: {
-                usedTokens,
-                maxTokens: contextWindow,
-                ...turn.lastMessageUsage,
-                updatedAt: DateTime.formatIso(updatedAt),
-              },
-            },
+            providerTurn: turn.providerTurn,
           });
         });
+
+      const reportLiveCost = Effect.fnUntraced(function* (turn: ActivePiTurn) {
+        if (!turn.usage.sawBilled || turn.usage.costUsd <= turn.usage.emittedCostUsd) return;
+        turn.usage.emittedCostUsd = turn.usage.costUsd;
+        turn.providerTurn = {
+          ...turn.providerTurn,
+          turnTokenUsage: turnTokenUsage(turn, "running"),
+        };
+        yield* emit({
+          type: "provider_turn.updated",
+          driver: PI_PROVIDER,
+          threadId: turn.turnInput.threadId,
+          providerTurn: turn.providerTurn,
+        });
+      });
 
       const baseItemFields = (
         turn: ActivePiTurn,
@@ -2752,6 +2775,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             // Some providers stream zero usage and report it only on the finished message, whose
             // totalTokens is the context Pi compares to its compaction point.
             yield* reportLiveUsage(turn, recordField(message, "usage"));
+            yield* reportLiveCost(turn);
             return;
           }
           case "tool_execution_start":
@@ -4446,8 +4470,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                 cacheRead: 0,
                 cacheWrite: 0,
                 output: 0,
-                billedUsd: 0,
-                unbilled: false,
+                costUsd: 0,
+                sawBilled: false,
+                estimated: false,
+                emittedCostUsd: 0,
               },
               usedSubagents: false,
               settleProbeGeneration: 0,

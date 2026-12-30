@@ -34,6 +34,7 @@ import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as McpSignInNotices from "./McpSignInNotices.ts";
 import * as PaidToolApproval from "./PaidToolApproval.ts";
+import * as SpendApprovalCard from "./SpendApprovalCard.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -357,6 +358,7 @@ const handlerFor = (
           Layer.provide(McpSignInNotices.layer.pipe(Layer.provide(layerServices))),
           Layer.provide(
             PaidToolApproval.layer.pipe(
+              Layer.provide(SpendApprovalCard.layer.pipe(Layer.provide(layerServices))),
               Layer.provide(layerServices),
               Layer.provide(NodeCrypto.layer),
             ),

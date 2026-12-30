@@ -112,6 +112,25 @@ export type DynamicToolTitle =
   | { readonly kind: "run-javascript" }
   | { readonly kind: "skill"; readonly name: string };
 
+const MERCATOR_PLAN_TOOL = /(?:^|[^a-z])(create_job|quote_plan)$/u;
+
+function mercatorPlanSummary(input: unknown): string | undefined {
+  const plan = asRecord(asRecord(input)?.plan);
+  if (!Array.isArray(plan?.nodes) || plan.nodes.length === 0) return undefined;
+  const counts = new Map<string, number>();
+  for (const raw of plan.nodes) {
+    const node = asRecord(raw);
+    const serviceId = asTrimmedString(node?.serviceId);
+    if (!serviceId || !asTrimmedString(node?.method) || !asTrimmedString(node?.path)) {
+      return undefined;
+    }
+    counts.set(serviceId, (counts.get(serviceId) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([serviceId, count]) => (count > 1 ? `${serviceId} ×${count}` : serviceId))
+    .join(", ");
+}
+
 export function describeDynamicToolTitle(
   toolName: string | null | undefined,
   input: unknown,
@@ -128,6 +147,16 @@ export function describeDynamicToolTitle(
     return dynamicToolSurface(toolName, input) === "computer"
       ? { kind: "computer-use" }
       : { kind: "run-javascript" };
+  }
+  const mercatorAction = toolName ? MERCATOR_PLAN_TOOL.exec(toolName)?.[1] : undefined;
+  if (mercatorAction !== undefined) {
+    const summary = mercatorPlanSummary(input);
+    if (summary !== undefined) {
+      return {
+        kind: "title",
+        title: mercatorAction === "quote_plan" ? `Quote · ${summary}` : `Mercator · ${summary}`,
+      };
+    }
   }
   const skill = claudeSkillInvocation(toolName, input);
   return skill === undefined ? undefined : { kind: "skill", name: skill.name };

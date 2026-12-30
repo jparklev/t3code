@@ -24,6 +24,8 @@ import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { replaceThreadLinks, threadLinkCandidates } from "@t3tools/shared/threadLinks";
 import * as DateTime from "effect/DateTime";
 
+import { formatMercatorJobOutput, formatMercatorPlanInput } from "./mercatorJob.ts";
+
 const MAX_TEXT_BLOCK_DEPTH = 4;
 
 export function threadReadTarget(
@@ -322,6 +324,10 @@ export function toolCallLines(input: {
     return { command: command || null, args: null, argsText: null };
   }
   const args = input.args;
+  const mercatorPlan = formatMercatorPlanInput(args);
+  if (mercatorPlan !== null) {
+    return { command: null, args: null, argsText: mercatorPlan };
+  }
   if (isRecord(args) && !isSummarizedValue(args)) {
     const entries = Object.entries(args).flatMap(([key, value]): ToolArgument[] => {
       if (value === undefined) return [];
@@ -395,6 +401,8 @@ export function turnItemNeedsDetailFetch(item: OrchestrationV2TurnItem): boolean
 function dynamicToolOutputText(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>,
 ): string | null {
+  const mercator = formatMercatorJobOutput(item.toolName, item.output);
+  if (mercator !== null) return mercator;
   const output = item.output;
   // Text output is already readable; only a structured read would print as JSON.
   if (textFromBlocks(output, 0, []) === null) {
