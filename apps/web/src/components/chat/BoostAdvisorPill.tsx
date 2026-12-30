@@ -7,7 +7,7 @@ import {
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { SpendSnapshot } from "@t3tools/contracts/spend";
 import { useGT, useMessages } from "gt-react";
-import { XIcon, ZapIcon } from "lucide-react";
+import { RocketIcon, XIcon } from "lucide-react";
 import { useAtom } from "@effect/atom-react";
 
 import { useFormattingLocale } from "../../i18n/I18nProvider";
@@ -67,7 +67,7 @@ export function BoostAdvisorPillView({
           });
         }}
       >
-        <ZapIcon aria-hidden className="size-3.5" />
+        <RocketIcon aria-hidden className="size-3.5" />
         <span className="truncate">{label}</span>
       </Button>
       <Button

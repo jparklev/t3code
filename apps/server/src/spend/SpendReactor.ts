@@ -370,7 +370,16 @@ const make = Effect.gen(function* () {
         const isOpenRouter = manageUrl?.includes("openrouter.ai") === true;
         const isMercator = manageUrl?.includes("mercator.sh") === true;
         if (!isOpenRouter && !isMercator) continue;
-        const primaryBalance = account.balances?.[0];
+        const primaryBalance = account.balances?.reduce<
+          NonNullable<typeof account.balances>[number] | undefined
+        >(
+          (best, next) =>
+            !best ||
+            (next.amount ?? Number.NEGATIVE_INFINITY) > (best.amount ?? Number.NEGATIVE_INFINITY)
+              ? next
+              : best,
+          undefined,
+        );
         if (!primaryBalance) continue;
         balances.push({
           source: isOpenRouter ? "openrouter" : "mercator",

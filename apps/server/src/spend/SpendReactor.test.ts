@@ -29,6 +29,7 @@ import * as SpendLedger from "./SpendLedger.ts";
 import * as SpendReactor from "./SpendReactor.ts";
 import * as TempoChannel from "./TempoChannel.ts";
 import { TempoWallet } from "./TempoWallet.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 
 interface FakeThreadMeta {
   readonly id: ThreadId;
@@ -756,5 +757,38 @@ describe("SpendReactor", () => {
           expect((yield* settings.getSettings).providerInstances[piId]).toBeUndefined();
         }).pipe(Effect.provide(disabledLayer));
       }),
+  );
+
+  it.effect(
+    "prefers the highest positive Mercator token balance over a zero-balance first token",
+    () => {
+      const { layer } = makeReactorTestLayer([]);
+      const usageLimits = Layer.succeed(UsageLimitSources.UsageLimitSources, {
+        current: Effect.succeed([
+          {
+            id: "mcp:mercator",
+            quotaAccounts: [
+              {
+                id: "wallet",
+                label: "0x3B09…d33F",
+                manageUrl: "https://mercator.sh/account",
+                windows: [],
+                balances: [
+                  { unit: "MACH", amount: 0 },
+                  { unit: "USDC.e", amount: 3.45 },
+                ],
+              },
+            ],
+          },
+        ]),
+      } as never);
+      return Effect.gen(function* () {
+        const reactor = yield* SpendReactor.SpendReactor;
+        const snap = yield* reactor.snapshot();
+        const mercator = snap.balances.find((b) => b.source === "mercator");
+        expect(mercator?.availableUsd).toBe(3.45);
+        expect(mercator?.unit).toBe("USDC.e");
+      }).pipe(Effect.provide(layer.pipe(Layer.provide(usageLimits))));
+    },
   );
 });
