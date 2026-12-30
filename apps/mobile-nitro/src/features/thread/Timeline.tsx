@@ -103,6 +103,7 @@ import {
 import { resolveV2ItemSupport } from "@t3tools/client-runtime/state/item-support";
 import {
   formatTurnSpendCost,
+  isTempoTransactionUrl,
   summarizeTurnSpend,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
@@ -1109,7 +1110,13 @@ const AssistantSpend = memo(function AssistantSpend(props: {
       .join("\n");
     const urls: Array<string> = [firstReceipt.url];
     const actions: Array<{ readonly title: string; readonly style?: "default" | "cancel" }> = [
-      { title: m(turnSpendCopy.viewReceipt) },
+      {
+        title: m(
+          isTempoTransactionUrl(firstReceipt.url)
+            ? turnSpendCopy.viewTransaction
+            : turnSpendCopy.viewReceipt,
+        ),
+      },
     ];
     const firstTx = firstReceipt.transactionUrls[0];
     if (firstTx) {

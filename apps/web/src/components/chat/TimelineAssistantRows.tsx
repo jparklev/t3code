@@ -17,6 +17,7 @@ import {
 import { formatCostUsd, formatTokens } from "@t3tools/shared/usageFormat";
 import {
   formatTurnSpendCost,
+  isTempoTransactionUrl,
   summarizeTurnSpend,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
@@ -450,7 +451,13 @@ function AssistantSpend({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
                     >
-                      <span>{m(turnSpendCopy.viewReceipt)}</span>
+                      <span>
+                        {m(
+                          isTempoTransactionUrl(receipt.url)
+                            ? turnSpendCopy.viewTransaction
+                            : turnSpendCopy.viewReceipt,
+                        )}
+                      </span>
                       <ExternalLinkIcon className="size-3" />
                     </a>
                     {receipt.transactionUrls.map((txUrl, index) => (

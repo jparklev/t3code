@@ -187,6 +187,7 @@ import {
 } from "react";
 import {
   formatTurnSpendCost,
+  isTempoTransactionUrl,
   summarizeTurnSpend,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
@@ -668,7 +669,11 @@ function AssistantSpend(props: {
                   title={`${serviceLabel} · ${formatCostUsd(receipt.usd, locale)}`}
                 >
                   <ListActionRow
-                    label={m(turnSpendCopy.viewReceipt)}
+                    label={m(
+                      isTempoTransactionUrl(receipt.url)
+                        ? turnSpendCopy.viewTransaction
+                        : turnSpendCopy.viewReceipt,
+                    )}
                     onPress={() => {
                       setReceiptsOpen(false);
                       void Linking.openURL(receipt.url);

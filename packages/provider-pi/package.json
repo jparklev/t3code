@@ -13,7 +13,9 @@
     "@t3tools/contracts": "workspace:*",
     "@t3tools/provider-core": "workspace:*",
     "@t3tools/shared": "workspace:*",
-    "effect": "catalog:"
+    "effect": "catalog:",
+    "mppx": "^0.24.2",
+    "viem": "^2.58.15"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",

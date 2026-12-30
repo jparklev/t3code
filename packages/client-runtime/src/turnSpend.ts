@@ -110,6 +110,12 @@ export function formatTurnSpendCost(cost: TurnSpendCost, locale?: string): strin
   return `${cost.source === "estimated" ? "≈" : ""}${formatCostUsd(cost.usd, locale)}`;
 }
 
+const TEMPO_TX_URL_PATTERN = /^https:\/\/explore(?:\.(?:testnet|moderato))?\.tempo\.xyz\/tx\//;
+
+export function isTempoTransactionUrl(url: string): boolean {
+  return TEMPO_TX_URL_PATTERN.test(url);
+}
+
 export const turnSpendCopy = {
   billedLabel: msg("Billed by provider"),
   estimatedLabel: msg("Estimated from list price"),
