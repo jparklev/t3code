@@ -362,6 +362,38 @@ export function mergeOlderSubagentsIntoProjection(
   return { ...projection, subagents: [...added, ...projection.subagents] };
 }
 
+/** Adds older run attempts and ended provider turns; held records are newer and stay. */
+export function mergeOlderTurnRecordsIntoProjection(
+  projection: OrchestrationV2ThreadProjection,
+  olderAttempts: ReadonlyArray<OrchestrationV2ThreadProjection["attempts"][number]> | undefined,
+  olderProviderTurns:
+    | ReadonlyArray<OrchestrationV2ThreadProjection["providerTurns"][number]>
+    | undefined,
+): OrchestrationV2ThreadProjection {
+  const heldAttempts = olderAttempts?.length
+    ? new Set(projection.attempts.map((attempt) => attempt.id))
+    : null;
+  const addedAttempts =
+    heldAttempts === null || !olderAttempts
+      ? []
+      : olderAttempts.filter((attempt) => !heldAttempts.has(attempt.id));
+  const heldTurns = olderProviderTurns?.length
+    ? new Set(projection.providerTurns.map((turn) => turn.id))
+    : null;
+  const addedTurns =
+    heldTurns === null || !olderProviderTurns
+      ? []
+      : olderProviderTurns.filter((turn) => !heldTurns.has(turn.id));
+  if (addedAttempts.length === 0 && addedTurns.length === 0) return projection;
+  return {
+    ...projection,
+    ...(addedAttempts.length === 0 ? {} : { attempts: [...addedAttempts, ...projection.attempts] }),
+    ...(addedTurns.length === 0
+      ? {}
+      : { providerTurns: [...addedTurns, ...projection.providerTurns] }),
+  };
+}
+
 function messageFromHistoryTurnItem(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2ConversationMessage | null {

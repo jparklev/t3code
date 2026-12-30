@@ -27,6 +27,7 @@ import {
   resolveModelFavoriteSlug,
   resolveModelPreferences,
 } from "@t3tools/shared/serverSettings";
+import { formatModelPricing } from "@t3tools/client-runtime/turn-spend";
 import { T3UIKit } from "app-t3uikit";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
@@ -394,6 +395,11 @@ function ModelRowView(props: MainRowMap["model"]) {
             {props.option.notice ? (
               <Text fontSize={13} color={theme.muted}>
                 {props.option.notice}
+              </Text>
+            ) : null}
+            {props.option.pricing ? (
+              <Text fontSize={12} color={theme.muted}>
+                {formatModelPricing(props.option.pricing)}
               </Text>
             ) : null}
           </View>
@@ -863,6 +869,8 @@ function ModelPickerContent() {
             left.data.option.isDefault === right.data.option.isDefault &&
             left.data.option.isLegacy === right.data.option.isLegacy &&
             left.data.option.notice === right.data.option.notice &&
+            left.data.option.pricing?.input === right.data.option.pricing?.input &&
+            left.data.option.pricing?.output === right.data.option.pricing?.output &&
             left.data.selected === right.data.selected &&
             left.data.favorite === right.data.favorite &&
             left.data.showProvider === right.data.showProvider,

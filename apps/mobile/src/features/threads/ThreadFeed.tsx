@@ -186,7 +186,14 @@ import {
   type SetStateAction,
 } from "react";
 import {
+  formatTurnSpendCost,
+  summarizeTurnSpend,
+  turnSpendCopy,
+} from "@t3tools/client-runtime/turn-spend";
+import { formatCostUsd } from "@t3tools/shared/usageFormat";
+import {
   Image,
+  Linking,
   ScrollView,
   Platform,
   type LayoutChangeEvent,
@@ -605,6 +612,85 @@ function UserMessageCopyButton(props: {
     >
       {button}
     </Menu>
+  );
+}
+
+function AssistantSpend(props: {
+  readonly environmentId: EnvironmentId;
+  readonly iconColor: ColorValue;
+  readonly projectedItem: OrchestrationV2ProjectedTurnItem;
+}) {
+  const support = useV2ItemSupport({
+    environmentId: props.environmentId,
+    sourceThreadId: props.projectedItem.sourceThreadId,
+    sourceItemId: props.projectedItem.sourceItemId,
+  });
+  const m = useMessages();
+  const locale = useFormattingLocale();
+  const [receiptsOpen, setReceiptsOpen] = useState(false);
+  const spend = summarizeTurnSpend(support.providerTurns);
+  if (spend.cost === null && spend.receipts.length === 0) return null;
+
+  const formattedReceiptsTotal = formatCostUsd(spend.receiptsUsd, locale);
+
+  return (
+    <>
+      {spend.cost !== null ? (
+        <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
+          {formatTurnSpendCost(spend.cost, locale)}
+        </Text>
+      ) : null}
+      {spend.receipts.length > 0 ? (
+        <Pressable
+          accessibilityLabel={`${m(turnSpendCopy.receiptsLabel)}, ${formattedReceiptsTotal}`}
+          accessibilityRole="button"
+          className="flex-row items-center gap-1 rounded-md px-1.5 py-1 active:opacity-60"
+          onPress={() => setReceiptsOpen(true)}
+        >
+          <SymbolView name="doc.text" size={12} tintColor={props.iconColor} />
+          <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
+            {formattedReceiptsTotal}
+          </Text>
+        </Pressable>
+      ) : null}
+      {receiptsOpen ? (
+        <Sheet title={m(turnSpendCopy.receiptsLabel)} onClose={() => setReceiptsOpen(false)}>
+          <ScrollView
+            contentInsetAdjustmentBehavior="automatic"
+            contentContainerStyle={{ padding: 20, gap: 16 }}
+          >
+            {spend.receipts.map((receipt) => {
+              const serviceLabel =
+                receipt.services.length > 0 ? receipt.services.join(", ") : "Mercator";
+              return (
+                <ListSection
+                  key={receipt.url}
+                  title={`${serviceLabel} · ${formatCostUsd(receipt.usd, locale)}`}
+                >
+                  <ListActionRow
+                    label={m(turnSpendCopy.viewReceipt)}
+                    onPress={() => {
+                      setReceiptsOpen(false);
+                      void Linking.openURL(receipt.url);
+                    }}
+                  />
+                  {receipt.transactionUrls.map((txUrl) => (
+                    <ListActionRow
+                      key={txUrl}
+                      label={m(turnSpendCopy.viewTransaction)}
+                      onPress={() => {
+                        setReceiptsOpen(false);
+                        void Linking.openURL(txUrl);
+                      }}
+                    />
+                  ))}
+                </ListSection>
+              );
+            })}
+          </ScrollView>
+        </Sheet>
+      ) : null}
+    </>
   );
 }
 
@@ -2321,6 +2407,13 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
             iconSize={props.replyActionSize.icon}
             windowsDrivePaths={props.markdownLinkHandlers.windowsDrivePaths}
           />
+          {message.projectedItem ? (
+            <AssistantSpend
+              environmentId={props.environmentId}
+              iconColor={iconSubtleColor}
+              projectedItem={message.projectedItem}
+            />
+          ) : null}
           <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
             {props.formatMessageTime(message.updatedAt)}
           </Text>

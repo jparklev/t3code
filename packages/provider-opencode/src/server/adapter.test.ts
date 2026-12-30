@@ -1415,6 +1415,7 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
                 outputTokens: 14,
                 reasoningTokens: 4,
                 hasSubagents: false,
+                cost: { usd: 0.02, source: "estimated" },
               },
         );
         if (ending === "completed")

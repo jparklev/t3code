@@ -94,6 +94,33 @@ export function formatUsd(value: number, locale?: string): string {
   return numberFormatter(formatLocale(locale), true).format(value);
 }
 
+const subCentFormatters = new Map<string, Intl.NumberFormat>();
+
+function subCentFormatter(locale: string): Intl.NumberFormat {
+  let formatter = subCentFormatters.get(locale);
+  if (formatter === undefined) {
+    formatter = new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: 4,
+      maximumFractionDigits: 4,
+    });
+    subCentFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
+
+export function formatCostUsd(value: number, locale?: string): string {
+  const resolvedLocale = formatLocale(locale);
+  if (value > 0 && value < 0.0001) {
+    return `<${subCentFormatter(resolvedLocale).format(0.0001)}`;
+  }
+  if (value < 0.01) {
+    return subCentFormatter(resolvedLocale).format(value);
+  }
+  return numberFormatter(resolvedLocale, true).format(value);
+}
+
 export function formatCount(value: number, locale?: string): string {
   return numberFormatter(formatLocale(locale), false).format(Math.round(value));
 }

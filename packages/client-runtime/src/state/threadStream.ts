@@ -13,6 +13,7 @@ import {
   mergeOlderHistoryIntoProjection,
   mergeOlderMessagesIntoProjection,
   mergeOlderSubagentsIntoProjection,
+  mergeOlderTurnRecordsIntoProjection,
   mergeRestoredHistoryMessagesIntoProjection,
 } from "./threadHistoryMerge.ts";
 
@@ -110,21 +111,28 @@ export function applyThreadHistoryPage(
 /** Adds older timeline rows, subagents, and messages, with the cursor that follows them. */
 export function prependThreadHistory(
   state: ThreadStreamState,
-  history: Pick<OrchestrationV2ThreadHistoryPage, "items" | "subagents" | "messages">,
+  history: Pick<
+    OrchestrationV2ThreadHistoryPage,
+    "items" | "subagents" | "messages" | "attempts" | "providerTurns"
+  >,
   nextCursor: string | null,
 ): ThreadStreamState {
   if (state.projection === null) return state;
   return {
     ...state,
-    projection: mergeRestoredHistoryMessagesIntoProjection(
-      mergeOlderMessagesIntoProjection(
-        mergeOlderSubagentsIntoProjection(
-          mergeOlderHistoryIntoProjection(state.projection, history.items),
-          history.subagents,
+    projection: mergeOlderTurnRecordsIntoProjection(
+      mergeRestoredHistoryMessagesIntoProjection(
+        mergeOlderMessagesIntoProjection(
+          mergeOlderSubagentsIntoProjection(
+            mergeOlderHistoryIntoProjection(state.projection, history.items),
+            history.subagents,
+          ),
+          history.messages,
         ),
-        history.messages,
+        history.items,
       ),
-      history.items,
+      history.attempts,
+      history.providerTurns,
     ),
     historyCursor: nextCursor,
   };

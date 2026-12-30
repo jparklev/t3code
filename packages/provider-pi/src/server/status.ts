@@ -124,11 +124,29 @@ function parseDiscoveredModels(
     const slug = `${provider}/${id}`;
     if (seen.has(slug)) continue;
     seen.add(slug);
+    const baseUrl = recordString(model, "baseUrl");
+    const isOpenRouter =
+      provider === "openrouter" ||
+      (baseUrl !== undefined && baseUrl.toLowerCase().includes("openrouter.ai"));
+    const rawCost = isOpenRouter ? recordField(model, "cost") : undefined;
+    const rawInput = recordField(rawCost, "input");
+    const rawOutput = recordField(rawCost, "output");
+    const pricing =
+      typeof rawInput === "number" &&
+      typeof rawOutput === "number" &&
+      Number.isFinite(rawInput) &&
+      Number.isFinite(rawOutput) &&
+      rawInput >= 0 &&
+      rawOutput >= 0 &&
+      (rawInput > 0 || rawOutput > 0)
+        ? { input: rawInput, output: rawOutput }
+        : undefined;
     parsed.push({
       slug,
       name: recordString(model, "name") ?? slug,
       subProvider: provider,
       isCustom: false,
+      ...(pricing === undefined ? {} : { pricing }),
       capabilities: piModelCapabilities(
         model,
         provider === activeProvider && id === activeModelId

@@ -275,12 +275,12 @@ const stepStarted = (msg = ASSISTANT, label?: string) =>
     },
     label,
   );
-const stepEnded = (tokens: Record<string, unknown>, finish = "stop", msg = ASSISTANT) =>
+const stepEnded = (tokens: Record<string, unknown>, finish = "stop", msg = ASSISTANT, cost = 0) =>
   ev("session.step.ended", {
     sessionID: SESSION,
     assistantMessageID: msg,
     finish,
-    cost: 0,
+    cost,
     tokens,
   });
 const retryEv = (attempt: number, delayMs: number, error: Record<string, unknown>) =>
@@ -2850,6 +2850,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
             { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
             "tool-calls",
             "msg_before_gap",
+            0.0042,
           ),
           ...reconnected({}, "succeeded"),
         ]);
@@ -2861,7 +2862,12 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         const usage = harness
           .providerTurns()
           .findLast((t) => t.completedAt !== null)?.turnTokenUsage;
-        assert.deepInclude(usage, { usageStatus: "partial", inputTokens: 100, outputTokens: 10 });
+        assert.deepInclude(usage, {
+          usageStatus: "partial",
+          inputTokens: 100,
+          outputTokens: 10,
+          cost: { usd: 0.0042, source: "estimated" },
+        });
         assert.notProperty(usage, "models");
       }),
   );

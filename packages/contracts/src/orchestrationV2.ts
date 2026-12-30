@@ -1572,6 +1572,14 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
 });
 export type OrchestrationV2ContextHandoff = typeof OrchestrationV2ContextHandoff.Type;
 
+export const OrchestrationV2PaymentReceipt = Schema.Struct({
+  url: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  usd: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0)),
+  services: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(100))),
+  transactionUrls: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
+});
+export type OrchestrationV2PaymentReceipt = typeof OrchestrationV2PaymentReceipt.Type;
+
 export const OrchestrationV2ProviderTurn = Schema.Struct({
   id: ProviderTurnId,
   providerThreadId: ProviderThreadId,
@@ -1593,6 +1601,7 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
   tokenUsage: Schema.optional(OrchestrationV2ProviderTurnTokenUsage),
   turnTokenUsage: Schema.optional(TurnTokenUsage),
+  paymentReceipts: Schema.optional(Schema.Array(OrchestrationV2PaymentReceipt)),
   /** The model the provider reported running this turn's root agent, which can differ from the requested one. */
   model: Schema.optional(TrimmedNonEmptyString),
   /** True when the provider dropped this turn's request before persisting it to native history. */
@@ -4953,6 +4962,9 @@ export const OrchestrationV2ThreadHistoryPage = withRecordIdTable(
     subagents: Schema.optionalKey(Schema.Array(OrchestrationV2Subagent)),
     /** Records of the page's message items, which a bounded snapshot can omit. */
     messages: Schema.optionalKey(Schema.Array(OrchestrationV2ConversationMessage)),
+    /** Attempts and ended turns that carry cost or payment receipts for runs on this page. */
+    attempts: Schema.optionalKey(Schema.Array(OrchestrationV2RunAttempt)),
+    providerTurns: Schema.optionalKey(Schema.Array(OrchestrationV2ProviderTurn)),
     /** Present when a `view=work` page honored a deferred-turn (`dt`) cursor. */
     deferredTurn: Schema.optionalKey(Schema.Literal(true)),
     /** The page ends before the request's cursor: rows between them are not in it. */

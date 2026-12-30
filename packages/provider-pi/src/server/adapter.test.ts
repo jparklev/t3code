@@ -2247,6 +2247,81 @@ describe("PiAdapter", () => {
         cacheCreationTokens: 41_998,
         outputTokens: 176,
       });
+      assert.isUndefined(completed.providerTurn.turnTokenUsage?.cost);
+    }),
+  );
+
+  piTest(
+    "emits billed turn cost only when every assistant message reports totalFromProvider",
+    Effect.gen(function* () {
+      const runCase = (
+        messages: ReadonlyArray<{
+          readonly usage?: Record<string, unknown>;
+          readonly stopReason?: string;
+        }>,
+      ) =>
+        Effect.gen(function* () {
+          const { fake, harness, thread } = yield* openPi();
+          yield* thread.startTurn("Cost test");
+          yield* fake.takeRequest("prompt");
+          yield* fake.emitAll(
+            pi.promptAck(),
+            pi.agentStart,
+            ...messages.flatMap((entry) => [
+              pi.assistantStart,
+              {
+                type: "message_end",
+                message: {
+                  role: "assistant",
+                  provider: "openrouter",
+                  model: "deepseek/deepseek-v4.1-flash-1214",
+                  content: [],
+                  ...(entry.stopReason === undefined ? {} : { stopReason: entry.stopReason }),
+                  ...(entry.usage === undefined ? {} : { usage: entry.usage }),
+                },
+              },
+            ]),
+            pi.agentEnd(),
+            pi.settled(),
+          );
+          const completed = yield* harness.awaitEventOf(
+            "provider_turn.updated",
+            (e) => e.providerTurn.completedAt !== null,
+          );
+          return completed.providerTurn.turnTokenUsage?.cost;
+        });
+
+      const billed = yield* runCase([
+        { usage: { input: 100, output: 50, cost: { total: 0.0012, totalFromProvider: true } } },
+        { usage: { input: 200, output: 80, cost: { total: 0.0018, totalFromProvider: true } } },
+      ]);
+      assert.strictEqual(billed?.source, "billed");
+      assert.closeTo(billed?.usd ?? 0, 0.003, 1e-9);
+
+      const withZeroAndErrorRetry = yield* runCase([
+        { usage: { input: 0, output: 0 }, stopReason: "error" },
+        { usage: { input: 50, output: 20, cost: { total: 0, totalFromProvider: true } } },
+        { usage: { input: 100, output: 50, cost: { total: 0.0025, totalFromProvider: true } } },
+      ]);
+      assert.strictEqual(withZeroAndErrorRetry?.source, "billed");
+      assert.closeTo(withZeroAndErrorRetry?.usd ?? 0, 0.0025, 1e-9);
+
+      const missingTokens = yield* runCase([
+        { usage: { input: 100, output: 50, cost: { total: 0.0012, totalFromProvider: true } } },
+        { usage: {} },
+      ]);
+      assert.isUndefined(missingTokens);
+
+      const mixed = yield* runCase([
+        { usage: { input: 100, output: 50, cost: { total: 0.0012, totalFromProvider: true } } },
+        { usage: { input: 200, output: 80, cost: { total: 0.0018 } } },
+      ]);
+      assert.isUndefined(mixed);
+
+      const listPriceOnly = yield* runCase([
+        { usage: { input: 100, output: 50, cost: { total: 0.015, totalFromProvider: false } } },
+      ]);
+      assert.isUndefined(listPriceOnly);
     }),
   );
 

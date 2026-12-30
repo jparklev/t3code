@@ -104,6 +104,13 @@ export const ServerProviderModel = Schema.Struct({
   isLegacy: Schema.optional(Schema.Boolean),
   /** What the provider wants users to know before they pick this model, in plain text. */
   notice: Schema.optional(TrimmedNonEmptyString),
+  /** Base USD list price per million tokens. Absent when unknown, free or flat-rate. */
+  pricing: Schema.optional(
+    Schema.Struct({
+      input: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
+      output: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
+    }),
+  ),
   // False when the provider can run this model in sessions but not for
   // application text generation. Absent means supported.
   supportsTextGeneration: Schema.optional(Schema.Boolean),

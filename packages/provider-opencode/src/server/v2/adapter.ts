@@ -187,6 +187,7 @@ interface ActiveTurn {
     cacheWrite: number;
     output: number;
     reasoning: number;
+    costUsd: number;
   };
   // Steps OpenCode started; a step that ends without tokens leaves the total partial.
   startedSteps: number;
@@ -912,6 +913,9 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
         outputTokens: turn.usage.output,
         reasoningTokens: turn.usage.reasoning,
         hasSubagents: turn.usedSubagents,
+        ...(turn.usage.costUsd > 0
+          ? { cost: { usd: turn.usage.costUsd, source: "estimated" as const } }
+          : {}),
       };
 };
 
@@ -2045,7 +2049,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       startedAt: new Map(),
       ordinals: new Map(),
       nextOrdinal: providerTurn.ordinal * 100 + 1,
-      usage: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+      usage: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0, costUsd: 0 },
       startedSteps: 0,
       missedEvents: false,
       steps: 0,
@@ -3750,6 +3754,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           turn.usage.cacheWrite += tokens.cache.write;
           turn.usage.output += tokens.output + tokens.reasoning;
           turn.usage.reasoning += tokens.reasoning;
+          const stepCost = "cost" in event.data ? event.data.cost : undefined;
+          if (typeof stepCost === "number" && Number.isFinite(stepCost) && stepCost > 0) {
+            turn.usage.costUsd += stepCost;
+          }
           const stepWindow = windowOf(
             turn.input.runtimePolicy.cwd,
             turn.input.modelSelection.model,

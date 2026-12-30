@@ -68,6 +68,13 @@ const TurnTokenUsageCommonFields = {
   otherUsage: Schema.optional(
     Schema.Struct({ inputTokens: NonNegativeInt, outputTokens: NonNegativeInt }),
   ),
+  /** What the main agent's model calls cost. `estimated` is the harness's list-price arithmetic. */
+  cost: Schema.optional(
+    Schema.Struct({
+      usd: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0)),
+      source: Schema.Literals(["billed", "estimated"]),
+    }),
+  ),
 };
 export const TurnTokenUsage = Schema.Union([
   Schema.Struct({

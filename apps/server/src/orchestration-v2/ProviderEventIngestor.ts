@@ -41,6 +41,7 @@ import { countToolNames, toolNameKey } from "../telemetry/toolNames.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
+import { mergePaymentReceipts, paymentReceiptFromToolItem } from "./paymentReceipt.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { isLaunchNoticeItem } from "./NotificationMailbox.ts";
@@ -498,9 +499,12 @@ export const layer: Layer.Layer<
       return sameProviderTurn(stored, {
         ...incoming,
         completedAt: stored.completedAt,
-        // The projection keeps stored usage when an update omits it.
+        // The projection keeps stored usage and receipts when an update omits them.
         ...(incoming.tokenUsage === undefined && stored.tokenUsage !== undefined
           ? { tokenUsage: stored.tokenUsage }
+          : {}),
+        ...(incoming.paymentReceipts === undefined && stored.paymentReceipts !== undefined
+          ? { paymentReceipts: stored.paymentReceipts }
           : {}),
       });
     });
@@ -850,7 +854,11 @@ export const layer: Layer.Layer<
                 toolItems.set(outputKey, items);
                 if (toolItems.size > 4096) toolItems.delete(toolItems.keys().next().value!);
               }
-              return [
+              const receipt =
+                providerTurnId == null
+                  ? undefined
+                  : paymentReceiptFromToolItem(input.event.turnItem);
+              const events: Array<OrchestrationV2DomainEvent> = [
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
                   threadId: input.event.turnItem.threadId,
@@ -863,6 +871,40 @@ export const layer: Layer.Layer<
                   nodeId: input.event.turnItem.nodeId,
                 }),
               ];
+              if (receipt !== undefined && providerTurnId != null) {
+                const threadTurns = yield* projections
+                  .getThreadRecords(input.event.turnItem.threadId, ["providerTurns"])
+                  .pipe(
+                    Effect.map(({ providerTurns }) => providerTurns),
+                    Effect.catchTags({
+                      ProjectionStoreThreadNotFoundError: () => Effect.succeed([]),
+                    }),
+                  );
+                const ownedElsewhere = threadTurns.some(
+                  (turn) =>
+                    turn.id !== providerTurnId &&
+                    turn.paymentReceipts?.some((existing) => existing.url === receipt.url) === true,
+                );
+                const stored = ownedElsewhere
+                  ? undefined
+                  : threadTurns.find((turn) => turn.id === providerTurnId);
+                const paymentReceipts =
+                  stored === undefined
+                    ? undefined
+                    : mergePaymentReceipts(stored.paymentReceipts, receipt);
+                if (stored !== undefined && paymentReceipts !== undefined) {
+                  events.push(
+                    yield* makeDomainEvent(input, {
+                      type: "provider-turn.updated",
+                      threadId: input.event.turnItem.threadId,
+                      payload: { ...stored, paymentReceipts },
+                      runId: input.event.turnItem.runId,
+                      nodeId: stored.nodeId,
+                    }),
+                  );
+                }
+              }
+              return events;
             }
             case "runtime_request.updated":
               return [

@@ -132,6 +132,19 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
   return { data: value, failed };
 }
 
+export function readToolResultData(
+  value: unknown,
+  maxBytes = MAX_PARSED_BYTES,
+): Record<PropertyKey, unknown> | undefined {
+  const budget: ResultReadBudget = {
+    remainingBytes: maxBytes,
+    remainingNodes: MAX_ENVELOPE_NODES,
+    exceeded: false,
+  };
+  const result = readResult(value, budget);
+  return budget.exceeded || result.failed ? undefined : result.data;
+}
+
 function boundedId(value: unknown): string | undefined {
   if (typeof value !== "string" || value.length > MAX_ID_LENGTH || value.trim() === "") {
     return undefined;
