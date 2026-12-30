@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as NodeModule from "node:module";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -68,6 +69,36 @@ const applyDevelopmentIconOverrides = Effect.fn("applyDevelopmentIconOverrides")
   yield* Effect.log("[cli] Applied development icon overrides to dist/client");
 });
 
+const stageBundledPiRuntime = Effect.fn("stageBundledPiRuntime")(function* (
+  repoRoot: string,
+  serverDir: string,
+) {
+  const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const piPkgLink = path.join(
+    repoRoot,
+    "packages/provider-pi/node_modules/@earendil-works/pi-coding-agent",
+  );
+  if (!(yield* fs.exists(piPkgLink))) {
+    return yield* new ServerCliBuildAssetMissingError({ assetPath: piPkgLink });
+  }
+  const piPkgDir = yield* fs.realPath(piPkgLink);
+  const piBundleDir = path.join(piPkgDir, "dist/bundle");
+  if (!(yield* fs.exists(piBundleDir))) {
+    return yield* new ServerCliBuildAssetMissingError({ assetPath: piBundleDir });
+  }
+  const piRequire = NodeModule.createRequire(path.join(piPkgDir, "package.json"));
+  const jitiPkgDir = path.dirname(piRequire.resolve("jiti/package.json"));
+  const targetDir = path.join(serverDir, "dist/pi-runtime");
+  yield* fs.remove(targetDir, { recursive: true, force: true });
+  yield* fs.makeDirectory(path.join(targetDir, "dist"), { recursive: true });
+  yield* fs.makeDirectory(path.join(targetDir, "node_modules"), { recursive: true });
+  yield* fs.copyFile(path.join(piPkgDir, "package.json"), path.join(targetDir, "package.json"));
+  yield* fs.copy(piBundleDir, path.join(targetDir, "dist/bundle"));
+  yield* fs.copy(yield* fs.realPath(jitiPkgDir), path.join(targetDir, "node_modules/jiti"));
+  yield* Effect.log("[cli] Staged bundled Pi runtime into dist/pi-runtime");
+});
+
 const buildCmd = Command.make(
   "build",
   {
@@ -100,6 +131,8 @@ const buildCmd = Command.make(
       } else {
         yield* Effect.logWarning("[cli] Web dist not found. Skipping client bundle.");
       }
+
+      yield* stageBundledPiRuntime(repoRoot, serverDir);
     }),
 ).pipe(Command.withDescription("Build the server package (tsdown + bundle web client)."));
 

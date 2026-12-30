@@ -91,6 +91,7 @@ import {
   type PiRpcError,
   type PiRpcRecord,
 } from "./rpc.ts";
+import { mergePiCommandEnv, resolvePiCommand } from "./command.ts";
 import {
   buildPiRpcLaunch,
   materializePiT3McpExtension,
@@ -509,6 +510,11 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       if (!resolvedLaunchArgs.ok) {
         return yield* protocolError(resolvedLaunchArgs.message);
       }
+      const resolvedPiCommand = yield* resolvePiCommand(
+        options.settings.binaryPath,
+        options.environment,
+        host.bundledPiCommand,
+      );
       // A relative --session-dir yields a cwd-relative sessionFile; a moved thread must still find it.
       const stateSessionFile = (stateData: unknown) => {
         const file = recordString(stateData, "sessionFile");
@@ -548,8 +554,18 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               ...(walletEndpoint === undefined
                 ? {}
                 : {
-                    T3_PI_OPENROUTER_URL: walletEndpoint.baseUrl,
-                    OPENROUTER_API_KEY: walletEndpoint.token,
+                    ...(walletEndpoint.baseUrl
+                      ? {
+                          T3_PI_OPENROUTER_URL: walletEndpoint.baseUrl,
+                          OPENROUTER_API_KEY: walletEndpoint.token,
+                        }
+                      : {}),
+                    ...(walletEndpoint.boundlessBaseUrl
+                      ? {
+                          T3_PI_BOUNDLESS_URL: walletEndpoint.boundlessBaseUrl,
+                          T3_PI_BOUNDLESS_API_KEY: walletEndpoint.token,
+                        }
+                      : {}),
                   }),
             },
             mcpSession,
@@ -557,12 +573,13 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             sessionPath,
             runtimeMode: input.runtimePolicy.runtimeMode,
           });
+          const launchEnv = mergePiCommandEnv(launch.env, resolvedPiCommand);
           const scopedLaunch = yield* agentScope.wrap({
-            command: options.settings.binaryPath || "pi",
-            args: launch.args,
+            command: resolvedPiCommand.command,
+            args: [...resolvedPiCommand.prefixArgs, ...launch.args],
             name: "pi",
             threadId: input.threadId,
-            env: launch.env,
+            env: launchEnv,
           });
           // Finalizers run in reverse order: reap detached work after terminating Pi.
           const scopeUnit = scopedLaunch.unit;
@@ -572,7 +589,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             command: scopedLaunch.command,
             args: scopedLaunch.args,
             cwd,
-            env: launch.env,
+            env: launchEnv,
             hold: (pid) =>
               scopeUnit === undefined
                 ? trackAgentProcess(agentScope, connectionScope, pid, "pi", input.threadId)
@@ -3388,10 +3405,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         return yield* Effect.scoped(
           Effect.gen(function* () {
             const forkConnection = yield* makePiRpcConnection({
-              command: options.settings.binaryPath || "pi",
-              args: [...forkLaunch.args, "--fork", sourceFile],
+              command: resolvedPiCommand.command,
+              args: [...resolvedPiCommand.prefixArgs, ...forkLaunch.args, "--fork", sourceFile],
               cwd,
-              env: forkLaunch.env,
+              env: mergePiCommandEnv(forkLaunch.env, resolvedPiCommand),
             });
             yield* Stream.fromQueue(forkConnection.events).pipe(
               Stream.runDrain,
@@ -3523,8 +3540,9 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               }),
         });
         const copy = yield* makePiRpcConnection({
-          command: options.settings.binaryPath || "pi",
+          command: resolvedPiCommand.command,
           args: [
+            ...resolvedPiCommand.prefixArgs,
             ...launch.args,
             ...copyInput.extensionArgs,
             "--session-dir",
@@ -3533,7 +3551,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             copyInput.snapshot,
           ],
           cwd,
-          env: launch.env,
+          env: mergePiCommandEnv(launch.env, resolvedPiCommand),
         });
         // Read from spawn on: extension hooks can open a dialog before any request returns.
         const reply = yield* Deferred.make<string | undefined>();

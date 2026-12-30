@@ -1,12 +1,12 @@
-# Pi
+# Pi (Paid models)
 
-Run your existing [Pi](https://pi.dev) (**0.84.3+**, Node.js **22.19+**) installation in T3 Code while keeping Pi's models, auth, extensions, skills, and native session history.
+T3 Code ships a bundled [Pi](https://pi.dev) runtime so paid OpenRouter models work out of the box with **zero CLI install**. If you already have `pi` installed on `PATH` (or configure a custom **Command**), T3 Code uses your installation and keeps your models, auth, extensions, skills, and native session history.
 
 ## Set up Pi
 
-1. Install Pi on the server machine (via Pi's installer or `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`).
-2. Open **Settings → Providers**, enable **Pi**, and click **Sign in** to connect an **OpenRouter** account (stores `OPENROUTER_API_KEY` on the Pi instance) — or run `pi` and `/login` in a terminal on the server, or set another provider's API key in the Pi instance's environment variables.
-3. Refresh to load models. Set **Command** if `pi` isn't on `PATH`.
+- **Zero-install with Tempo Wallet (fastest):** Connect a Tempo passkey in **Wallet**. T3 Code automatically enables **Paid models** (unless you previously turned it off or reset it) and routes OpenRouter models through T3's metered `/inference/v1` gateway under your shared monthly allowance.
+- **With an OpenRouter API key or existing Pi install:** Open **Settings → Providers**, enable **Pi**, and click **Sign in** to connect an **OpenRouter** account (stores `OPENROUTER_API_KEY` on the Pi instance) — or run `pi` and `/login` in a terminal on the server, or set another provider's API key in the Pi instance's environment variables.
+- Refresh to load models. Set **Command** if you want to pin a specific `pi` binary instead of `PATH` or the bundled runtime.
 
 - In **Launch arguments**, `--provider` must be paired with `--model`. Flags that alter Pi's execution mode or session selection are rejected because T3 Code manages them.
 - Update installer-managed Pi with `pi update`, or via your package manager (e.g. `nix profile upgrade pi`).

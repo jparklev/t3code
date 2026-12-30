@@ -1,6 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import {
+  RETRY_WITH_BOOST_PROMPT,
   SPEND_ALLOWANCE_PRESETS,
   SPEND_APPROVAL_MODES,
   canUseBoost,
@@ -9,8 +15,11 @@ import {
   formatChargeLabel,
   formatShortUsd,
   isTempoKeyExpiringSoon,
+  resolveRetryWithBoostState,
   selectVisibleThreadBudgets,
+  shouldShowAddFunds,
   shouldShowThreadSpendBar,
+  summarizeThreadRetryContext,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 import {
@@ -18,24 +27,38 @@ import {
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
 } from "@t3tools/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type EnvironmentId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import { DEFAULT_RUNTIME_MODE } from "@t3tools/contracts/providerPolicy";
 import type { SpendApprovalMode, SpendCharge, SpendSnapshot } from "@t3tools/contracts/spend";
 import { formatCostUsd } from "@t3tools/shared/usageFormat";
 import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
-import { Alert, Linking, ScrollView, View } from "react-native";
+import {
+  Alert,
+  type ColorValue,
+  Linking,
+  Platform,
+  Pressable,
+  ScrollView,
+  View,
+} from "react-native";
 
+import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
 import { Sheet } from "../../components/ui/Sheet";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { uuidv4 } from "../../lib/uuid";
 import { armMobileBoost, disarmMobileBoost, mobileBoostArmsAtom } from "../../state/boostArms";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
+import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 
 function useMobileBoostArmed(threadKey: string | null | undefined): boolean {
@@ -75,6 +98,132 @@ export function useThreadSpendCharges(
     supported && canRead ? serverEnvironment.spend({ environmentId, input: { threadId } }) : null,
   );
   return query.data?.charges;
+}
+
+export function AssistantRetryWithBoostButton(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly iconColor: ColorValue;
+  readonly buttonSize: number;
+  readonly iconSize: number;
+  readonly projectedItem: OrchestrationV2ProjectedTurnItem;
+}) {
+  const { environmentId, threadId, iconColor, buttonSize, iconSize, projectedItem } = props;
+  const gt = useGT();
+  const m = useMessages();
+  const [busy, setBusy] = useState(false);
+  const supported = useSpendSupported(environmentId);
+  const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const startTurn = useAtomCommand(threadEnvironment.startTurn, { reportFailure: false });
+
+  const runId = projectedItem.item.runId ?? undefined;
+  const threadInfo = useAtomValue(
+    environmentThreadDetails.quietThreadAtom({ environmentId, threadId }),
+    (scoped) => {
+      if (!scoped) return null;
+      const summary = summarizeThreadRetryContext(scoped.projection.runs, runId);
+      return {
+        ...summary,
+        runtimeMode: scoped.projection.thread.runtimeMode ?? DEFAULT_RUNTIME_MODE,
+        interactionMode: scoped.projection.thread.interactionMode ?? "default",
+      };
+    },
+  );
+
+  const shouldQuerySpend =
+    supported &&
+    canRead &&
+    projectedItem.item.type === "assistant_message" &&
+    projectedItem.item.status === "completed" &&
+    runId !== undefined &&
+    threadInfo !== null &&
+    runId === threadInfo.latestRunId;
+
+  const query = useEnvironmentQuery(
+    shouldQuerySpend
+      ? serverEnvironment.spend({ environmentId, input: { activeThreadId: threadId } })
+      : null,
+  );
+
+  if (!shouldQuerySpend || !threadInfo) return null;
+
+  const state = resolveRetryWithBoostState({
+    snapshot: query.data,
+    runId,
+    latestRunId: threadInfo.latestRunId,
+    runWasBoosted: threadInfo.runWasBoosted,
+    canOperate,
+    isWorking: threadInfo.isWorking,
+  });
+  if (state === "hidden") return null;
+
+  const label = m(turnSpendCopy.retryWithBoost);
+  const handleRetry = () => {
+    if (busy) return;
+    setBusy(true);
+    void startTurn({
+      environmentId,
+      input: {
+        threadId,
+        message: {
+          messageId: MessageId.make(uuidv4()),
+          role: "user",
+          text: RETRY_WITH_BOOST_PROMPT,
+          attachments: [],
+        },
+        runtimeMode: threadInfo.runtimeMode,
+        interactionMode: threadInfo.interactionMode,
+        dispatchMode: "queue",
+        boost: true,
+      },
+    })
+      .then((result) => {
+        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+          Dialog.alert(
+            gt`Could not retry with Boost`,
+            errorDisplayMessage(squashAtomCommandFailure(result), m) ?? gt`Please try again.`,
+          );
+        }
+      })
+      .finally(() => setBusy(false));
+  };
+
+  if (state === "prominent") {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        disabled={busy}
+        onPress={handleRetry}
+        className="flex-row items-center gap-1 rounded-md border border-border px-2 py-1 active:opacity-60 disabled:opacity-40"
+      >
+        {busy ? (
+          <AppActivityIndicator size="small" />
+        ) : (
+          <SymbolView name="bolt.circle" size={12} tintColor={iconColor} type="monochrome" />
+        )}
+        <Text className="font-t3-medium text-xs text-foreground">{label}</Text>
+      </Pressable>
+    );
+  }
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      disabled={busy}
+      onPress={handleRetry}
+      className="h-7 w-7 items-center justify-center disabled:opacity-40"
+      style={Platform.OS === "android" ? { width: buttonSize, height: buttonSize } : undefined}
+    >
+      {busy ? (
+        <AppActivityIndicator size="small" />
+      ) : (
+        <SymbolView name="bolt.circle" size={iconSize} tintColor={iconColor} type="monochrome" />
+      )}
+    </Pressable>
+  );
 }
 
 function WalletSheet(props: {
@@ -132,7 +281,11 @@ function WalletSheet(props: {
   const isDisconnected = !data.tempoWalletConnected && !pendingConnect;
 
   const modeLabel = (mode: SpendApprovalMode) =>
-    mode === "boost_only" ? gt`Boost only` : mode === "ask" ? gt`Ask first` : gt`Included first`;
+    mode === "boost_only"
+      ? gt`Boost only`
+      : mode === "ask"
+        ? gt`Ask first`
+        : gt`Default tools first`;
   const modeDescription = m(
     data.approvalMode === "boost_only"
       ? turnSpendCopy.modeBoostOnlyDesc
@@ -284,7 +437,7 @@ function WalletSheet(props: {
         {threadId && threadKey && canOperateThread ? (
           <ListSection title={gt`This thread`}>
             <ListActionRow
-              label={gt`Included tools only`}
+              label={gt`Default tools only`}
               detail={includedOnly ? gt`On` : gt`Off`}
               onPress={() => {
                 if (!includedOnly && boostArmed) disarmMobileBoost(threadKey);
@@ -329,6 +482,12 @@ function WalletSheet(props: {
                     }
                   />
                 )}
+                {shouldShowAddFunds(tempoBalance) ? (
+                  <ListActionRow
+                    label={m(turnSpendCopy.addFunds)}
+                    onPress={() => void Linking.openURL(tempoBalance!.addFundsUrl!)}
+                  />
+                ) : null}
                 {expiresSoon ? (
                   canManageWallet ? (
                     <ListActionRow
@@ -370,7 +529,7 @@ function WalletSheet(props: {
             {visibleBudgets.map((entry) => {
               const title = entry.title ?? gt`Untitled thread`;
               const detail = entry.includedOnly
-                ? `${formatShortUsd(entry.spentUsd, locale)} · ${gt`Included only`}`
+                ? `${formatShortUsd(entry.spentUsd, locale)} · ${gt`Default only`}`
                 : formatShortUsd(entry.spentUsd, locale);
               return (
                 <View
@@ -385,7 +544,7 @@ function WalletSheet(props: {
                   </View>
                   {canOperateThread ? (
                     <Button
-                      label={entry.includedOnly ? gt`Allow paid` : gt`Included only`}
+                      label={entry.includedOnly ? gt`Allow paid` : gt`Default only`}
                       tone="text"
                       onPress={() =>
                         void setIncludedOnly({
@@ -560,7 +719,7 @@ export function ThreadSpendBar(props: {
             : boostArmed && boostEligible
               ? gt`Boost on for next message`
               : includedOnly
-                ? gt`Included tools only`
+                ? gt`Default tools only`
                 : gt`Wallet`;
 
   return (

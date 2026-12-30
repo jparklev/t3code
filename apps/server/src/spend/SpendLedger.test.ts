@@ -976,4 +976,54 @@ describe("SpendLedger", () => {
         expect(ambigRows.every((r) => !r.confirmed && r.estimated === true)).toBe(true);
       }).pipe(Effect.provide(makeTestLayer({ monthlySpendAllowanceUsd: 2 }))),
   );
+
+  it.effect(
+    "tracks boostBlockedRunId on boost_only denials and clears it on activateRunBoost or Included only",
+    () =>
+      Effect.gen(function* () {
+        const ledger = yield* SpendLedger.SpendLedger;
+        const rootThreadId = ThreadId.make("thread:boost-blocked");
+        const err = yield* Effect.flip(
+          ledger.reserve({
+            rootThreadId,
+            threadId: rootThreadId,
+            runId: "run-blocked-1",
+            chargeId: "mercator:blocked-1",
+            source: "mercator",
+            label: "Exa search",
+            amountMicro: 10_000,
+            isToolCall: true,
+          }),
+        );
+        expect(err._tag).toBe("SpendDeniedError");
+        const blockedSnap = yield* ledger.snapshot({ rootThreadId });
+        expect(blockedSnap.boostBlockedRunId).toBe("run-blocked-1");
+
+        // Activating Boost on a retry clears boostBlockedRunId immediately.
+        expect(yield* ledger.activateRunBoost(rootThreadId, "run-retry-2")).toBe(true);
+        const clearedSnap = yield* ledger.snapshot({ rootThreadId });
+        expect(clearedSnap.boostBlockedRunId).toBeUndefined();
+
+        // Toggling Included only also clears any pending boostBlockedRunId.
+        yield* Effect.flip(
+          ledger.reserve({
+            rootThreadId,
+            threadId: rootThreadId,
+            runId: "run-blocked-3",
+            chargeId: "mercator:blocked-3",
+            source: "mercator",
+            label: "Exa search",
+            amountMicro: 10_000,
+            isToolCall: true,
+          }),
+        );
+        expect((yield* ledger.snapshot({ rootThreadId })).boostBlockedRunId).toBe("run-blocked-3");
+        yield* ledger.setThreadIncludedOnly(rootThreadId, true);
+        expect((yield* ledger.snapshot({ rootThreadId })).boostBlockedRunId).toBeUndefined();
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({ monthlySpendAllowanceUsd: 20, spendApprovalMode: "boost_only" }),
+        ),
+      ),
+  );
 });

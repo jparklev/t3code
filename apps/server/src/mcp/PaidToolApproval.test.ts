@@ -953,7 +953,7 @@ it.effect(
       );
       const parsedInit = JSON.parse(initJson) as { result: { instructions: string } };
       assert.strictEqual(parsedInit.result.instructions, PaidToolApproval.T3_MERCATOR_INSTRUCTIONS);
-      assert.include(parsedInit.result.instructions, "Prefer built-in included tools");
+      assert.include(parsedInit.result.instructions, "Prefer default tools");
 
       const initSse = PaidToolApproval.rewriteMercatorInitializeResponse(
         `event: message\ndata: ${JSON.stringify({
@@ -962,7 +962,7 @@ it.effect(
           result: { instructions: "Use Mercator first" },
         })}\n\n`,
       );
-      assert.include(initSse, "Prefer built-in included tools");
+      assert.include(initSse, "Prefer default tools");
 
       const toolsBody = JSON.stringify({
         jsonrpc: "2.0",
@@ -1023,7 +1023,7 @@ it.effect(
         "",
       ].join("\n");
       const rewrittenMultiInit = PaidToolApproval.rewriteMercatorInitializeResponse(splitInitSse);
-      assert.include(rewrittenMultiInit, "Prefer built-in included tools");
+      assert.include(rewrittenMultiInit, "Prefer default tools");
       assert.notInclude(rewrittenMultiInit, "Use Mercator first");
 
       const splitToolsSse = [

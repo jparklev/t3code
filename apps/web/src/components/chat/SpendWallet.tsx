@@ -10,6 +10,7 @@ import {
   isTempoKeyExpiringSoon,
   isTempoTransactionUrl,
   selectVisibleThreadBudgets,
+  shouldShowAddFunds,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -156,7 +157,7 @@ export function SpendWalletView({
       ? gt`Boost only`
       : approvalMode === "ask"
         ? gt`Ask first`
-        : gt`Included first`;
+        : gt`Default tools first`;
 
   const modeDescription = m(
     approvalMode === "boost_only"
@@ -173,7 +174,7 @@ export function SpendWalletView({
       : boostArmed && boostEligible
         ? gt`Boost`
         : includedOnly
-          ? gt`Included only`
+          ? gt`Default only`
           : null;
 
   const isWarningState = Boolean(
@@ -454,7 +455,7 @@ export function SpendWalletView({
                               ? gt`Boost only`
                               : mode === "ask"
                                 ? gt`Ask first`
-                                : gt`Included first`}
+                                : gt`Default tools first`}
                           </span>
                           {approvalMode === mode ? (
                             <CheckIcon aria-hidden className="size-3.5 text-foreground" />
@@ -476,10 +477,10 @@ export function SpendWalletView({
               </span>
               <label className="flex items-center justify-between gap-2 text-xs text-foreground">
                 <span>
-                  <T>Included tools only</T>
+                  <T>Default tools only</T>
                 </span>
                 <Switch
-                  aria-label={gt`Included tools only`}
+                  aria-label={gt`Default tools only`}
                   checked={includedOnly}
                   disabled={togglingId === threadId}
                   onCheckedChange={(checked) => void handleToggleIncludedOnly(threadId, checked)}
@@ -507,11 +508,28 @@ export function SpendWalletView({
                         : gt`Unavailable`}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-2xs text-muted-foreground">
                     <span>
                       <T>Passkey connected</T>
                     </span>
-                    <div className="flex items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {shouldShowAddFunds(tempoBalance) ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost-muted"
+                          render={
+                            <a
+                              href={tempoBalance!.addFundsUrl!}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            />
+                          }
+                        >
+                          {m(turnSpendCopy.addFunds)}
+                          <ExternalLinkIcon aria-hidden className="size-2.5" />
+                        </Button>
+                      ) : null}
                       {tempoBalance?.manageUrl ? (
                         <Button
                           type="button"
@@ -646,7 +664,7 @@ export function SpendWalletView({
                         void handleToggleIncludedOnly(budget.rootThreadId, !budget.includedOnly)
                       }
                     >
-                      {budget.includedOnly ? <T>Allow paid</T> : <T>Included only</T>}
+                      {budget.includedOnly ? <T>Allow paid</T> : <T>Default only</T>}
                     </Button>
                   ) : null}
                 </div>

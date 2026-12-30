@@ -337,6 +337,30 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   if (openRouterBaseUrl) {
     pi.registerProvider("openrouter", { baseUrl: openRouterBaseUrl });
   }
+  const boundlessBaseUrl = process.env.T3_PI_BOUNDLESS_URL?.trim();
+  const boundlessToken =
+    process.env.T3_PI_BOUNDLESS_API_KEY?.trim() || process.env.OPENROUTER_API_KEY?.trim();
+  if (boundlessBaseUrl && boundlessToken) {
+    try {
+      const response = await fetch(`${boundlessBaseUrl}/models`, {
+        headers: { authorization: `Bearer ${boundlessToken}` },
+        signal: AbortSignal.timeout(4_000),
+      });
+      if (response.ok) {
+        const payload = (await response.json()) as { data?: ReadonlyArray<unknown> };
+        if (Array.isArray(payload.data) && payload.data.length > 0) {
+          pi.registerProvider("boundless", {
+            baseUrl: boundlessBaseUrl,
+            apiKey: boundlessToken,
+            api: "openai-completions",
+            models: payload.data as never,
+          });
+        }
+      }
+    } catch {
+      // Boundless catalog is optional; keep Pi session startup working if unreachable.
+    }
+  }
   // RPC has no trust prompt, so Pi skips an untrusted folder's protected resources. Session
   // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
   // so check each session's first turn. An explicit --no-approve is deliberate and stays quiet.
@@ -554,7 +578,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     // Pi reuses the previous request's token count even after a fork changes the
     // prompt. Until Pi accounts for that difference, cap output so OpenRouter
     // doesn't reject the request for exceeding the context window.
-    if (ctx.model?.provider === "openrouter") {
+    if (ctx.model?.provider === "openrouter" || ctx.model?.provider === "boundless") {
       for (const key of ["max_tokens", "max_completion_tokens"]) {
         const limit = replacement[key];
         if (typeof limit === "number" && Number.isFinite(limit) && limit > 32_768) {

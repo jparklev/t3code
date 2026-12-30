@@ -1,10 +1,16 @@
-import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { IsoDateTime, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  resolveRetryWithBoostState,
+  summarizeThreadRetryContext,
+} from "@t3tools/client-runtime/turn-spend";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
 import { SpendWalletView } from "./SpendWallet";
+import { useStableHandoffRuns } from "./useTimelineRows";
 
 it("shows monthly allowance, pending hold, mode description, Included only switch, Disconnect confirmation, and triggers pause and preset changes", async () => {
   const onUpdateSettings = vi.fn();
@@ -51,12 +57,14 @@ it("shows monthly allowance, pending hold, mode description, Included only switc
           balances: [
             {
               source: "tempo",
-              label: "Tempo (Moderato testnet)",
-              availableUsd: 12.5,
-              unit: "pathUSD",
+              label: "Tempo",
+              availableUsd: 2.5,
+              unit: "OUSD",
               dailyRemainingUsd: 19.5,
               dailyLimitUsd: 20,
               manageUrl: "https://wallet.tempo.xyz",
+              addFundsUrl:
+                "https://id.tempo.xyz/deposit?address=0x0000000000000000000000000000000000000001&chain=mainnet&amount=5.00",
             },
             {
               source: "openrouter",
@@ -107,10 +115,11 @@ it("shows monthly allowance, pending hold, mode description, Included only switc
   await expect.element(screen.getByText("$1.42 used of $20")).toBeVisible();
   await expect.element(screen.getByText("$0.25 pending")).toBeVisible();
   await expect
-    .element(screen.getByText("Prefer included tools; pay when needed or Boosted."))
+    .element(screen.getByText("Prefer default tools; pay when needed or Boosted."))
     .toBeVisible();
-  await expect.element(screen.getByText("Tempo (Moderato testnet)")).toBeVisible();
-  await expect.element(screen.getByText("12.50 pathUSD")).toBeVisible();
+  await expect.element(screen.getByText("Tempo")).toBeVisible();
+  await expect.element(screen.getByText("2.50 OUSD")).toBeVisible();
+  await expect.element(screen.getByRole("link", { name: "Add funds" })).toBeVisible();
   await expect.element(screen.getByText("OpenRouter credits")).toBeVisible();
   await expect.element(screen.getByText(/still settling/i)).toBeVisible();
   await expect.element(screen.getByText("Tempo key verification failed.")).toBeVisible();
@@ -119,7 +128,7 @@ it("shows monthly allowance, pending hold, mode description, Included only switc
     .element(screen.getByText("Parallel literature sweep requested by user"))
     .toBeVisible();
 
-  const includedSwitch = screen.getByRole("switch", { name: "Included tools only" });
+  const includedSwitch = screen.getByRole("switch", { name: "Default tools only" });
   await expect.element(includedSwitch).not.toBeChecked();
   await userEvent.click(includedSwitch);
   expect(setThreadIncludedOnly).toHaveBeenCalledWith(ThreadId.make("thread-child"), true);
@@ -257,4 +266,60 @@ it("shows Est. and Settling badges, Show all (4) toggle, allowance-reached note,
   await userEvent.click(showAll);
   await expect.element(screen.getByText("firecrawl · scrape")).toBeVisible();
   await expect.element(screen.getByRole("button", { name: "Show fewer" })).toBeVisible();
+});
+
+it("preserves run status through useStableHandoffRuns so Retry with Boost stays prominent on web after rollback", async () => {
+  const instanceId = ProviderInstanceId.make("codex");
+  const baseRuns = [
+    {
+      id: RunId.make("run-1"),
+      ordinal: 1,
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: "gpt-6.3-astra" },
+      status: "completed" as const,
+    },
+    {
+      id: RunId.make("run-2"),
+      ordinal: 2,
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: "gpt-6.3-astra" },
+      status: "rolled_back" as const,
+    },
+  ];
+  const snapshot = {
+    paused: false,
+    tempoWalletConnected: true,
+    monthlyAllowanceUsd: 20,
+    monthlyUsedUsd: 0,
+    monthlyHeldUsd: 0,
+    monthResetsAt: IsoDateTime.make("2027-01-01T00:00:00.000Z"),
+    approvalMode: "boost_only" as const,
+    currentThreadIncludedOnly: false,
+    boostBlockedRunId: "run-1",
+    balances: [],
+    budgets: [],
+    charges: [],
+  };
+
+  function Harness() {
+    const stableRuns = useStableHandoffRuns(baseRuns);
+    const { latestRunId, runWasBoosted, isWorking } = summarizeThreadRetryContext(
+      stableRuns,
+      "run-1",
+    );
+    const state = resolveRetryWithBoostState({
+      snapshot,
+      runId: "run-1",
+      latestRunId,
+      runWasBoosted,
+      canOperate: true,
+      isWorking,
+    });
+    return <div data-testid="retry-state">{`${latestRunId}:${state}:${String(isWorking)}`}</div>;
+  }
+
+  await using screen = await render(<Harness />);
+  await expect
+    .element(screen.getByTestId("retry-state"))
+    .toHaveTextContent("run-1:prominent:false");
 });

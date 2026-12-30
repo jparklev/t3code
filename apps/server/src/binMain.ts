@@ -71,6 +71,9 @@ export async function runCliCommand() {
       import("@t3tools/provider-cursor/server/worker"),
     ]);
     await runCursorSdkWorker(NodeServices.layer);
+  } else if (command === "__pi") {
+    const { runBundledPiCli } = await import("./provider/bundledPi.ts");
+    await runBundledPiCli(process.argv.slice(3));
   } else {
     enableCliCompileCache();
     // Windows desktop launches without stdin; attach before reading, except on fast paths using pipes.

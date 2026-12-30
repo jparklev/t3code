@@ -14,6 +14,12 @@ import { privateKeyToAccount } from "viem/accounts";
 import { Chain, Transaction } from "viem/tempo";
 
 import {
+  type BoundlessModelEntry,
+  DEFAULT_TEMPO_BOUNDLESS_URL,
+  createBoundlessCatalogCache,
+  isBoundlessGatewayUrl,
+} from "./boundlessCatalog.ts";
+import {
   lookupOpenRouterGenerationCostMicro,
   parseJsonSafe,
   readChatCompletionResponse,
@@ -46,6 +52,7 @@ import {
   readChannelStateOnChain,
 } from "./tempoEscrow.ts";
 import {
+  DEFAULT_TEMPO_OPENROUTER_URL,
   TEMPO_ESCROW,
   TEMPO_RPC_UNAVAILABLE_MESSAGE,
   TEMPO_SCOPED_KEY_FEE_HEADROOM_MICRO,
@@ -56,6 +63,7 @@ import {
   markScopedKeyRegistered,
   readScopedKeyStatus,
   recordScopedKeyDeposit,
+  registerScopedKeyOnChain,
   tempoTokenForChain,
   type TempoSigningConfig,
 } from "./TempoWallet.ts";
@@ -332,6 +340,8 @@ export interface RunModelCallResult {
   readonly costUsd: number;
 }
 
+export type TempoInferenceBackend = "openrouter" | "boundless";
+
 export interface TempoChannelServiceShape {
   readonly executeChatCompletion: (input: {
     readonly threadId: ThreadId;
@@ -340,10 +350,14 @@ export interface TempoChannelServiceShape {
     readonly runId?: string;
     readonly isToolCall?: boolean;
     readonly reason?: string;
+    readonly backend?: TempoInferenceBackend;
     readonly rawBody: string;
     readonly signal?: AbortSignal;
   }) => Effect.Effect<Response, TempoChannelError>;
   readonly listModels: (signal?: AbortSignal) => Effect.Effect<Response, TempoChannelError>;
+  readonly listBoundlessModels: (
+    signal?: AbortSignal,
+  ) => Effect.Effect<ReadonlyArray<BoundlessModelEntry>>;
   readonly runModelCall: (
     input: RunModelCallInput,
   ) => Effect.Effect<RunModelCallResult, TempoChannelError>;
@@ -377,6 +391,17 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
   const voucherPostTimeoutMs = options.voucherPostTimeoutMs ?? VOUCHER_POST_TIMEOUT_MS;
   const laneSpilloverWaitMs = options.laneSpilloverWaitMs ?? LANE_SPILLOVER_WAIT_MS;
   const priceCache = createOpenRouterPriceCache(fetchFn);
+  const boundlessCatalog = createBoundlessCatalogCache(fetchFn);
+
+  const resolveGatewayTempoConfig = (
+    config: TempoSigningConfig,
+    backend: TempoInferenceBackend | undefined,
+  ): TempoSigningConfig =>
+    backend === "boundless" &&
+    config.chainId === Chain.mainnet.id &&
+    config.url === DEFAULT_TEMPO_OPENROUTER_URL
+      ? { ...config, url: DEFAULT_TEMPO_BOUNDLESS_URL }
+      : config;
 
   const runEffect = <A, E>(
     effect: Effect.Effect<A, E>,
@@ -1813,7 +1838,11 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
         readonly maxTokens: number;
       };
     }) {
-      const { input, initialTempo, chargeId, label, bounded } = params;
+      const { input, initialTempo: rawInitialTempo, chargeId, label, bounded } = params;
+      const initialTempo = resolveGatewayTempoConfig(rawInitialTempo, input.backend);
+      const isBoundless = input.backend === "boundless" || isBoundlessGatewayUrl(initialTempo.url);
+      const isStream = parseJsonSafe(bounded.body)?.stream === true;
+      const isMeteredStream = isBoundless && isStream;
       const chatUrl = `${initialTempo.url}/v1/chat/completions`;
       const { address: tokenAddress } = tempoTokenForChain(initialTempo.chainId);
       const probeMppx = Mppx.create({
@@ -1831,12 +1860,24 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
           }),
         ],
       });
+      const initialSignerAddr = privateKeyToAccount(initialTempo.payerKey).address.toLowerCase();
+      const existingBoundlessChannelId = isBoundless
+        ? [...pool.values()].find(
+            (e) =>
+              e.baseKey === `${input.rootThreadId}:${initialTempo.url}:${initialSignerAddr}` &&
+              !e.closingPromise &&
+              !e.uncertainTopUp &&
+              e.channel?.opened,
+          )?.channel?.channelId
+        : undefined;
       const reqInit: RequestInit = {
         method: "POST",
         body: bounded.body,
         headers: {
           "content-type": "application/json",
           accept: "text/event-stream",
+          ...(isMeteredStream ? { "x-mpp-metered-stream": "1" } : {}),
+          ...(existingBoundlessChannelId ? { "Payment-Session": existingBoundlessChannelId } : {}),
         },
       };
 
@@ -1903,13 +1944,14 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
               quote = parseChallengeQuote(prepared.payment.challenge);
             }
 
-            const activeTempo = yield* wallet.getSigningConfig(input.rootThreadId);
-            if (!activeTempo) {
+            const rawActiveTempo = yield* wallet.getSigningConfig(input.rootThreadId);
+            if (!rawActiveTempo) {
               return yield* new TempoChannelError({
                 status: 402,
                 message: "Re-authorize this thread's Tempo budget with your passkey to continue.",
               });
             }
+            const activeTempo = resolveGatewayTempoConfig(rawActiveTempo, input.backend);
 
             const signerAddress = privateKeyToAccount(activeTempo.payerKey).address;
             const baseKey = `${input.rootThreadId}:${activeTempo.url}:${signerAddress.toLowerCase()}`;
@@ -1930,7 +1972,7 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
                   maxLanes: MAX_CONCURRENT_LANES,
                   spilloverWaitMs: laneSpilloverWaitMs,
                   maxWaitMs: OPEN_WAIT_TIMEOUT_MS,
-                  allowImmediateShare: quote.unitType === "request",
+                  allowImmediateShare: quote.unitType === "request" && !isMeteredStream,
                   signal: charge.controller.signal,
                   listLanes: () =>
                     [...pool.values()].filter(
@@ -2015,7 +2057,7 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
                   plannedReservation: acquired.reservation,
                   ...(!retriedKeyAlreadyRegistered
                     ? {
-                        isKeyAlreadyRegisteredOnChain: async (channelId) => {
+                        resolveRejectedInlineKeyOpen: async (channelId) => {
                           const probeSignal = AbortSignal.timeout(5_000);
                           const probeClient: Client = createClient({
                             chain: shared.chain,
@@ -2025,18 +2067,78 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
                               fetchOptions: { signal: probeSignal },
                             }),
                           });
+                          const otherOpens = await otherKeyAuthOpensFor(
+                            shared.signerAddress,
+                            channelId,
+                          );
                           const probed = await probeOpenOnChain(
                             probeClient,
                             channelId,
                             true,
-                            await otherKeyAuthOpensFor(shared.signerAddress, channelId),
+                            otherOpens,
                           );
-                          return probed.kind === "proven_superseded";
+                          if (probed.kind === "proven_superseded") {
+                            return "retry_registered";
+                          }
+                          if (probed.kind !== "pending") {
+                            return "keep_uncertain";
+                          }
+                          const reg = await registerScopedKeyOnChain({
+                            config: activeTempo,
+                            signal: charge.controller.signal,
+                          });
+                          if (reg.kind === "registered") {
+                            acquired.finishRegistration(true);
+                            await runEffect(
+                              Effect.logInfo("tempo.channel.key-self-registered", {
+                                backend: isBoundless ? "boundless" : "openrouter",
+                                chainId: activeTempo.chainId,
+                                txHash: reg.txHash,
+                                feeMicro: reg.feeMicro,
+                              }),
+                            );
+                            return "retry_registered";
+                          }
+                          if (reg.kind === "already_registered") {
+                            const recheck = await probeOpenOnChain(
+                              probeClient,
+                              channelId,
+                              true,
+                              otherOpens,
+                            );
+                            return recheck.kind === "proven_superseded"
+                              ? "retry_registered"
+                              : "keep_uncertain";
+                          }
+                          if (reg.kind === "missing_transfer_scope" && reg.configurable) {
+                            await runEffect(
+                              Effect.logWarning("tempo.channel.key-needs-reconnect", {
+                                backend: isBoundless ? "boundless" : "openrouter",
+                                chainId: activeTempo.chainId,
+                              }),
+                            );
+                            return "missing_transfer_scope";
+                          }
+                          if (reg.kind === "failed") {
+                            await runEffect(
+                              Effect.logWarning("tempo.channel.key-self-register-failed", {
+                                backend: isBoundless ? "boundless" : "openrouter",
+                                reason: reg.reason.replace(REDACT_URL_PATTERN, "[redacted]"),
+                              }),
+                            );
+                          }
+                          return "keep_uncertain";
                         },
                         makeKeyAlreadyRegisteredError: () =>
                           new TempoChannelError({
                             status: 409,
                             message: KEY_ALREADY_REGISTERED_CODE,
+                          }),
+                        makeReconnectRequiredError: () =>
+                          new TempoChannelError({
+                            status: 402,
+                            message:
+                              "Reconnect your Tempo wallet once in Wallet to activate your spending key on-chain.",
                           }),
                       }
                     : {}),
@@ -2114,6 +2216,13 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
         });
 
         if (outcome.kind === "response") {
+          if (outcome.response.status >= 500) {
+            yield* Effect.logWarning("tempo.channel.gateway-error", {
+              backend: isBoundless ? "boundless" : "openrouter",
+              status: outcome.response.status,
+              requestId: outcome.response.headers.get("x-request-id") ?? undefined,
+            });
+          }
           return yield* Effect.promise(() => sanitizeTempoErrorResponse(outcome.response));
         }
         if (retryAfterKeyRegistered) {
@@ -2164,13 +2273,30 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
   const executeChatCompletion: TempoChannelServiceShape["executeChatCompletion"] = Effect.fn(
     "TempoChannel.executeChatCompletion",
   )(function* (input) {
-    const initialTempo =
+    const rawTempo =
       (yield* wallet.getSigningConfig(input.rootThreadId)) ?? (yield* wallet.getSigningConfig());
-    const openRouterKey = initialTempo ? undefined : yield* wallet.getOpenRouterApiKey();
+    const isMainnetDefaultTempo =
+      rawTempo !== undefined &&
+      rawTempo.chainId === Chain.mainnet.id &&
+      rawTempo.url === DEFAULT_TEMPO_OPENROUTER_URL;
+    if (input.backend === "boundless" && !rawTempo) {
+      return yield* new TempoChannelError({
+        status: 402,
+        message: "Connect your Tempo wallet in the T3 Wallet to use Boundless models.",
+      });
+    }
+    // On Tempo mainnet, Tempo wallet routes to Boundless metered streaming; OpenRouter models
+    // use the user's direct OPENROUTER_API_KEY (per-token billing) instead of upfront MPP quotes.
+    const preferDirectOpenRouter = input.backend !== "boundless" && isMainnetDefaultTempo;
+    const openRouterKey =
+      !rawTempo || preferDirectOpenRouter ? yield* wallet.getOpenRouterApiKey() : undefined;
+    const initialTempo = preferDirectOpenRouter ? undefined : rawTempo;
     if (!initialTempo && !openRouterKey) {
       return yield* new TempoChannelError({
         status: 402,
-        message: "Connect your Tempo wallet (or add an OpenRouter API key) in the T3 Wallet first.",
+        message: preferDirectOpenRouter
+          ? "Tempo wallet uses Boundless for metered per-token models. Pick a Boundless model or add an OpenRouter API key."
+          : "Connect your Tempo wallet (or add an OpenRouter API key) in the T3 Wallet first.",
       });
     }
 
@@ -2251,29 +2377,77 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
   const listModels: TempoChannelServiceShape["listModels"] = Effect.fn("TempoChannel.listModels")(
     function* (signal) {
       const tempoConfig = yield* wallet.getSigningConfig();
+      const openRouterModelsUrl = `${OPENROUTER_API_BASE}/models`;
       const baseUrl = tempoConfig ? tempoConfig.url : OPENROUTER_API_BASE;
       const modelsUrl = baseUrl.endsWith("/v1") ? `${baseUrl}/models` : `${baseUrl}/v1/models`;
-      return yield* Effect.tryPromise({
-        try: (effectSignal) => fetchFn(modelsUrl, { signal: signal ?? effectSignal }),
-        catch: () =>
-          new TempoChannelError({ status: 502, message: "Failed to load upstream model list." }),
-      });
+      const fetchModels = (url: string) =>
+        Effect.tryPromise({
+          try: (effectSignal) => fetchFn(url, { signal: signal ?? effectSignal }),
+          catch: () =>
+            new TempoChannelError({ status: 502, message: "Failed to load upstream model list." }),
+        });
+      if (modelsUrl === openRouterModelsUrl) {
+        return yield* fetchModels(openRouterModelsUrl);
+      }
+      const primary = yield* fetchModels(modelsUrl).pipe(Effect.result);
+      if (primary._tag === "Success" && primary.success.ok) {
+        return primary.success;
+      }
+      if (primary._tag === "Success") {
+        void primary.success.body?.cancel().catch(() => undefined);
+      }
+      return yield* fetchModels(openRouterModelsUrl);
     },
   );
+
+  const listBoundlessModels: TempoChannelServiceShape["listBoundlessModels"] = Effect.fn(
+    "TempoChannel.listBoundlessModels",
+  )(function* (signal) {
+    const tempoConfig = yield* wallet.getSigningConfig();
+    if (!tempoConfig || tempoConfig.chainId !== Chain.mainnet.id) {
+      return [];
+    }
+    return yield* Effect.tryPromise({
+      try: (effectSignal) => boundlessCatalog.getModels(signal ?? effectSignal),
+      catch: () => undefined,
+    }).pipe(Effect.orElseSucceed(() => []));
+  });
 
   const runModelCall: TempoChannelServiceShape["runModelCall"] = Effect.fn(
     "TempoChannel.runModelCall",
   )(function* (input) {
     const tempoConfig =
       (yield* wallet.getSigningConfig(input.rootThreadId)) ?? (yield* wallet.getSigningConfig());
-    const source = tempoConfig ? ("tempo" as const) : ("openrouter" as const);
+    const explicitBoundless = input.model.startsWith("boundless:");
+    const normalizedModel = explicitBoundless
+      ? input.model.slice("boundless:".length)
+      : input.model;
+    const canRouteBoundless =
+      tempoConfig !== undefined &&
+      tempoConfig.chainId === Chain.mainnet.id &&
+      tempoConfig.url === DEFAULT_TEMPO_OPENROUTER_URL;
+    const useBoundless =
+      explicitBoundless ||
+      (canRouteBoundless &&
+        (normalizedModel.startsWith("boundless/") ||
+          (yield* Effect.tryPromise({
+            try: (effectSignal) =>
+              boundlessCatalog.hasModel(normalizedModel, input.signal ?? effectSignal),
+            catch: () => false,
+          }).pipe(Effect.orElseSucceed(() => false)))));
+    const source =
+      !useBoundless && canRouteBoundless
+        ? ("openrouter" as const)
+        : tempoConfig
+          ? ("tempo" as const)
+          : ("openrouter" as const);
     const messages: Array<{ readonly role: string; readonly content: string }> = [];
     if (input.system?.trim()) {
       messages.push({ role: "system", content: input.system.trim() });
     }
     messages.push({ role: "user", content: input.prompt });
     const rawBody = encodeChatRequestBody({
-      model: input.model,
+      model: normalizedModel,
       messages,
       ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
       ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
@@ -2286,6 +2460,7 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
       ...(input.runId ? { runId: input.runId } : {}),
       isToolCall: true,
       ...(input.reason ? { reason: input.reason } : {}),
+      ...(useBoundless ? { backend: "boundless" as const } : {}),
       rawBody,
       ...(input.signal ? { signal: input.signal } : {}),
     });
@@ -2317,6 +2492,7 @@ export const makeTempoChannel = Effect.fn("TempoChannel.make")(function* (
   return TempoChannel.of({
     executeChatCompletion,
     listModels,
+    listBoundlessModels,
     runModelCall,
     recoverOrphanedChannels,
     getUnsettledChannelCount,
@@ -2338,6 +2514,9 @@ export const layerNoop = Layer.succeed(
       Effect.fail(
         new TempoChannelError({ status: 503, message: "Inference gateway unavailable." }),
       ),
+    ),
+    listBoundlessModels: Effect.fn("TempoChannel.noopListBoundlessModels")(() =>
+      Effect.succeed([]),
     ),
     runModelCall: Effect.fn("TempoChannel.noopRunModelCall")(() =>
       Effect.fail(

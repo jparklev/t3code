@@ -25,7 +25,8 @@ import {
   zeroAddress,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { Account as TempoAccount, Actions, Chain } from "viem/tempo";
+import { getGasPrice } from "viem/actions";
+import { Account as TempoAccount, Actions, Addresses, Chain } from "viem/tempo";
 import { ousd, pathusd } from "viem/tokens";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -45,7 +46,7 @@ const THREAD_KEY_EXPIRY_SECONDS = 86_400;
 const THREAD_KEY_EXPIRY_SKEW_SECONDS = 300;
 const BALANCE_CACHE_TTL_MS = 15_000;
 const TEMPO_WALLET_MANAGE_URL = "https://wallet.tempo.xyz";
-const DEFAULT_TEMPO_OPENROUTER_URL = "https://openrouter.mpp.tempo.xyz";
+export const DEFAULT_TEMPO_OPENROUTER_URL = "https://openrouter.mpp.tempo.xyz";
 
 const PRIVATE_KEY_PATTERN = /^0x[0-9a-fA-F]{64}$/;
 const ACCESS_KEY_PATTERN = /^(0x[0-9a-fA-F]{64})@(0x[0-9a-fA-F]{40})$/;
@@ -147,26 +148,35 @@ function verifyKeyAuthorizationPolicy(input: {
     );
   }
 
-  const allowedSelectors = new Set(
+  const allowedEscrowSelectors = new Set(
     channelEscrowScopes().map((scope) => scope.selector.toLowerCase()),
   );
+  const transferSelectorLower = TIP20_TRANSFER_SELECTOR.toLowerCase();
   const returnedScopes = input.parsedAuth.scopes ?? [];
   if (returnedScopes.length === 0) {
     throw new Error("Authorized TIP-1011 access key must restrict allowed contract calls.");
   }
-  const seenSelectors = new Set<string>();
+  const seenEscrowSelectors = new Set<string>();
   for (const scope of returnedScopes) {
+    const targetLower = scope.address.toLowerCase();
+    const selectorLower =
+      "selector" in scope && typeof scope.selector === "string"
+        ? scope.selector.toLowerCase()
+        : undefined;
     if (
-      scope.address.toLowerCase() !== TEMPO_ESCROW.toLowerCase() ||
-      !("selector" in scope) ||
-      typeof scope.selector !== "string" ||
-      !allowedSelectors.has(scope.selector.toLowerCase())
+      targetLower === TEMPO_ESCROW.toLowerCase() &&
+      selectorLower &&
+      allowedEscrowSelectors.has(selectorLower)
     ) {
-      throw new Error("Authorized TIP-1011 access key includes an unexpected call scope.");
+      seenEscrowSelectors.add(selectorLower);
+      continue;
     }
-    seenSelectors.add(scope.selector.toLowerCase());
+    if (targetLower === expectedToken.toLowerCase() && selectorLower === transferSelectorLower) {
+      continue;
+    }
+    throw new Error("Authorized TIP-1011 access key includes an unexpected call scope.");
   }
-  if (seenSelectors.size !== allowedSelectors.size) {
+  if (seenEscrowSelectors.size !== allowedEscrowSelectors.size) {
     throw new Error(
       "Authorized TIP-1011 access key must include all four TIP-1034 escrow call scopes.",
     );
@@ -320,6 +330,9 @@ export function tempoTokenForChain(chainId: number): {
   return { address: ousd(Chain.mainnet.id).address, unit: "OUSD" };
 }
 
+const TIP20_TRANSFER_SELECTOR = toFunctionSelector("transfer(address,uint256)");
+const MAX_KEY_REGISTRATION_FEE_MICRO = 20_000n;
+
 export function channelEscrowScopes() {
   return [
     {
@@ -345,6 +358,11 @@ export function channelEscrowScopes() {
       ),
     },
   ] as const;
+}
+
+function accessKeyScopes(chainId: number) {
+  const { address: token } = tempoTokenForChain(chainId);
+  return [...channelEscrowScopes(), { address: token, selector: TIP20_TRANSFER_SELECTOR }] as const;
 }
 
 export const TEMPO_RPC_UNAVAILABLE_MESSAGE =
@@ -623,6 +641,75 @@ function normalizeDeviceCode(code: unknown, kind: "connect" | "budget"): SpendTe
   };
 }
 
+function rewriteUnsponsoredTxFeeToken<T>(tx: T, preferredFeeToken: Address): T {
+  if (typeof tx !== "object" || tx === null) return tx;
+  const rec = tx as Record<string, unknown>;
+  if (rec.feePayer || rec.feePayerSignature) return tx;
+  if (
+    typeof rec.feeToken !== "string" ||
+    rec.feeToken.toLowerCase() === preferredFeeToken.toLowerCase()
+  ) {
+    return tx;
+  }
+  return { ...rec, feeToken: preferredFeeToken } as T;
+}
+
+/**
+ * Ensures unsponsored Tempo transactions (e.g. Boundless OUSD sessions advertising `feeToken: USDC.e`)
+ * pay gas in the wallet's own TIP-20 token (OUSD on mainnet), keeping OUSD-only wallets and
+ * OUSD-scoped TIP-1011 access keys working without a separate USDC.e balance.
+ */
+export function withUnsponsoredFeeToken(
+  account: Account,
+  client: Client,
+  preferredFeeToken: Address,
+): { readonly account: Account; readonly client: Client } {
+  const originalSignTransaction = account.signTransaction?.bind(account);
+  const wrappedAccount: Account = originalSignTransaction
+    ? new Proxy(account, {
+        get(target, prop, receiver) {
+          if (prop === "signTransaction") {
+            return (tx: unknown, options?: unknown) =>
+              originalSignTransaction(
+                rewriteUnsponsoredTxFeeToken(tx, preferredFeeToken) as never,
+                options as never,
+              );
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      })
+    : account;
+
+  const originalRequest = client.request.bind(client);
+  const wrappedClient: Client = new Proxy(client, {
+    get(target, prop, receiver) {
+      if (prop === "account") return wrappedAccount;
+      if (prop === "request") {
+        return (args: { readonly method?: unknown; readonly params?: unknown }, opts?: unknown) => {
+          if (
+            (args?.method === "eth_fillTransaction" || args?.method === "eth_estimateGas") &&
+            Array.isArray(args.params) &&
+            args.params.length > 0
+          ) {
+            const first = args.params[0];
+            const rewritten = rewriteUnsponsoredTxFeeToken(first, preferredFeeToken);
+            if (rewritten !== first) {
+              return originalRequest(
+                { ...args, params: [rewritten, ...args.params.slice(1)] } as never,
+                opts as never,
+              );
+            }
+          }
+          return originalRequest(args as never, opts as never);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  return { account: wrappedAccount, client: wrappedClient };
+}
+
 export async function connectTempoSigner(input: {
   readonly account?: Address;
   readonly key: Hex;
@@ -636,16 +723,21 @@ export async function connectTempoSigner(input: {
   readonly chain: typeof Chain.testnet | typeof Chain.mainnet;
 }> {
   const chain = tempoChainForId(input.chainId);
+  const { address: preferredFeeToken } = tempoTokenForChain(input.chainId);
   const transport = http(input.rpcUrl, { retryCount: 0 });
+  const wrap = (account: Account, client: Client) => ({
+    ...withUnsponsoredFeeToken(account, client, preferredFeeToken),
+    chain,
+  });
   if (!input.account) {
     const eoa = privateKeyToAccount(input.key);
-    return { account: eoa, client: createClient({ account: eoa, chain, transport }), chain };
+    return wrap(eoa, createClient({ account: eoa, chain, transport }));
   }
 
   const base = TempoAccount.fromSecp256k1(input.key, { access: input.account });
   const baseClient = createClient({ account: base, chain, transport });
   if (!input.authorization) {
-    return { account: base, client: baseClient, chain };
+    return wrap(base, baseClient);
   }
 
   const probeClient = input.signal
@@ -673,7 +765,7 @@ export async function connectTempoSigner(input: {
         throw new Error("Tempo access key was revoked. Reconnect with your passkey.");
       }
       if (metadata.address.toLowerCase() === base.accessKeyAddress.toLowerCase()) {
-        return { account: base, client: baseClient, chain };
+        return wrap(base, baseClient);
       }
       if (metadata.address === zeroAddress && !lastKnownScopedKeyStatus.get(cacheKey)?.registered) {
         const auth = KeyAuthorization.deserialize(input.authorization);
@@ -682,14 +774,10 @@ export async function connectTempoSigner(input: {
             access: input.account,
             keyAuthorization: { ...auth, signature: auth.signature },
           });
-          return {
-            account: inline,
-            client: createClient({ account: inline, chain, transport }),
-            chain,
-          };
+          return wrap(inline, createClient({ account: inline, chain, transport }));
         }
       }
-      return { account: base, client: baseClient, chain };
+      return wrap(base, baseClient);
     } catch (error) {
       if (input.signal?.aborted) {
         throw new DOMException("Request cancelled.", "AbortError");
@@ -698,9 +786,135 @@ export async function connectTempoSigner(input: {
     }
   }
   if (lastKnownScopedKeyStatus.get(cacheKey)?.registered) {
-    return { account: base, client: baseClient, chain };
+    return wrap(base, baseClient);
   }
   throw new Error(TEMPO_RPC_UNAVAILABLE_MESSAGE);
+}
+
+export type RegisterScopedKeyResult =
+  | { readonly kind: "registered"; readonly txHash: Hex; readonly feeMicro: number }
+  | { readonly kind: "already_registered" }
+  | { readonly kind: "missing_transfer_scope"; readonly configurable: boolean }
+  | { readonly kind: "failed"; readonly reason: string };
+
+const inFlightKeyRegistrations = new Map<string, Promise<RegisterScopedKeyResult>>();
+
+/**
+ * Registers an unregistered TIP-1011 access key on-chain with one 0-value TIP-20 self-transfer
+ * when a gateway declines inline `keyAuthorization` (e.g. TIP-1166 configurable passkey keys).
+ * Because Tempo key authorizations are one-shot, a confirmed self-transfer also proves any prior
+ * inline-authorized open transaction can never execute.
+ */
+export async function registerScopedKeyOnChain(input: {
+  readonly config: TempoSigningConfig;
+  readonly signal?: AbortSignal;
+}): Promise<RegisterScopedKeyResult> {
+  const { config, signal } = input;
+  if (!config.rootAccount || !config.authorization) {
+    return { kind: "failed", reason: "No scoped key authorization available to register." };
+  }
+  const base = TempoAccount.fromSecp256k1(config.payerKey, { access: config.rootAccount });
+  const cacheKey = `${config.chainId}:${config.rootAccount.toLowerCase()}:${base.accessKeyAddress.toLowerCase()}`;
+  const existing = inFlightKeyRegistrations.get(cacheKey);
+  if (existing) return existing;
+
+  const run = (async (): Promise<RegisterScopedKeyResult> => {
+    const chain = tempoChainForId(config.chainId);
+    const { address: token } = tempoTokenForChain(config.chainId);
+    const transport = http(config.rpcUrl, {
+      retryCount: 0,
+      timeout: 30_000,
+      ...(signal ? { fetchOptions: { signal } } : {}),
+    });
+    const probeClient = createClient({ account: base, chain, transport });
+    try {
+      const metadata = await Actions.accessKey.getMetadata(probeClient, {
+        account: config.rootAccount!,
+        accessKey: base.accessKeyAddress,
+      });
+      if (metadata.isRevoked) {
+        return { kind: "failed", reason: "Tempo access key was revoked." };
+      }
+      if (metadata.address.toLowerCase() === base.accessKeyAddress.toLowerCase()) {
+        markScopedKeyRegistered(config);
+        return { kind: "already_registered" };
+      }
+      if (metadata.address !== zeroAddress) {
+        return { kind: "failed", reason: "Unexpected on-chain access key state." };
+      }
+
+      const auth = KeyAuthorization.deserialize(config.authorization!);
+      if (!auth.signature || auth.address.toLowerCase() !== base.accessKeyAddress.toLowerCase()) {
+        return { kind: "failed", reason: "Invalid Tempo key authorization." };
+      }
+      const hasTransferScope = (auth.scopes ?? []).some(
+        (scope) =>
+          scope.address.toLowerCase() === token.toLowerCase() &&
+          "selector" in scope &&
+          typeof scope.selector === "string" &&
+          scope.selector.toLowerCase() === TIP20_TRANSFER_SELECTOR.toLowerCase(),
+      );
+      if (!hasTransferScope) {
+        return {
+          kind: "missing_transfer_scope",
+          configurable: auth.signature.type === "configurable",
+        };
+      }
+
+      const inline = TempoAccount.fromSecp256k1(config.payerKey, {
+        access: config.rootAccount!,
+        keyAuthorization: { ...auth, signature: auth.signature },
+      });
+      const regClient = createClient({ account: inline, chain, transport });
+      const args = { token, to: config.rootAccount!, feeToken: token, amount: 0n } as const;
+      const gas = (await Actions.token.transfer.estimateGas(regClient, args)) + 100_000n;
+      const maxFeePerGas = (await getGasPrice(regClient)) + 100_000_000n;
+      if (gas * maxFeePerGas > MAX_KEY_REGISTRATION_FEE_MICRO * 10n ** 12n) {
+        return {
+          kind: "failed",
+          reason: "Tempo key registration fee exceeded safety cap.",
+        };
+      }
+      signal?.throwIfAborted();
+      const { receipt } = await Actions.token.transferSync(regClient, {
+        ...args,
+        gas,
+        maxFeePerGas,
+        maxPriorityFeePerGas: 0n,
+      });
+      if (receipt.status !== "success") {
+        return { kind: "failed", reason: "Tempo key registration transaction reverted." };
+      }
+      const keychainLogs = receipt.logs.filter(
+        (log) => log.address.toLowerCase() === Addresses.accountKeychain.toLowerCase(),
+      );
+      const { args: authorized } = Actions.accessKey.authorize.extractEvent(keychainLogs);
+      if (
+        authorized.account.toLowerCase() !== config.rootAccount!.toLowerCase() ||
+        authorized.publicKey.toLowerCase() !== base.accessKeyAddress.toLowerCase()
+      ) {
+        return { kind: "failed", reason: "Tempo key registration event mismatch." };
+      }
+      const feeMicro = Number(
+        (receipt.gasUsed * receipt.effectiveGasPrice + 10n ** 12n - 1n) / 10n ** 12n,
+      );
+      markScopedKeyRegistered(config);
+      if (feeMicro > 0) {
+        recordScopedKeyDeposit(config, feeMicro);
+      }
+      return { kind: "registered", txHash: receipt.transactionHash, feeMicro };
+    } catch (error) {
+      return {
+        kind: "failed",
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  })().finally(() => {
+    inFlightKeyRegistrations.delete(cacheKey);
+  });
+
+  inFlightKeyRegistrations.set(cacheKey, run);
+  return run;
 }
 
 async function readOnChainTempoBalance(input: {
@@ -716,6 +930,10 @@ async function readOnChainTempoBalance(input: {
   const client = createClient({ chain, transport: http(input.rpcUrl, { retryCount: 0 }) });
   const label = input.chainId === Chain.testnet.id ? "Tempo (Moderato testnet)" : "Tempo";
 
+  const addFundsUrl =
+    input.chainId === Chain.mainnet.id
+      ? `https://id.tempo.xyz/deposit?address=${encodeURIComponent(input.account)}&chain=mainnet&amount=5.00`
+      : undefined;
   try {
     const [bal, remainingLimit] = await Promise.all([
       Actions.token.getBalance(client, { account: input.account, token }),
@@ -767,6 +985,7 @@ async function readOnChainTempoBalance(input: {
         : {}),
       account: input.account,
       manageUrl: TEMPO_WALLET_MANAGE_URL,
+      ...(addFundsUrl ? { addFundsUrl } : {}),
     };
   } catch {
     return {
@@ -782,6 +1001,7 @@ async function readOnChainTempoBalance(input: {
         : {}),
       account: input.account,
       manageUrl: TEMPO_WALLET_MANAGE_URL,
+      ...(addFundsUrl ? { addFundsUrl } : {}),
     };
   }
 }
@@ -1297,10 +1517,18 @@ const make = Effect.gen(function* () {
         signal: abort.signal,
         device: "T3 Code · Tempo Wallet",
         challenge,
+        ...(chainId === Chain.mainnet.id
+          ? {
+              funding: {
+                amount: String(Math.min(5, Math.max(1, Math.round(allowanceUsd)))),
+                token: "OUSD",
+              },
+            }
+          : {}),
         accessKey: {
           expiry: `${DEFAULT_EXPIRY_DAYS}d`,
           limits,
-          scopes: channelEscrowScopes(),
+          scopes: accessKeyScopes(chainId),
         },
       });
 
@@ -1550,7 +1778,7 @@ const make = Effect.gen(function* () {
             limits: [
               { token, limit: BigInt(requestedLimitMicro), period: THREAD_KEY_EXPIRY_SECONDS },
             ],
-            scopes: channelEscrowScopes(),
+            scopes: accessKeyScopes(config.chainId),
           },
         });
         return await verifyBudgetAuthorizationSession({

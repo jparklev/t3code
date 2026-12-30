@@ -185,7 +185,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
-import { useThreadSpendCharges } from "./ThreadSpendBar";
+import { AssistantRetryWithBoostButton, useThreadSpendCharges } from "./ThreadSpendBar";
 import {
   formatChargeAmountLabel,
   formatQuietTurnSpendSubject,
@@ -2433,6 +2433,16 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
             <AssistantSpend
               environmentId={props.environmentId}
               iconColor={iconSubtleColor}
+              projectedItem={message.projectedItem}
+            />
+          ) : null}
+          {message.projectedItem ? (
+            <AssistantRetryWithBoostButton
+              environmentId={props.environmentId}
+              threadId={props.threadId}
+              iconColor={iconSubtleColor}
+              buttonSize={props.replyActionSize.button}
+              iconSize={props.replyActionSize.icon}
               projectedItem={message.projectedItem}
             />
           ) : null}

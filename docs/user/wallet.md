@@ -6,6 +6,8 @@ T3 Code's Wallet manages one shared **monthly allowance** across paid models (`t
 
 1. **Connect once with a Tempo passkey** (or configure an OpenRouter API key / Mercator OAuth).
    - Connecting Tempo issues a scoped **TIP-1011** access key with a 30-day limit aligned to your monthly allowance and restricted to the four **TIP-1034** channel escrow calls (`open`, `topUp`, `requestClose`, `withdraw`).
+   - On Tempo mainnet, passkey sign-in includes an OUSD funding hint so low balances can top up during onboarding, and Wallet surfaces a quiet **Add funds** link whenever your mainnet balance drops below `$5`.
+   - Connecting Tempo also enables T3's bundled **Paid models** (Pi over OpenRouter) automatically with zero separate CLI installation, unless you already disabled or reset it.
    - Your passkey stays on your device; T3 verifies the **TIP-1053** challenge proof and TIP-1011 key policy before storing the scoped access key.
    - Note on Tempo key consumption: TIP-1011 limits count gross channel deposits, whereas T3's monthly allowance tracks settled charges plus active pending holds. If a channel's gross deposits exhaust the key while your monthly allowance still has room, T3 prompts to authorize a fresh key with your passkey.
 2. **One monthly allowance (default $20/month, UTC calendar month).**
@@ -16,6 +18,7 @@ T3 Code's Wallet manages one shared **monthly allowance** across paid models (`t
 3. **Included tools first + one-shot Boost.**
    - By default (**Included first**), agents prefer your built-in subscription tools (such as native web search) and pay only when you named a paid service/model, nothing included can do the job (e.g. X/Twitter data), or you pressed **Boost** on that message.
    - **Boost** attaches to the exact message you send (including a new thread's first message), never affects an already-running turn, carries to sub-agents of that run, and expires automatically when that run finishes.
+   - **Retry with Boost:** On the latest completed unboosted reply, press the quiet **Retry with Boost** action to queue a boosted retry without retyping. If a paid tool was blocked in **Boost only** mode, **Retry with Boost** appears directly as a visible button on that reply.
    - Every paid call requires a brief **reason**, shown on its receipt.
    - Flip **Included tools only** on any thread to hide and block paid tools there.
    - Prefer stricter control? Switch **Paid tools mode** in Wallet or Settings to **Boost only** (paid tools require Boost on that message) or **Ask first** (confirm once per thread).

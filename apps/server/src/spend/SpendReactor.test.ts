@@ -7,6 +7,10 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import {
+  ProviderDriverKind,
+  defaultInstanceIdForDriver,
+} from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -18,6 +22,7 @@ import * as SpendApprovalCard from "../mcp/SpendApprovalCard.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as SpendLedger from "./SpendLedger.ts";
 import * as SpendReactor from "./SpendReactor.ts";
@@ -37,6 +42,9 @@ function makeReactorTestLayer(
     readonly spendApprovalMode?: "included_first" | "boost_only" | "ask";
     readonly activeRunByThread?: ReadonlyMap<ThreadId, RunId>;
     readonly lifecycleQueue?: Queue.Queue<OrchestrationV2DomainEvent>;
+    readonly getWalletConnected?: () => boolean;
+    readonly onPiRefresh?: () => void;
+    readonly initialProviderInstances?: Record<string, unknown>;
   },
 ) {
   const stoppedThreads: Array<ThreadId> = [];
@@ -79,7 +87,7 @@ function makeReactorTestLayer(
   } as unknown as Orchestrator.OrchestratorV2Shape);
 
   const wallet = Layer.succeed(TempoWallet, {
-    isConnected: () => Effect.succeed(false),
+    isConnected: () => Effect.sync(() => options?.getWalletConnected?.() ?? false),
     getPendingConnect: () => Effect.undefined,
     getLastConnectError: () => Effect.undefined,
     getSigningConfig: () => Effect.undefined,
@@ -109,16 +117,43 @@ function makeReactorTestLayer(
         ...(options?.spendApprovalMode !== undefined
           ? { spendApprovalMode: options.spendApprovalMode }
           : {}),
+        ...(options?.initialProviderInstances !== undefined
+          ? { providerInstances: options.initialProviderInstances as never }
+          : {}),
       }),
     ),
     Layer.provideMerge(SqlitePersistence.layerMemory),
     Layer.provideMerge(NodeCrypto.layer),
   );
 
+  const registryLayer = Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+    getInstance: () => Effect.undefined,
+    listInstances: Effect.succeed(
+      options?.onPiRefresh
+        ? [
+            {
+              instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("pi")),
+              driverKind: ProviderDriverKind.make("pi"),
+              snapshot: {
+                refresh: Effect.sync(() => {
+                  options.onPiRefresh?.();
+                  return {} as never;
+                }),
+              },
+            } as never,
+          ]
+        : [],
+    ),
+    listUnavailable: Effect.succeed([]),
+    streamChanges: Stream.empty,
+    subscribeChanges: Effect.die("unused"),
+  });
+
   const layer = SpendReactor.layer.pipe(
     Layer.provideMerge(base),
     Layer.provideMerge(projections),
     Layer.provideMerge(orchestrator),
+    Layer.provide(registryLayer),
     Layer.provide(spendCard),
     Layer.provide(TempoChannel.layerNoop),
     Layer.provide(wallet),
@@ -399,5 +434,91 @@ describe("SpendReactor", () => {
         });
       }).pipe(Effect.provide(layer));
     },
+  );
+
+  it.effect(
+    "auto-enables Paid models (pi) on Tempo wallet connect, refreshes Pi on connect/disconnect, and respects explicit user disable",
+    () =>
+      Effect.gen(function* () {
+        let connected = false;
+        const refreshQueue = yield* Queue.unbounded<number>();
+        let refreshes = 0;
+        const { layer } = makeReactorTestLayer([], {
+          getWalletConnected: () => connected,
+          onPiRefresh: () => {
+            refreshes += 1;
+            Queue.offerUnsafe(refreshQueue, refreshes);
+          },
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* SpendReactor.SpendReactor;
+          const ledger = yield* SpendLedger.SpendLedger;
+          const settings = yield* ServerSettingsService;
+
+          yield* reactor.start();
+          const piId = defaultInstanceIdForDriver(ProviderDriverKind.make("pi"));
+          expect((yield* settings.getSettings).providerInstances[piId]).toBeUndefined();
+
+          // Connect wallet -> auto-enables Pi as "Paid models" and refreshes Pi snapshots.
+          connected = true;
+          yield* ledger.notifyChanged();
+          expect(yield* Queue.take(refreshQueue)).toBe(1);
+          const afterConnect = (yield* settings.getSettings).providerInstances[piId];
+          expect(afterConnect?.enabled).toBe(true);
+          expect(afterConnect?.displayName).toBe("Paid models");
+
+          // Disconnect wallet -> refreshes Pi snapshots without removing user config.
+          connected = false;
+          yield* ledger.notifyChanged();
+          expect(yield* Queue.take(refreshQueue)).toBe(2);
+
+          // Resetting "Paid models" (removing the provider instance) MUST stick across reconnects!
+          yield* settings.updateProviderInstance({ operation: "remove", instanceId: piId });
+          expect((yield* settings.getSettings).providerInstances[piId]).toBeUndefined();
+          connected = true;
+          yield* ledger.notifyChanged();
+          expect(yield* Queue.take(refreshQueue)).toBe(3);
+          expect((yield* settings.getSettings).providerInstances[piId]).toBeUndefined();
+        }).pipe(Effect.provide(layer));
+
+        // Explicit user disable MUST NOT be overwritten when Tempo connects.
+        let connectedDisabled = false;
+        const disabledRefreshQueue = yield* Queue.unbounded<void>();
+        const piId = defaultInstanceIdForDriver(ProviderDriverKind.make("pi"));
+        const { layer: disabledLayer } = makeReactorTestLayer([], {
+          getWalletConnected: () => connectedDisabled,
+          onPiRefresh: () => {
+            Queue.offerUnsafe(disabledRefreshQueue, undefined);
+          },
+          initialProviderInstances: {
+            [piId]: {
+              driver: ProviderDriverKind.make("pi"),
+              enabled: false,
+              config: { enabled: false },
+            },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* SpendReactor.SpendReactor;
+          const ledger = yield* SpendLedger.SpendLedger;
+          const settings = yield* ServerSettingsService;
+          yield* reactor.start();
+
+          connectedDisabled = true;
+          yield* ledger.notifyChanged();
+          yield* Queue.take(disabledRefreshQueue);
+          expect((yield* settings.getSettings).providerInstances[piId]?.enabled).toBe(false);
+
+          // Even after resetting a pre-disabled Pi instance to defaults, reconnecting MUST NOT re-enable it.
+          yield* settings.updateProviderInstance({ operation: "remove", instanceId: piId });
+          connectedDisabled = false;
+          yield* ledger.notifyChanged();
+          yield* Queue.take(disabledRefreshQueue);
+          connectedDisabled = true;
+          yield* ledger.notifyChanged();
+          yield* Queue.take(disabledRefreshQueue);
+          expect((yield* settings.getSettings).providerInstances[piId]).toBeUndefined();
+        }).pipe(Effect.provide(disabledLayer));
+      }),
   );
 });

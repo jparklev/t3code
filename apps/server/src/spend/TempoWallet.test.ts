@@ -24,7 +24,9 @@ import {
   readScopedKeyStatus,
   recordScopedKeyDeposit,
   verifyBudgetAuthorizationSession,
+  withUnsponsoredFeeToken,
 } from "./TempoWallet.ts";
+import { toFunctionSelector } from "viem";
 
 const OWNER_PK = "0xac0974bec39a17e36ba6a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80" as Hex;
 const OTHER_PK = "0x59c6995e998f97a5a0044966f094538a009d74290f5811cfba6a6b4d238ff944" as Hex;
@@ -926,5 +928,119 @@ describe("TempoWallet.verifyBudgetAuthorizationSession", () => {
       { ...config, payerKey: coldPk },
     );
     expect(coldFail).toEqual({ ok: false, reason: TEMPO_RPC_UNAVAILABLE_MESSAGE });
+  });
+
+  it("rewrites unsponsored feeToken to OUSD while leaving sponsored transactions untouched", async () => {
+    const ousdAddr = ousd(Chain.mainnet.id).address;
+    const usdceAddr = "0x20c000000000000000000000b9537d11c60e8b50" as Address;
+    const signed: Array<Record<string, unknown>> = [];
+    const requested: Array<{ method: string; feeToken?: unknown; feePayer?: unknown }> = [];
+    const rawAccount = {
+      address: OWNER.address,
+      signTransaction: async (tx: Record<string, unknown>) => {
+        signed.push(tx);
+        return "0xdeadbeef" as Hex;
+      },
+    };
+    const rawClient = {
+      account: rawAccount,
+      request: async (args: { method: string; params?: Array<Record<string, unknown>> }) => {
+        const first = args.params?.[0];
+        requested.push({
+          method: args.method,
+          feeToken: first?.feeToken,
+          feePayer: first?.feePayer,
+        });
+        return {};
+      },
+    };
+
+    const { account, client } = withUnsponsoredFeeToken(
+      rawAccount as never,
+      rawClient as never,
+      ousdAddr,
+    );
+
+    await client.request({
+      method: "eth_fillTransaction",
+      params: [{ feeToken: usdceAddr }],
+    } as never);
+    await client.request({
+      method: "eth_fillTransaction",
+      params: [{ feeToken: usdceAddr, feePayer: true }],
+    } as never);
+    await account.signTransaction!({ feeToken: usdceAddr } as never);
+    await account.signTransaction!({ feeToken: usdceAddr, feePayer: true } as never);
+
+    expect(requested).toEqual([
+      { method: "eth_fillTransaction", feeToken: ousdAddr, feePayer: undefined },
+      { method: "eth_fillTransaction", feeToken: usdceAddr, feePayer: true },
+    ]);
+    expect(signed).toEqual([{ feeToken: ousdAddr }, { feeToken: usdceAddr, feePayer: true }]);
+  });
+
+  it("accepts the 4 escrow scopes plus token transfer for on-chain key registration and rejects other token scopes", async () => {
+    const transferSel = toFunctionSelector("transfer(address,uint256)");
+    const approveSel = toFunctionSelector("approve(address,uint256)");
+    const valid = await verifyBudgetAuthorizationSession({
+      session: {
+        address: OWNER.address,
+        accessToken: "jwt-ok",
+        accessKey: {
+          account: OWNER.address,
+          privateKey: ACCESS_PK,
+          chainId: CHAIN_ID,
+          keyAuthorization: makeRpcAuth({
+            allowedCalls: [
+              {
+                target: TEMPO_ESCROW,
+                selectorRules: channelEscrowScopes().map((s) => ({ selector: s.selector })),
+              },
+              {
+                target: TOKEN,
+                selectorRules: [{ selector: transferSel }],
+              },
+            ],
+          }),
+        },
+      },
+      expectedAccount: OWNER.address,
+      chainId: CHAIN_ID,
+      challenge: "t3-budget:thread-reg:2:1800000000",
+      grantMicro: 2_000_000,
+      ...stubVerify,
+    });
+    expect(valid.kind).toBe("scoped_key");
+
+    await expect(
+      verifyBudgetAuthorizationSession({
+        session: {
+          address: OWNER.address,
+          accessToken: "jwt-ok",
+          accessKey: {
+            account: OWNER.address,
+            privateKey: ACCESS_PK,
+            chainId: CHAIN_ID,
+            keyAuthorization: makeRpcAuth({
+              allowedCalls: [
+                {
+                  target: TEMPO_ESCROW,
+                  selectorRules: channelEscrowScopes().map((s) => ({ selector: s.selector })),
+                },
+                {
+                  target: TOKEN,
+                  selectorRules: [{ selector: approveSel }],
+                },
+              ],
+            }),
+          },
+        },
+        expectedAccount: OWNER.address,
+        chainId: CHAIN_ID,
+        challenge: "t3-budget:thread-reg-bad:2:1800000000",
+        grantMicro: 2_000_000,
+        ...stubVerify,
+      }),
+    ).rejects.toThrow(/unexpected call scope/i);
   });
 });

@@ -21,6 +21,7 @@ const run = (
   ordinal,
   providerInstanceId: instanceId,
   modelSelection: { instanceId, model },
+  status: "completed",
 });
 
 const projection = {

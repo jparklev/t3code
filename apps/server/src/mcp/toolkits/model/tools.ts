@@ -14,13 +14,13 @@ const NonEmptyText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLeng
 
 const RunModelTool = Tool.make("t3_run_model", {
   description:
-    "Paid. Prefer built-in included tools first; use only when the user named a model, nothing included fits, or Boost is enabled. Runs 1 prompt or a parallel batch (up to 25) on OpenRouter/Tempo under the monthly T3 Wallet allowance. One-shot inference; no shell/files.",
+    "Paid. Prefer default tools first; use only when the user named a model, no default tool fits, or Boost is enabled. Runs 1 prompt or a parallel batch (up to 25) on OpenRouter/Tempo under the monthly T3 Wallet allowance. One-shot inference; no shell/files.",
   parameters: Schema.Struct({
     model: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)).annotate({
       description: "Model ID, e.g. deepseek/deepseek-chat-v3.1.",
     }),
     reason: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)).annotate({
-      description: "Brief reason why paying for this model call is needed beyond included tools.",
+      description: "Brief reason why paying for this model call is needed beyond default tools.",
     }),
     prompt: Schema.optional(NonEmptyText.annotate({ description: "Single prompt." })),
     prompts: Schema.optional(

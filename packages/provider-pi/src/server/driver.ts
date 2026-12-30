@@ -42,8 +42,10 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   makeCachedProviderMaintenanceResolution,
+  makeManualOnlyProviderMaintenanceCapabilities,
   resolveProviderMaintenanceCapabilitiesEffect,
 } from "@t3tools/provider-core/server/maintenanceResolver";
+import { resolvePiCommand } from "./command.ts";
 import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
@@ -123,14 +125,6 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
     delete processEnv.T3_TEMPO_PAYER_KEY;
     delete processEnv.T3_TEMPO_MAX_DEPOSIT;
     delete processEnv.T3_TEMPO_RPC_URL;
-    const walletFunded =
-      host.hasInferenceFunding !== undefined
-        ? yield* host.hasInferenceFunding().pipe(Effect.orElseSucceed(() => false))
-        : false;
-    const statusProbeEnv =
-      walletFunded && !processEnv[OPENROUTER_API_KEY_VAR]?.trim()
-        ? { ...processEnv, [OPENROUTER_API_KEY_VAR]: "t3-wallet-gateway-probe" }
-        : processEnv;
     const hasOpenRouterKey = environment.some(
       (entry) => entry.name === OPENROUTER_API_KEY_VAR && entry.value.trim().length > 0,
     );
@@ -159,11 +153,21 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
     } satisfies PiSettings;
     const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
-      resolveProviderMaintenanceCapabilitiesEffect(PiMaintenanceResolver, {
-        binaryPath: effectiveConfig.binaryPath,
-        env: processEnv,
-        npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
-      }).pipe(
+      resolvePiCommand(effectiveConfig.binaryPath, processEnv, host.bundledPiCommand).pipe(
+        Effect.flatMap((resolved) =>
+          resolved.bundled
+            ? Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: DRIVER_KIND,
+                  packageName: null,
+                }),
+              )
+            : resolveProviderMaintenanceCapabilitiesEffect(PiMaintenanceResolver, {
+                binaryPath: effectiveConfig.binaryPath,
+                env: processEnv,
+                npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
+              }),
+        ),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, pathService),
@@ -190,21 +194,51 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       driver: DRIVER_KIND,
       load: Effect.promise(() => import("./textGeneration.ts")).pipe(
         Effect.flatMap(({ makePiTextGeneration }) =>
-          makePiTextGeneration(effectiveConfig, processEnv, host.compatibility),
+          makePiTextGeneration(
+            effectiveConfig,
+            processEnv,
+            host.compatibility,
+            host.bundledPiCommand,
+          ),
         ),
       ),
     });
 
-    const checkProvider = fileSystem
-      .makeDirectory(probeCwd, { recursive: true })
-      .pipe(
-        Effect.ignore,
-        Effect.andThen(
-          checkPiProviderStatus(effectiveConfig, statusProbeEnv, probeCwd, host.compatibility),
-        ),
-        Effect.map(stampIdentity),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
+    const checkProvider = fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
+      Effect.ignore,
+      Effect.andThen(
+        Effect.all({
+          walletFunded:
+            host.hasInferenceFunding !== undefined
+              ? host.hasInferenceFunding().pipe(Effect.orElseSucceed(() => false))
+              : Effect.succeed(false),
+          boundlessModels:
+            host.listBoundlessModels !== undefined
+              ? host.listBoundlessModels().pipe(Effect.orElseSucceed(() => []))
+              : Effect.succeed([]),
+        }),
+      ),
+      Effect.flatMap(({ walletFunded, boundlessModels }) => {
+        // Tempo mainnet uses Boundless metered streaming; only inject the OpenRouter probe key
+        // when non-Boundless funding (e.g. testnet/custom gateway) is active without an API key.
+        const currentProbeEnv =
+          walletFunded &&
+          boundlessModels.length === 0 &&
+          !processEnv[OPENROUTER_API_KEY_VAR]?.trim()
+            ? { ...processEnv, [OPENROUTER_API_KEY_VAR]: "t3-wallet-gateway-probe" }
+            : processEnv;
+        return checkPiProviderStatus(
+          effectiveConfig,
+          currentProbeEnv,
+          probeCwd,
+          host.compatibility,
+          host.bundledPiCommand,
+          boundlessModels,
+        );
+      }),
+      Effect.map(stampIdentity),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
 
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<PiSettings>>({
@@ -254,7 +288,12 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
           ? snapshot.getSnapshot
           : Effect.all([
               snapshot.getSnapshot,
-              discoverPiCommandsForCwd(effectiveConfig, processEnv, workspaceCwd).pipe(
+              discoverPiCommandsForCwd(
+                effectiveConfig,
+                processEnv,
+                workspaceCwd,
+                host.bundledPiCommand,
+              ).pipe(
                 Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
                 Effect.mapError(
                   (cause) =>

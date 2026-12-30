@@ -1,5 +1,8 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2ProviderTurn } from "@t3tools/contracts/orchestrationV2";
+import {
+  ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
+  type OrchestrationV2ProviderTurn,
+} from "@t3tools/contracts/orchestrationV2";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type {
   SpendCharge,
@@ -12,6 +15,9 @@ import { formatCostUsd } from "@t3tools/shared/usageFormat";
 import { msg } from "gt-i18n";
 
 const TEMPO_KEY_EXPIRY_WARN_MS = 5 * 24 * 60 * 60 * 1000;
+const LOW_BALANCE_ADD_FUNDS_USD = 5;
+
+export const RETRY_WITH_BOOST_PROMPT = "Try again, using paid tools where they help.";
 
 export const SPEND_ALLOWANCE_PRESETS = [10, 20, 50, 100] as const;
 
@@ -71,6 +77,73 @@ export function canUseBoost(snapshot: SpendSnapshot | null | undefined): boolean
   if (snapshot.paused || snapshot.monthlyAllowanceUsd <= 0) return false;
   if (snapshot.currentThreadIncludedOnly === true) return false;
   return snapshot.tempoWalletConnected || snapshot.balances.length > 0;
+}
+
+/** Quietly surfaces an "Add funds" top-up link when a connected Tempo balance is low (< $5). */
+export function shouldShowAddFunds(balance: SpendWalletBalance | undefined): boolean {
+  if (!balance?.addFundsUrl) return false;
+  return balance.availableUsd !== null && balance.availableUsd < LOW_BALANCE_ADD_FUNDS_USD;
+}
+
+export type RetryWithBoostState = "hidden" | "subtle" | "prominent";
+
+const ACTIVE_RUN_STATUSES = new Set<string>(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES);
+
+/** Summarizes thread runs for Retry with Boost eligibility across clients, skipping rolled-back runs. */
+export function summarizeThreadRetryContext(
+  runs: ReadonlyArray<{
+    readonly id: string;
+    readonly ordinal: number;
+    readonly status?: string | undefined;
+    readonly boost?: boolean | undefined;
+  }>,
+  runId: string | null | undefined,
+): {
+  readonly latestRunId: string | null;
+  readonly runWasBoosted: boolean;
+  readonly isWorking: boolean;
+} {
+  let latestRun: (typeof runs)[number] | undefined;
+  let runWasBoosted = false;
+  let isWorking = false;
+  for (const run of runs) {
+    if (run.status === "rolled_back") continue;
+    if (!latestRun || run.ordinal > latestRun.ordinal) latestRun = run;
+    if (runId !== undefined && runId !== null && run.id === runId && run.boost === true) {
+      runWasBoosted = true;
+    }
+    if (run.status !== undefined && ACTIVE_RUN_STATUSES.has(run.status)) {
+      isWorking = true;
+    }
+  }
+  return { latestRunId: latestRun?.id ?? null, runWasBoosted, isWorking };
+}
+
+/**
+ * Shared visibility predicate for one-click "Retry with Boost":
+ * - `prominent`: a paid tool on this latest unboosted run was explicitly blocked by `boost_only` mode.
+ * - `subtle`: latest completed unboosted run when Boost is available (quiet hover icon for fallback answers).
+ * - `hidden`: older runs, already-boosted runs, active work, read-only views, or Boost unavailable.
+ */
+export function resolveRetryWithBoostState(input: {
+  readonly snapshot: SpendSnapshot | null | undefined;
+  readonly runId: string | undefined;
+  readonly latestRunId: string | null;
+  readonly runWasBoosted: boolean;
+  readonly canOperate: boolean;
+  readonly isWorking: boolean;
+}): RetryWithBoostState {
+  if (
+    !input.canOperate ||
+    input.isWorking ||
+    !input.runId ||
+    input.runId !== input.latestRunId ||
+    input.runWasBoosted ||
+    !canUseBoost(input.snapshot)
+  ) {
+    return "hidden";
+  }
+  return input.snapshot?.boostBlockedRunId === input.runId ? "prominent" : "subtle";
 }
 
 /** Shared visibility predicate for mobile/Nitro thread spend bars (never hides connection errors). */
@@ -430,15 +503,17 @@ export function isTempoTransactionUrl(url: string): boolean {
 }
 
 export const turnSpendCopy = {
+  addFunds: msg("Add funds"),
   allowanceReachedNote: msg("Monthly allowance reached. Raise the cap or wait for reset."),
   billedLabel: msg("Billed by provider"),
   estimatedLabel: msg("Estimated spend"),
   estimatedShortLabel: msg("Est."),
   modeAskDesc: msg("Ask once per thread each month."),
   modeBoostOnlyDesc: msg("Paid tools run only when you press Boost."),
-  modeIncludedFirstDesc: msg("Prefer included tools; pay when needed or Boosted."),
+  modeIncludedFirstDesc: msg("Prefer default tools; pay when needed or Boosted."),
   pricingPerMillion: msg("USD per million tokens (input / output)"),
   receiptsLabel: msg("Payment receipts"),
+  retryWithBoost: msg("Retry with Boost"),
   settlingLabel: msg("Settling"),
   unsettledChannelOne: msg("1 Tempo channel is still settling; retrying automatically."),
   unsettledChannelsMany: msg("Some Tempo channels are still settling; retrying automatically."),

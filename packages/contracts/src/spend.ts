@@ -49,6 +49,7 @@ export const SpendWalletBalance = Schema.Struct({
   expiresAt: Schema.optionalKey(IsoDateTime),
   account: Schema.optionalKey(TrimmedNonEmptyString),
   manageUrl: Schema.optionalKey(TrimmedNonEmptyString),
+  addFundsUrl: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type SpendWalletBalance = typeof SpendWalletBalance.Type;
 
@@ -71,6 +72,7 @@ export const SpendSnapshot = Schema.Struct({
   monthResetsAt: IsoDateTime,
   approvalMode: SpendApprovalMode,
   currentThreadIncludedOnly: Schema.optionalKey(Schema.Boolean),
+  boostBlockedRunId: Schema.optionalKey(TrimmedNonEmptyString),
   currentThreadBudget: Schema.optionalKey(SpendThreadBudget),
   balances: Schema.Array(SpendWalletBalance),
   budgets: Schema.Array(SpendThreadBudget),

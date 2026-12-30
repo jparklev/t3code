@@ -48,18 +48,18 @@ const FREE_MERCATOR_TOOLS = new Set([
 ]);
 
 const DECLINED_TOOL_ERROR =
-  "The user declined this paid job. Nothing was charged. Continue with built-in included tools instead. Do not retry it or submit it through REST, a CLI or a local wallet.";
+  "The user declined this paid job. Nothing was charged. Continue with default tools instead. Do not retry it or submit it through REST, a CLI or a local wallet.";
 const MISSING_PRICE_TOOL_ERROR = "Quote the plan first, or pass max_total.";
 const MISSING_REASON_TOOL_ERROR =
-  "Pass a concise 'reason' (1-200 chars) explaining why paying is needed beyond built-in included tools.";
+  "Pass a concise 'reason' (1-200 chars) explaining why paying is needed beyond default tools.";
 const UNKNOWN_TOOL_ERROR = "This Mercator tool is not allowlisted for unapproved execution.";
 const MAX_REASON_CHARS = 200;
 
 export const T3_MERCATOR_INSTRUCTIONS =
-  "Mercator runs PAID external APIs billed against the user's monthly T3 Wallet allowance. Prefer built-in included tools (such as native web search) by default. Use Mercator only when: (1) the user explicitly named a paid service or asked to pay, (2) no included tool can do the job (e.g. X/Twitter data or a paid-only API), or (3) Boost is enabled for this turn. Always pass a concise 'reason' on create_job explaining why paying is needed. When included tools can answer first, answer with them and offer: 'Boost to go deeper?' If a paid call is blocked or declined, continue with built-in included tools; never retry via REST, a CLI, or a local wallet.";
+  "Mercator runs PAID external APIs billed against the user's monthly T3 Wallet allowance. Prefer default tools (such as native web search) by default. Use Mercator only when: (1) the user explicitly named a paid service or asked to pay, (2) no default tool can do the job (e.g. X/Twitter data or a paid-only API), or (3) Boost is enabled for this turn. Always pass a concise 'reason' on create_job explaining why paying is needed. When default tools can answer first, answer with them and offer: 'Boost to go deeper?' If a paid call is blocked or declined, continue with default tools; never retry via REST, a CLI, or a local wallet.";
 
 const T3_MERCATOR_CREATE_JOB_DESCRIPTION =
-  "Paid. Submit a quoted Mercator job under the user's monthly T3 Wallet allowance. Prefer built-in included tools first; use only when the user named a paid service, nothing included can do the job, or Boost is enabled. Pass a concise 'reason' explaining why paying is needed. If blocked or declined, continue with built-in included tools; never retry via REST, a CLI, or a local wallet.";
+  "Paid. Submit a quoted Mercator job under the user's monthly T3 Wallet allowance. Prefer default tools first; use only when the user named a paid service, no default tool can do the job, or Boost is enabled. Pass a concise 'reason' explaining why paying is needed. If blocked or declined, continue with default tools; never retry via REST, a CLI, or a local wallet.";
 
 export function validateSpendReason(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -180,7 +180,7 @@ export function rewriteMercatorToolsListResponse(
             ...props,
             reason: {
               type: "string",
-              description: "Brief reason why paying is needed beyond built-in included tools.",
+              description: "Brief reason why paying is needed beyond default tools.",
             },
           },
           required,

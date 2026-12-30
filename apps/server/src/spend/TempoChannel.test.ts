@@ -56,6 +56,7 @@ interface SimHarness {
     readonly opens: number;
     readonly closes: number;
     readonly topUps: number;
+    readonly registrations: number;
     readonly openChannels: number;
   };
   readonly closeAllChannelsAsPayee: (settledMicro: bigint) => void;
@@ -119,6 +120,7 @@ async function startSimulatedTempoGateway(opts?: {
   const channels = new Map<Hex, { deposit: bigint; settled: bigint; closeRequestedAt: number }>();
   let keyRegistered = opts?.scopedKey?.initiallyRegistered ?? false;
   let remainingKeyLimit = opts?.scopedKey?.limitMicro ?? 0n;
+  let registrations = 0;
   const payerAddress = opts?.scopedKey?.rootAccount ?? PAYER.address;
 
   const sendRaw = (raw: Hex): Hex => {
@@ -127,11 +129,78 @@ async function startSimulatedTempoGateway(opts?: {
       calls: ReadonlyArray<{ to?: Address; data?: Hex }>;
       keyAuthorization?: unknown;
     };
-    if (opts?.scopedKey && tx.keyAuthorization) {
+    const justRegistered = Boolean(opts?.scopedKey && tx.keyAuthorization);
+    if (justRegistered) {
       if (keyRegistered) {
         throw new Error("KeyAlreadyExists");
       }
       keyRegistered = true;
+    }
+    const tokenTransferCall = tx.calls.find(
+      (c) =>
+        c.to?.toLowerCase() === TOKEN.toLowerCase() &&
+        typeof c.data === "string" &&
+        c.data.toLowerCase().startsWith("0xa9059cbb"),
+    );
+    if (tokenTransferCall && tx.calls.length === 1) {
+      if (justRegistered) registrations += 1;
+      const gasFeeMicro = 2_600n;
+      if (opts?.scopedKey) {
+        if (gasFeeMicro > remainingKeyLimit) {
+          throw new Error("SpendingLimitExceeded");
+        }
+        remainingKeyLimit -= gasFeeMicro;
+      }
+      receipts.set(txHash, {
+        status: "0x1",
+        transactionHash: txHash,
+        blockNumber: `0x${txNonce.toString(16)}`,
+        gasUsed: "0x40000",
+        effectiveGasPrice: "0x1",
+        logs: [
+          ...(justRegistered && opts?.scopedKey
+            ? [
+                {
+                  address: "0xaaaaaaaa00000000000000000000000000000000",
+                  topics: encodeEventTopics({
+                    abi: Abis.accountKeychain,
+                    eventName: "KeyAuthorized",
+                    args: {
+                      account: opts.scopedKey.rootAccount,
+                      publicKey: opts.scopedKey.accessKey,
+                    },
+                  } as never),
+                  data: encodeAbiParameters(
+                    [{ type: "uint8" }, { type: "uint64" }],
+                    [0, BigInt(SCOPED_KEY_EXPIRY)],
+                  ),
+                  logIndex: "0x0",
+                },
+              ]
+            : []),
+          {
+            address: TOKEN,
+            topics: encodeEventTopics({
+              abi: [
+                {
+                  type: "event",
+                  name: "Transfer",
+                  inputs: [
+                    { name: "from", type: "address", indexed: true },
+                    { name: "to", type: "address", indexed: true },
+                    { name: "amount", type: "uint256", indexed: false },
+                  ],
+                },
+              ],
+              eventName: "Transfer",
+              args: { from: payerAddress, to: payerAddress },
+            } as never),
+            data: encodeAbiParameters([{ type: "uint256" }], [0n]),
+            logIndex: justRegistered ? "0x1" : "0x0",
+          },
+        ],
+      });
+      return txHash;
     }
     const callData =
       tx.calls.find((c) => c.to?.toLowerCase() === ESCROW.toLowerCase() && c.data)?.data ??
@@ -510,7 +579,7 @@ async function startSimulatedTempoGateway(opts?: {
   return {
     gatewayUrl: `http://127.0.0.1:${gwSrv.port}`,
     rpcUrl,
-    stats: () => ({ opens, closes, topUps, openChannels: channels.size }),
+    stats: () => ({ opens, closes, topUps, registrations, openChannels: channels.size }),
     closeAllChannelsAsPayee: (settledMicro: bigint) => {
       for (const [id, state] of Array.from(channels.entries())) {
         channels.delete(id);
@@ -594,6 +663,7 @@ async function startSimulatedTempoGateway(opts?: {
 
 function makeTempoWalletLayer(opts: {
   readonly gatewayUrl?: string;
+  readonly chainId?: number;
   readonly rpcUrl?: string;
   readonly openRouterKey?: string;
   readonly scopedKeyConfig?: {
@@ -609,7 +679,7 @@ function makeTempoWalletLayer(opts: {
     ? {
         url: opts.gatewayUrl,
         payerKey: opts.scopedKeyConfig?.payerKey ?? PAYER_PK,
-        chainId: CHAIN_ID,
+        chainId: opts.chainId ?? CHAIN_ID,
         ...(opts.rpcUrl ? { rpcUrl: opts.rpcUrl } : {}),
         ...(opts.scopedKeyConfig
           ? {
@@ -884,6 +954,65 @@ function makeStripReceiptFetch(
   };
 }
 
+function makeRejectInlineKeyAuthFetch(
+  gatewayUrl: string,
+  mode: "openrouter_402" | "openrouter_402_replaced" | "boundless_500",
+  innerFetch: typeof fetch = globalThis.fetch,
+): typeof fetch {
+  let lastChallengeHeader: string | null = null;
+  return async (input, init) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
+    const authHeader = headers.get("authorization");
+    if (url.startsWith(gatewayUrl) && authHeader?.startsWith("Payment ")) {
+      const token = authHeader.slice("Payment ".length).trim();
+      const parsed = JSON.parse(Buffer.from(token, "base64url").toString("utf8")) as {
+        payload?: { action?: string; transaction?: Hex };
+      };
+      if (parsed.payload?.action === "open" && parsed.payload.transaction) {
+        const tx = Transaction.deserialize(parsed.payload.transaction as never) as {
+          keyAuthorization?: unknown;
+        };
+        if (tx.keyAuthorization) {
+          if (mode === "openrouter_402" || mode === "openrouter_402_replaced") {
+            const challengeHeader =
+              mode === "openrouter_402_replaced" && lastChallengeHeader
+                ? lastChallengeHeader.replace(/id="[^"]+"/, 'id="replacement-challenge-id"')
+                : lastChallengeHeader;
+            return new Response(
+              JSON.stringify({
+                type: "https://paymentauth.org/problems/verification-failed",
+                status: 402,
+                detail:
+                  "Payment verification failed: credential source is not authenticated by transaction signature.",
+              }),
+              {
+                status: 402,
+                headers: {
+                  "content-type": "application/problem+json",
+                  ...(challengeHeader ? { "www-authenticate": challengeHeader } : {}),
+                },
+              },
+            );
+          }
+          return new Response(JSON.stringify({ message: "An internal payment error occurred." }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+    }
+    const res = await innerFetch(input, init);
+    if (url.startsWith(gatewayUrl) && res.status === 402) {
+      lastChallengeHeader = res.headers.get("www-authenticate");
+    }
+    return res;
+  };
+}
+
 function makeDropFirstAuthorizedOpenFetch(
   gatewayUrl: string,
   status = 503,
@@ -906,6 +1035,7 @@ function makeDropFirstAuthorizedOpenFetch(
 
 function makeTempoTestLayer(opts: {
   readonly gatewayUrl?: string;
+  readonly chainId?: number;
   readonly rpcUrl?: string;
   readonly openRouterKey?: string;
   readonly baseFetch?: typeof fetch;
@@ -8626,6 +8756,326 @@ describe("TempoChannel (loopback mppx + simulated chain)", () => {
             }),
           (sim) => Effect.promise(() => sim.close()),
         );
+      }),
+  );
+
+  it.live(
+    "falls back to OpenRouter public /api/v1/models when Tempo gateway /v1/models returns 404",
+    () =>
+      Effect.gen(function* () {
+        const seenUrls: Array<string> = [];
+        const fakeFetch: typeof fetch = async (input) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          seenUrls.push(url);
+          if (url === "https://openrouter.mpp.tempo.xyz/v1/models") {
+            return new Response("Not Found", { status: 404 });
+          }
+          if (url === "https://openrouter.ai/api/v1/models") {
+            return new Response(
+              JSON.stringify({ data: [{ id: "deepseek/deepseek-flash-latest" }] }),
+              {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          return new Response("Unexpected", { status: 500 });
+        };
+
+        const layer = makeTempoTestLayer({
+          gatewayUrl: "https://openrouter.mpp.tempo.xyz",
+          baseFetch: fakeFetch,
+          monthlySpendAllowanceUsd: 20,
+        });
+        yield* Effect.gen(function* () {
+          const channel = yield* TempoChannel.TempoChannel;
+          const res = yield* channel.listModels();
+          expect(res.status).toBe(200);
+          const json = (yield* Effect.promise(() => res.json())) as {
+            data: Array<{ id: string }>;
+          };
+          expect(json.data[0]?.id).toBe("deepseek/deepseek-flash-latest");
+          expect(seenUrls).toEqual([
+            "https://openrouter.mpp.tempo.xyz/v1/models",
+            "https://openrouter.ai/api/v1/models",
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.live(
+    "routes Boundless mainnet streams with x-mpp-metered-stream, omits OpenRouter max_price, and resolves Boundless catalog models in runModelCall",
+    () =>
+      Effect.gen(function* () {
+        const seenRequests: Array<{
+          url: string;
+          meteredHeader: string | null;
+          body: Record<string, unknown> | null;
+        }> = [];
+        const fakeFetch: typeof fetch = async (input, init) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url === "https://inference.boundless.network/api/catalog") {
+            return new Response(
+              JSON.stringify({
+                currency: "USD",
+                unit: "per_million_tokens",
+                data: [
+                  {
+                    id: "deepseek/deepseek-v4.1-flash-1214",
+                    name: "DeepSeek V4.1 Flash 1214",
+                    contextTokens: 1_048_576,
+                    inputPerMillionTokens: 0.098,
+                    outputPerMillionTokens: 0.29,
+                    cachedInputPerMillionTokens: 0.002,
+                    serving: true,
+                    supports: ["text", "reasoning", "tool-use"],
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url === "https://openrouter.ai/api/v1/models") {
+            return new Response("{}", { status: 404 });
+          }
+          const headers = new Headers(
+            init?.headers ?? (input instanceof Request ? input.headers : undefined),
+          );
+          const rawBody =
+            typeof init?.body === "string"
+              ? init.body
+              : input instanceof Request
+                ? await input.clone().text()
+                : null;
+          seenRequests.push({
+            url,
+            meteredHeader: headers.get("x-mpp-metered-stream"),
+            body: rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null,
+          });
+          // Free 200 response verifies probe URL, headers, and payload cleanly without chain spend.
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 4, completion_tokens: 1 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        };
+
+        const layer = makeTempoTestLayer({
+          gatewayUrl: "https://openrouter.mpp.tempo.xyz",
+          chainId: Chain.mainnet.id,
+          baseFetch: fakeFetch,
+          monthlySpendAllowanceUsd: 20,
+        });
+        yield* Effect.gen(function* () {
+          const channel = yield* TempoChannel.TempoChannel;
+          const catalog = yield* channel.listBoundlessModels();
+          expect(catalog.map((m) => m.id)).toEqual(["deepseek/deepseek-v4.1-flash-1214"]);
+
+          // Direct streaming call with backend: "boundless" routes to Boundless MPP with x-mpp-metered-stream: 1.
+          const streamRes = yield* channel.executeChatCompletion({
+            threadId: ThreadId.make("thread-boundless-1"),
+            rootThreadId: ThreadId.make("thread-boundless-1"),
+            backend: "boundless",
+            rawBody: JSON.stringify({
+              model: "deepseek/deepseek-v4.1-flash-1214",
+              stream: true,
+              messages: [{ role: "user", content: "hi" }],
+            }),
+          });
+          expect(streamRes.status).toBe(200);
+
+          // runModelCall auto-routes catalog-matched Boundless models without needing an explicit prefix.
+          const toolRes = yield* channel.runModelCall({
+            threadId: ThreadId.make("thread-boundless-1"),
+            rootThreadId: ThreadId.make("thread-boundless-1"),
+            model: "deepseek/deepseek-v4.1-flash-1214",
+            prompt: "ping",
+            reason: "test boundless routing",
+          });
+          expect(toolRes.text).toBe("ok");
+
+          expect(seenRequests).toHaveLength(2);
+          expect(seenRequests[0]?.url).toBe(
+            "https://api.inference.boundless.network/mpp/v1/chat/completions",
+          );
+          expect(seenRequests[0]?.meteredHeader).toBe("1");
+          expect(seenRequests[0]?.body?.provider).toBeUndefined();
+
+          expect(seenRequests[1]?.url).toBe(
+            "https://api.inference.boundless.network/mpp/v1/chat/completions",
+          );
+          expect(seenRequests[1]?.meteredHeader).toBe("1");
+          expect(seenRequests[1]?.body?.model).toBe("deepseek/deepseek-v4.1-flash-1214");
+
+          // Non-streaming Boundless request omits x-mpp-metered-stream.
+          const nonStreamRes = yield* channel.executeChatCompletion({
+            threadId: ThreadId.make("thread-boundless-1"),
+            rootThreadId: ThreadId.make("thread-boundless-1"),
+            backend: "boundless",
+            rawBody: JSON.stringify({
+              model: "deepseek/deepseek-v4.1-flash-1214",
+              stream: false,
+              messages: [{ role: "user", content: "hi" }],
+            }),
+          });
+          expect(nonStreamRes.status).toBe(200);
+          expect(seenRequests[2]?.meteredHeader).toBeNull();
+
+          // On Tempo mainnet without an OPENROUTER_API_KEY, non-Boundless requests return 402
+          // instead of hitting upfront-billed openrouter.mpp.tempo.xyz.
+          const blocked = yield* Effect.flip(
+            channel.executeChatCompletion({
+              threadId: ThreadId.make("thread-boundless-1"),
+              rootThreadId: ThreadId.make("thread-boundless-1"),
+              rawBody: JSON.stringify({
+                model: "google/gemini-3-flash",
+                stream: true,
+                messages: [{ role: "user", content: "hi" }],
+              }),
+            }),
+          );
+          expect(blocked.status).toBe(402);
+          expect(blocked.message).toMatch(/Boundless/i);
+        }).pipe(Effect.provide(layer));
+
+        // When OPENROUTER_API_KEY is also configured on Tempo mainnet, OpenRouter requests bill
+        // direct OpenRouter credits per token while Boundless still uses Tempo.
+        const withOrLayer = makeTempoTestLayer({
+          gatewayUrl: "https://openrouter.mpp.tempo.xyz",
+          chainId: Chain.mainnet.id,
+          openRouterKey: "sk-or-direct-test",
+          baseFetch: fakeFetch,
+          monthlySpendAllowanceUsd: 20,
+        });
+        yield* Effect.gen(function* () {
+          const channel = yield* TempoChannel.TempoChannel;
+          const orRes = yield* channel.executeChatCompletion({
+            threadId: ThreadId.make("thread-boundless-or"),
+            rootThreadId: ThreadId.make("thread-boundless-or"),
+            rawBody: JSON.stringify({
+              model: "google/gemini-3-flash",
+              stream: false,
+              messages: [{ role: "user", content: "hi" }],
+            }),
+          });
+          expect(orRes.status).toBe(200);
+          expect(seenRequests[seenRequests.length - 1]?.url).toBe(
+            "https://openrouter.ai/api/v1/chat/completions",
+          );
+        }).pipe(Effect.provide(withOrLayer));
+      }),
+  );
+
+  it.effect(
+    "self-registers an unregistered scoped key on-chain when gateways reject inline keyAuthorization (OpenRouter 402 and Boundless 500)",
+    () =>
+      Effect.gen(function* () {
+        const { channelEscrowScopes } = yield* Effect.promise(() => import("./TempoWallet.ts"));
+        const { toFunctionSelector } = yield* Effect.promise(() => import("viem"));
+        const transferSelector = toFunctionSelector("transfer(address,uint256)");
+        const makeTransferScopedAuth = async (accessAddress: Address) => {
+          const auth = KeyAuthorization.from({
+            address: accessAddress,
+            chainId: BigInt(CHAIN_ID),
+            type: "secp256k1",
+            expiry: SCOPED_KEY_EXPIRY,
+            limits: [{ token: TOKEN, limit: 2_000_000n }],
+            scopes: [...channelEscrowScopes(), { address: TOKEN, selector: transferSelector }],
+          });
+          const sig = await PAYER.sign({ hash: KeyAuthorization.getSignPayload(auth) });
+          const r = BigInt(`0x${sig.slice(2, 66)}`);
+          const s = BigInt(`0x${sig.slice(66, 130)}`);
+          const v = Number.parseInt(sig.slice(130, 132), 16);
+          return KeyAuthorization.serialize(
+            KeyAuthorization.from(auth, {
+              signature: { type: "secp256k1", r, s, yParity: v >= 27 ? v - 27 : v },
+            }),
+          );
+        };
+
+        const cases: ReadonlyArray<{
+          readonly label: string;
+          readonly mode: "openrouter_402" | "openrouter_402_replaced" | "boundless_500";
+          readonly pk: Hex;
+        }> = [
+          {
+            label: "openrouter-402",
+            mode: "openrouter_402",
+            pk: "0x388c684ca8859c77426512fe0d92cf091ddb8c7a8412f4603b6b78690a000901",
+          },
+          {
+            label: "openrouter-402-replaced",
+            mode: "openrouter_402_replaced",
+            pk: "0x388c684ca8859c77426512fe0d92cf091ddb8c7a8412f4603b6b78690a000903",
+          },
+          {
+            label: "boundless-500",
+            mode: "boundless_500",
+            pk: "0x388c684ca8859c77426512fe0d92cf091ddb8c7a8412f4603b6b78690a000902",
+          },
+        ];
+
+        for (const { label, mode, pk } of cases) {
+          const ak = privateKeyToAccount(pk);
+          const authHex = yield* Effect.promise(() => makeTransferScopedAuth(ak.address));
+          yield* Effect.acquireUseRelease(
+            Effect.promise(() =>
+              startSimulatedTempoGateway({
+                amountUsd: "0.02",
+                unitType: "request",
+                omitSuggestedDeposit: true,
+                streamCostMicro: 20_000n,
+                scopedKey: {
+                  accessKey: ak.address,
+                  rootAccount: PAYER.address,
+                  limitMicro: 2_000_000n,
+                  initiallyRegistered: false,
+                },
+              }),
+            ),
+            (sim) =>
+              Effect.gen(function* () {
+                const layer = makeTempoTestLayer({
+                  gatewayUrl: sim.gatewayUrl,
+                  rpcUrl: sim.rpcUrl,
+                  scopedKeyConfig: {
+                    payerKey: pk,
+                    rootAccount: PAYER.address,
+                    authorization: authHex,
+                    limitMicro: 2_000_000,
+                  },
+                  baseFetch: makeRejectInlineKeyAuthFetch(sim.gatewayUrl, mode),
+                  monthlySpendAllowanceUsd: 10,
+                });
+                yield* Effect.gen(function* () {
+                  const ledger = yield* SpendLedger.SpendLedger;
+                  const channel = yield* TempoChannel.TempoChannel;
+                  const threadId = ThreadId.make(`thread:inline-reject:${label}`);
+                  yield* ledger.allowThread(threadId, "unusual");
+
+                  const result = yield* channel.runModelCall({
+                    threadId,
+                    rootThreadId: threadId,
+                    model: "deepseek/deepseek-chat-v3.1",
+                    prompt: `hello-${label}`,
+                  });
+                  expect(result.text).toBe("ok");
+                  expect(sim.stats().registrations).toBe(1);
+                  expect(sim.stats().opens).toBe(1);
+
+                  yield* channel.settleAll();
+                  expect(yield* channel.getUnsettledChannelCount()).toBe(0);
+                  const snap = yield* ledger.snapshot({ rootThreadId: threadId });
+                  expect(snap.monthlyUsedUsd).toBeCloseTo(0.02, 4);
+                }).pipe(Effect.provide(layer));
+              }),
+            (sim) => Effect.promise(() => sim.close()),
+          );
+        }
       }),
   );
 });

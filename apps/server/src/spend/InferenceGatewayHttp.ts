@@ -1,4 +1,5 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { ProviderInferenceEndpoint } from "@t3tools/provider-core/server/ProviderHost";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -10,9 +11,16 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as NetAddress from "effect/net/NetAddress";
+import { Chain } from "viem/tempo";
 
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import {
+  type BoundlessPiModelConfig,
+  createBoundlessCatalogCache,
+  toBoundlessPiModels,
+  toBoundlessServerModels,
+} from "./boundlessCatalog.ts";
 import { resolveBudgetContext } from "./budgetOwner.ts";
 import * as TempoChannel from "./TempoChannel.ts";
 import * as TempoWallet from "./TempoWallet.ts";
@@ -26,6 +34,8 @@ interface IssuedInferenceToken {
 
 export interface InferenceGatewayShape {
   readonly hasFunding: () => Effect.Effect<boolean>;
+  readonly listBoundlessModels: () => Effect.Effect<ReadonlyArray<ServerProviderModel>>;
+  readonly listBoundlessPiModels: () => Effect.Effect<ReadonlyArray<BoundlessPiModelConfig>>;
   readonly issueThreadToken: (input: {
     readonly threadId: ThreadId;
     readonly getProviderTurnId?: () => string | undefined;
@@ -46,7 +56,15 @@ const makeGateway = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const httpServer = yield* HttpServer.HttpServer;
   const wallet = yield* TempoWallet.TempoWallet;
+  const boundlessCatalog = createBoundlessCatalogCache();
   const tokens = new Map<string, IssuedInferenceToken>();
+
+  const isMainnetBoundlessTempo = (
+    tempoConfig: TempoWallet.TempoSigningConfig | undefined,
+  ): boolean =>
+    tempoConfig !== undefined &&
+    tempoConfig.chainId === Chain.mainnet.id &&
+    tempoConfig.url === TempoWallet.DEFAULT_TEMPO_OPENROUTER_URL;
 
   const hasFunding: InferenceGatewayShape["hasFunding"] = Effect.fn("InferenceGateway.hasFunding")(
     function* () {
@@ -55,12 +73,38 @@ const makeGateway = Effect.gen(function* () {
     },
   );
 
+  const readBoundlessEntries = Effect.gen(function* () {
+    const tempoConfig = yield* wallet.getSigningConfig();
+    if (!isMainnetBoundlessTempo(tempoConfig)) return [];
+    return yield* Effect.tryPromise({
+      try: (signal) => boundlessCatalog.getModels(signal),
+      catch: () => undefined,
+    }).pipe(Effect.orElseSucceed(() => []));
+  });
+
+  const listBoundlessModels: InferenceGatewayShape["listBoundlessModels"] = Effect.fn(
+    "InferenceGateway.listBoundlessModels",
+  )(function* () {
+    return toBoundlessServerModels(yield* readBoundlessEntries);
+  });
+
+  const listBoundlessPiModels: InferenceGatewayShape["listBoundlessPiModels"] = Effect.fn(
+    "InferenceGateway.listBoundlessPiModels",
+  )(function* () {
+    return toBoundlessPiModels(yield* readBoundlessEntries);
+  });
+
   const issueThreadToken: InferenceGatewayShape["issueThreadToken"] = Effect.fn(
     "InferenceGateway.issueThreadToken",
   )(function* (input) {
-    if (!(yield* hasFunding())) return undefined;
-
     if (!NetAddress.isInetAddress(httpServer.address)) return undefined;
+    const tempoConfig = yield* wallet.getSigningConfig();
+    const openRouterKey = yield* wallet.getOpenRouterApiKey();
+    const boundlessEnabled = isMainnetBoundlessTempo(tempoConfig);
+    const openRouterEnabled =
+      openRouterKey !== undefined || (tempoConfig !== undefined && !boundlessEnabled);
+    if (!openRouterEnabled && !boundlessEnabled) return undefined;
+
     const host = getEndpointHost(httpServer.address.address);
     const port = httpServer.address.port;
     const bytes = yield* random.randomBytes(32);
@@ -71,7 +115,10 @@ const makeGateway = Effect.gen(function* () {
     });
 
     return {
-      baseUrl: `http://${host}:${port}/inference/v1`,
+      ...(openRouterEnabled ? { baseUrl: `http://${host}:${port}/inference/v1` } : {}),
+      ...(boundlessEnabled
+        ? { boundlessBaseUrl: `http://${host}:${port}/inference/boundless/v1` }
+        : {}),
       token,
       revoke: Effect.sync(() => {
         tokens.delete(token);
@@ -81,6 +128,8 @@ const makeGateway = Effect.gen(function* () {
 
   return InferenceGateway.of({
     hasFunding,
+    listBoundlessModels,
+    listBoundlessPiModels,
     issueThreadToken,
     resolveToken: (rawToken) => tokens.get(rawToken),
   });
@@ -167,10 +216,8 @@ export const layerRoutes = HttpRouter.use((router) =>
       }),
     );
 
-    yield* router.add(
-      "POST",
-      "/inference/v1/chat/completions",
-      Effect.gen(function* () {
+    const handleChatCompletions = Effect.fn("InferenceGatewayHttp.handleChatCompletions")(
+      function* (backend?: TempoChannel.TempoInferenceBackend) {
         const request = yield* HttpServerRequest.HttpServerRequest;
         const session = requireSession(request);
         if (!session) {
@@ -195,13 +242,38 @@ export const layerRoutes = HttpRouter.use((router) =>
             rootThreadId,
             ...(providerTurnId ? { providerTurnId } : {}),
             ...(originRunId ? { runId: originRunId } : {}),
+            ...(backend ? { backend } : {}),
             rawBody,
           })
           .pipe(
             Effect.map(fromWebResponse),
             Effect.catch((err) => Effect.succeed(jsonError(err.status ?? 502, err.message))),
           );
+      },
+    );
+
+    yield* router.add("POST", "/inference/v1/chat/completions", handleChatCompletions());
+
+    yield* router.add(
+      "GET",
+      "/inference/boundless/v1/models",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        if (!requireSession(request)) {
+          return jsonError(401, "Missing or invalid T3 inference token.");
+        }
+        const models = yield* gateway.listBoundlessPiModels();
+        return HttpServerResponse.jsonUnsafe(
+          { data: models },
+          { status: 200, headers: { "cache-control": "no-store" } },
+        );
       }),
+    );
+
+    yield* router.add(
+      "POST",
+      "/inference/boundless/v1/chat/completions",
+      handleChatCompletions("boundless"),
     );
   }),
 );

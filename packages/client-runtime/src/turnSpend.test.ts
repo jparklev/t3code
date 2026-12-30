@@ -12,8 +12,11 @@ import {
   formatQuietTurnSpendSubject,
   formatShortUsd,
   formatTurnSpendTotalLabel,
+  resolveRetryWithBoostState,
   selectVisibleThreadBudgets,
+  shouldShowAddFunds,
   shouldShowThreadSpendBar,
+  summarizeThreadRetryContext,
   summarizeUnifiedTurnSpend,
 } from "./turnSpend.ts";
 
@@ -495,5 +498,120 @@ describe("summarizeUnifiedTurnSpend", () => {
     expect(formatBalanceAmount(12.5, "pathUSD", "en-US")).toBe("12.50 pathUSD");
     expect(formatBalanceAmount(12.5, "OUSD", "en-US")).toBe("12.50 OUSD");
     expect(formatBalanceAmount(16.92, "USD", "en-US")).toBe("$16.92");
+
+    // Add funds shows only when Tempo mainnet addFundsUrl is set and balance < $5.
+    expect(
+      shouldShowAddFunds({
+        source: "tempo",
+        label: "Tempo",
+        availableUsd: 2.5,
+        unit: "OUSD",
+        addFundsUrl: "https://id.tempo.xyz/deposit?address=0x1&chain=mainnet&amount=5.00",
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowAddFunds({
+        source: "tempo",
+        label: "Tempo",
+        availableUsd: 5,
+        unit: "OUSD",
+        addFundsUrl: "https://id.tempo.xyz/deposit?address=0x1&chain=mainnet&amount=5.00",
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowAddFunds({
+        source: "tempo",
+        label: "Tempo (Moderato testnet)",
+        availableUsd: 1,
+        unit: "pathUSD",
+      }),
+    ).toBe(false);
+
+    // Retry with Boost: prominent when latest unboosted run hit boost_only, subtle otherwise, hidden on older/boosted/busy runs.
+    const baseSnapshot = {
+      paused: false,
+      tempoWalletConnected: true,
+      monthlyAllowanceUsd: 20,
+      monthlyUsedUsd: 0,
+      monthlyHeldUsd: 0,
+      monthResetsAt: now,
+      approvalMode: "boost_only" as const,
+      currentThreadIncludedOnly: false,
+      boostBlockedRunId: "run-2",
+      balances: [],
+      budgets: [],
+      charges: [],
+    };
+    expect(
+      resolveRetryWithBoostState({
+        snapshot: baseSnapshot,
+        runId: "run-2",
+        latestRunId: "run-2",
+        runWasBoosted: false,
+        canOperate: true,
+        isWorking: false,
+      }),
+    ).toBe("prominent");
+    const { boostBlockedRunId: _omitBoostBlocked, ...unblockedSnapshot } = baseSnapshot;
+    expect(
+      resolveRetryWithBoostState({
+        snapshot: unblockedSnapshot,
+        runId: "run-2",
+        latestRunId: "run-2",
+        runWasBoosted: false,
+        canOperate: true,
+        isWorking: false,
+      }),
+    ).toBe("subtle");
+    expect(
+      resolveRetryWithBoostState({
+        snapshot: baseSnapshot,
+        runId: "run-2",
+        latestRunId: "run-2",
+        runWasBoosted: true,
+        canOperate: true,
+        isWorking: false,
+      }),
+    ).toBe("hidden");
+    expect(
+      resolveRetryWithBoostState({
+        snapshot: baseSnapshot,
+        runId: "run-1",
+        latestRunId: "run-2",
+        runWasBoosted: false,
+        canOperate: true,
+        isWorking: false,
+      }),
+    ).toBe("hidden");
+
+    expect(
+      summarizeThreadRetryContext(
+        [
+          { id: "run-1", ordinal: 1, status: "completed", boost: true },
+          { id: "run-2", ordinal: 2, status: "completed" },
+        ],
+        "run-2",
+      ),
+    ).toEqual({ latestRunId: "run-2", runWasBoosted: false, isWorking: false });
+    expect(
+      summarizeThreadRetryContext(
+        [
+          { id: "run-1", ordinal: 1, status: "completed", boost: true },
+          { id: "run-2", ordinal: 2, status: "running" },
+        ],
+        "run-1",
+      ),
+    ).toEqual({ latestRunId: "run-2", runWasBoosted: true, isWorking: true });
+    // Rolled-back runs are ignored for both isWorking and latestRunId (before or after a completed run).
+    expect(
+      summarizeThreadRetryContext(
+        [
+          { id: "run-0", ordinal: 1, status: "rolled_back" },
+          { id: "run-1", ordinal: 2, status: "completed" },
+          { id: "run-2", ordinal: 3, status: "rolled_back" },
+        ],
+        "run-1",
+      ),
+    ).toEqual({ latestRunId: "run-1", runWasBoosted: false, isWorking: false });
   });
 });

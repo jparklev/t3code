@@ -80,7 +80,10 @@ export const ModelListRow = memo(function ModelListRow(props: {
       <div className="min-w-0 flex-1 text-left">
         <div className="flex min-w-0 items-center gap-2">
           <div
-            className="min-w-0 truncate text-sm font-normal leading-snug"
+            className={cn(
+              "min-w-0 text-sm font-normal leading-snug",
+              props.pricing ? "whitespace-normal wrap-break-word" : "truncate",
+            )}
             // Names the row in full on hover only when it is cut off.
             onPointerEnter={(event) => {
               const name = event.currentTarget;
@@ -92,7 +95,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
             <span className="sr-only">, {props.providerDisplayName}</span>
           </div>
           {props.isSelected ? <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" /> : null}
-          {props.subProvider ? (
+          {props.subProvider && !props.pricing ? (
             <span className="min-w-0 shrink truncate text-xs text-muted-foreground/70">
               {props.subProvider}
             </span>
@@ -111,6 +114,20 @@ export const ModelListRow = memo(function ModelListRow(props: {
             </Badge>
           ) : null}
         </div>
+        {props.pricing ? (
+          <div className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground/75">
+            {props.subProvider ? <span className="truncate">{props.subProvider}</span> : null}
+            <SharedTooltipTrigger
+              render={
+                <span className="shrink-0 tabular-nums">
+                  {formatModelPricing(props.pricing, locale)}
+                </span>
+              }
+              label={m(turnSpendCopy.pricingPerMillion)}
+              align="center"
+            />
+          </div>
+        ) : null}
         {props.notice ? (
           <div
             className="mt-1 text-xs font-normal leading-snug text-muted-foreground wrap-break-word"
@@ -122,17 +139,6 @@ export const ModelListRow = memo(function ModelListRow(props: {
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
-        {props.pricing ? (
-          <SharedTooltipTrigger
-            render={
-              <span className="text-xs text-muted-foreground/75 tabular-nums">
-                {formatModelPricing(props.pricing, locale)}
-              </span>
-            }
-            label={m(turnSpendCopy.pricingPerMillion)}
-            align="center"
-          />
-        ) : null}
         <SharedTooltipTrigger
           render={
             <Button

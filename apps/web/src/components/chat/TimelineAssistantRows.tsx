@@ -16,11 +16,14 @@ import {
 } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 import {
+  RETRY_WITH_BOOST_PROMPT,
   formatChargeAmountLabel,
   formatChargeLabel,
   formatQuietTurnSpendSubject,
   formatTurnSpendTotalLabel,
   isTempoTransactionUrl,
+  resolveRetryWithBoostState,
+  summarizeThreadRetryContext,
   summarizeUnifiedTurnSpend,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
@@ -34,18 +37,20 @@ import {
   LayoutGridIcon,
   ReceiptTextIcon,
   ReplyIcon,
+  RocketIcon,
 } from "lucide-react";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
 import { responseContextRecord } from "~/lib/composerContextRecords";
 import { Button } from "../ui/button";
+import { toastManager } from "../ui/toast";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { McpAppFrame } from "./McpAppFrame";
 import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
-import { useThreadSpendCharges } from "../../lib/spendState";
+import { useThreadSpendCharges, useThreadSpendSnapshot } from "../../lib/spendState";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
@@ -306,7 +311,7 @@ function AssistantMessageMeta({
         "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
         alwaysVisible
           ? "opacity-100"
-          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100 has-[[aria-describedby]]:opacity-100",
+          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100 has-[[aria-describedby]]:opacity-100 has-[[data-boost-prominent]]:opacity-100",
         className,
       )}
     >
@@ -335,6 +340,9 @@ function AssistantMessageMeta({
       {!message.streaming && projectedItem ? (
         <AssistantSpend projectedItem={projectedItem} />
       ) : null}
+      {!message.streaming && projectedItem?.item.type === "assistant_message" ? (
+        <AssistantRetryWithBoostButton projectedItem={projectedItem} />
+      ) : null}
       {!message.streaming && (
         <SharedTooltipTrigger
           render={<p className="text-muted-foreground text-xs tabular-nums" />}
@@ -344,6 +352,97 @@ function AssistantMessageMeta({
         </SharedTooltipTrigger>
       )}
     </div>
+  );
+}
+
+function AssistantRetryWithBoostButton({
+  projectedItem,
+}: {
+  readonly projectedItem: NonNullable<Extract<TimelineRow, { kind: "message" }>["projectedItem"]>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const activity = use(TimelineRowActivityCtx);
+  const gt = useGT();
+  const m = useMessages();
+  const [busy, setBusy] = useState(false);
+
+  const runId = projectedItem.item.runId ?? undefined;
+  const {
+    latestRunId,
+    runWasBoosted,
+    isWorking: runsWorking,
+  } = summarizeThreadRetryContext(ctx.runs, runId);
+  const onSendAppMessage = ctx.onSendAppMessage;
+  const shouldQuerySpend =
+    onSendAppMessage !== undefined &&
+    projectedItem.item.status === "completed" &&
+    runId !== undefined &&
+    runId === latestRunId;
+
+  const snapshot = useThreadSpendSnapshot(
+    shouldQuerySpend ? ctx.activeThreadEnvironmentId : null,
+    shouldQuerySpend ? (ctx.threadRef?.threadId ?? null) : null,
+  );
+
+  if (!shouldQuerySpend || !onSendAppMessage) return null;
+
+  const state = resolveRetryWithBoostState({
+    snapshot,
+    runId,
+    latestRunId,
+    runWasBoosted,
+    canOperate: ctx.canOperateThread,
+    isWorking: activity.isWorking || runsWorking,
+  });
+  if (state === "hidden") return null;
+
+  const label = m(turnSpendCopy.retryWithBoost);
+  const handleRetry = () => {
+    if (busy) return;
+    setBusy(true);
+    void onSendAppMessage(RETRY_WITH_BOOST_PROMPT, { boost: true })
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not retry with Boost`,
+          description: error instanceof Error ? error.message : gt`Please try again.`,
+        });
+      })
+      .finally(() => setBusy(false));
+  };
+
+  if (state === "prominent") {
+    return (
+      <Button
+        type="button"
+        size="xs"
+        variant="outline"
+        data-boost-prominent=""
+        disabled={busy}
+        onClick={handleRetry}
+      >
+        <RocketIcon aria-hidden className={cn("size-3", busy && "motion-safe:animate-pulse")} />
+        <span>{label}</span>
+      </Button>
+    );
+  }
+
+  return (
+    <SharedTooltipTrigger
+      render={
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost-muted"
+          disabled={busy}
+          onClick={handleRetry}
+          aria-label={label}
+        />
+      }
+      label={label}
+    >
+      <RocketIcon aria-hidden className={cn("size-3", busy && "motion-safe:animate-pulse")} />
+    </SharedTooltipTrigger>
   );
 }
 
