@@ -1,4 +1,5 @@
 import { MACHINE_SYMBOLS } from "@t3tools/client-runtime/machine-symbols";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -58,6 +59,7 @@ import { useIOSChromePosture } from "../../ui/chromePosture.ts";
 import { useTheme } from "../../ui/theme.ts";
 import { alert, dismissKeyboard } from "../../ui/uikit.ts";
 import { changeRequestTermKind } from "../pull-requests/pullRequestPresentation.ts";
+import { ThreadSpendBar, disarmNitroBoost, readNitroBoostArm } from "../thread/ThreadSpendBar.tsx";
 import { Composer } from "../thread/Composer.tsx";
 import { useNewChatContext } from "./newChatContext.ts";
 import { ProjectCloneBanner } from "./ProjectCloneBanner.tsx";
@@ -342,6 +344,11 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
     setSubmitting(true);
     // An incoming share waits for this, so it never lands on the thread being sent.
     return sendNewChat(draft.threadId, async () => {
+      const boostThreadKey =
+        environmentId === null
+          ? null
+          : scopedThreadKey(scopeThreadRef(environmentId, draft.threadId));
+      const boostArm = boostThreadKey !== null ? readNitroBoostArm(boostThreadKey) : undefined;
       const result = await startNewChat({
         draft: effective,
         text,
@@ -350,6 +357,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
         currentBranch,
         isGitRepo: isScratchDraft ? false : branchList === null && !ready ? null : isGitRepo,
         tracksGitRepositories: context.tracksGitRepositories,
+        ...(boostArm !== undefined ? { boost: true } : {}),
       });
       if (result.failure !== null) {
         setSubmitting(false);
@@ -358,6 +366,9 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
           return null;
         }
         return result.failure;
+      }
+      if (boostThreadKey !== null && boostArm !== undefined) {
+        disarmNitroBoost(boostThreadKey, boostArm);
       }
       if (result.queued || environmentId === null) {
         navigation.goBack();
@@ -524,6 +535,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
     project === null ? null : (
       // The composer stacks this 6pt above the bar; apps/mobile leaves 4.
       <View layout={{ paddingLeft: 7, paddingRight: 7, marginBottom: -2 }}>
+        {threadRef !== null ? <ThreadSpendBar threadRef={threadRef} canOperateThread /> : null}
         {editing ? contextControls : null}
         {isScratchDraft ? null : workspaceControls}
       </View>

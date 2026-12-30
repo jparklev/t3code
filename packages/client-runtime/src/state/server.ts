@@ -1905,6 +1905,11 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.subscribeResourceTelemetry,
       idleTtlMs: 0,
     }),
+    spend: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:spend",
+      tag: WS_METHODS.spendSubscribe,
+      idleTtlMs: 5_000,
+    }),
     resourceTelemetryHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:resource-telemetry-history",
       tag: WS_METHODS.serverGetResourceTelemetryHistory,
@@ -2346,6 +2351,22 @@ export function createServerEnvironmentAtoms<R, E>(
         mode: "singleFlight",
         key: ({ environmentId }) => environmentId,
       },
+    }),
+    setSpendThreadIncludedOnly: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:spend-set-included-only",
+      tag: WS_METHODS.spendSetThreadIncludedOnly,
+    }),
+    connectTempoWallet: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:spend-connect-tempo",
+      tag: WS_METHODS.spendConnectTempo,
+    }),
+    cancelConnectTempoWallet: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:spend-cancel-connect-tempo",
+      tag: WS_METHODS.spendCancelConnectTempo,
+    }),
+    disconnectTempoWallet: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:spend-disconnect-tempo",
+      tag: WS_METHODS.spendDisconnectTempo,
     }),
   };
 }

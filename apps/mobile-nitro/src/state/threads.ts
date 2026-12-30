@@ -376,6 +376,8 @@ export function sendMessage(
     readonly canSteer?: boolean;
     /** `/clear`: starts a new provider session without the thread's earlier context. */
     readonly freshContext?: boolean;
+    /** One-shot Boost: allows paid tools on this run and its sub-agents. */
+    readonly boost?: boolean;
     /** apps/mobile's compact-before-send: `/compact` the idle thread's history, then send. */
     readonly compactFirst?: boolean;
     /** The model the composer shows; without it, the composer's pick. */
@@ -444,6 +446,7 @@ export function sendMessage(
         interactionMode,
         dispatchMode,
         ...(input.freshContext ? { freshContext: true } : {}),
+        ...(input.boost ? { boost: true } : {}),
         ...(input.onSent ? { waitForSession: true, onSent: input.onSent } : {}),
       },
     });

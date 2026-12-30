@@ -265,6 +265,7 @@ import { useThreadHasSubagents, useThreadTurnSubagents } from "./ThreadAgentsShe
 import { ComposerQueuedEditBanner } from "./ComposerQueuedEdit";
 import { useThreadQueuedCount } from "./ThreadQueueControl";
 import { ThreadGuestShareBar } from "./ThreadGuestShareBar";
+import { ThreadSpendBar } from "./ThreadSpendBar";
 import { ThreadSideChatsRow } from "./ThreadSideChatsRow";
 import { ReadAloudBar } from "../read-aloud/ReadAloudBar";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
@@ -2127,6 +2128,11 @@ function ThreadDetailBody(
                     />
                     <ThreadGuestShareBar
                       threadRef={props.selectedThreadDetailRef}
+                      canOperateThread={props.canOperateThread}
+                    />
+                    <ThreadSpendBar
+                      environmentId={props.environmentId}
+                      threadId={props.selectedThread.id}
                       canOperateThread={props.canOperateThread}
                     />
                     {props.sideChats?.length ? (

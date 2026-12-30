@@ -86,6 +86,8 @@ const QueuedNewChat = Schema.Struct({
   group: Schema.optional(ThreadGroup),
   /** Context chips the first message carries, such as the pull request it is about. */
   context: Schema.optional(OrchestrationMessageContext),
+  /** Whether one-shot Boost was armed for this thread's opening message. */
+  boost: Schema.optional(Schema.Boolean),
   createdAt: Schema.String,
   /** Why the server refused it; it then waits for Retry or Delete. */
   failure: Schema.optional(Schema.String),
@@ -388,6 +390,7 @@ async function deliver(chat: QueuedNewChat) {
           titleSeed: chat.title,
           runtimeMode: chat.runtimeMode,
           interactionMode: chat.interactionMode,
+          ...(chat.boost ? { boost: true } : {}),
           bootstrap: {
             createThread: {
               projectId: chat.projectId,

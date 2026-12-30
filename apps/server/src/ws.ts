@@ -5,6 +5,7 @@ import {
   type AcpRegistrySetProviderInput,
 } from "@t3tools/contracts/acpRegistry";
 import { AgentToolsListError } from "@t3tools/contracts/agentTools";
+import { SpendError } from "@t3tools/contracts/spend";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import {
   AssetWorkspaceContextNotFoundError,
@@ -270,6 +271,9 @@ import * as ProviderInstallation from "./provider/providerInstallation.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
 import * as NpmRelease from "./cloud/npmRelease.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
+import * as SpendLedger from "./spend/SpendLedger.ts";
+import * as SpendReactor from "./spend/SpendReactor.ts";
+import * as TempoWallet from "./spend/TempoWallet.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -1285,6 +1289,11 @@ const SERVER_LIFECYCLE_TELEMETRY_WS_RPC_TAGS = [
   WS_METHODS.serverGetResourceTelemetryHistory,
   WS_METHODS.serverRetryResourceTelemetry,
   WS_METHODS.subscribeResourceTelemetry,
+  WS_METHODS.spendSubscribe,
+  WS_METHODS.spendSetThreadIncludedOnly,
+  WS_METHODS.spendConnectTempo,
+  WS_METHODS.spendCancelConnectTempo,
+  WS_METHODS.spendDisconnectTempo,
 ] as const;
 export const ServerLifecycleAndTelemetryWsRpcGroup = pickServerWsRpcGroup(
   SERVER_LIFECYCLE_TELEMETRY_WS_RPC_TAGS,
@@ -2972,6 +2981,48 @@ export const layerServerLifecycleAndTelemetryWsRpc = (currentSessionId: AuthSess
               Stream.concat(Stream.make(latest), changes),
             ),
           ),
+        [WS_METHODS.spendSubscribe]: (input) =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const ledger = yield* SpendLedger.SpendLedger;
+              const reactor = yield* SpendReactor.SpendReactor;
+              const readSnapshot = () => reactor.snapshot(input);
+              const initial = yield* readSnapshot();
+              const live = ledger.changes.pipe(
+                Stream.debounce("50 millis"),
+                Stream.mapEffect(() => readSnapshot()),
+              );
+              return Stream.concat(Stream.make(initial), live);
+            }),
+          ),
+        [WS_METHODS.spendSetThreadIncludedOnly]: Effect.fn("WsRpc.spendSetThreadIncludedOnly")(
+          function* (input) {
+            const ledger = yield* SpendLedger.SpendLedger;
+            const reactor = yield* SpendReactor.SpendReactor;
+            const rootThreadId = yield* reactor.resolveBudgetOwner(input.threadId);
+            yield* ledger
+              .setThreadIncludedOnly(rootThreadId, input.includedOnly)
+              .pipe(Effect.mapError((error) => new SpendError({ message: error.message })));
+          },
+        ),
+        [WS_METHODS.spendConnectTempo]: Effect.fn("WsRpc.spendConnectTempo")(function* (input) {
+          const wallet = yield* TempoWallet.TempoWallet;
+          return yield* wallet
+            .startConnect(input)
+            .pipe(Effect.mapError((error) => new SpendError({ message: error.message })));
+        }),
+        [WS_METHODS.spendCancelConnectTempo]: Effect.fn("WsRpc.spendCancelConnectTempo")(
+          function* () {
+            const wallet = yield* TempoWallet.TempoWallet;
+            yield* wallet.cancelConnect();
+          },
+        ),
+        [WS_METHODS.spendDisconnectTempo]: Effect.fn("WsRpc.spendDisconnectTempo")(function* () {
+          const wallet = yield* TempoWallet.TempoWallet;
+          yield* wallet
+            .disconnect()
+            .pipe(Effect.mapError((error) => new SpendError({ message: error.message })));
+        }),
       });
     }),
   );
@@ -3889,6 +3940,9 @@ const layerWsRpc = (
                                 ...(input.initialMessage.context === undefined
                                   ? {}
                                   : { context: input.initialMessage.context }),
+                                ...(input.initialMessage.boost === undefined
+                                  ? {}
+                                  : { boost: input.initialMessage.boost }),
                               },
                             }),
                         createdBy: "user",
@@ -5287,6 +5341,8 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+    const spendReactor = yield* SpendReactor.SpendReactor;
+    const tempoWallet = yield* TempoWallet.TempoWallet;
     const sql = yield* SqlClient.SqlClient;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -5309,6 +5365,8 @@ export const layer = Layer.unwrap(
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+              Layer.provide(Layer.succeed(SpendReactor.SpendReactor, spendReactor)),
+              Layer.provide(Layer.succeed(TempoWallet.TempoWallet, tempoWallet)),
               // Installs outlive the connection that started them and lock across clients.
               Layer.provide(
                 Layer.succeed(

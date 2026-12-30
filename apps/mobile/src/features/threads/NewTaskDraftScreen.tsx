@@ -78,7 +78,10 @@ import {
   isModelSelectionUnavailable,
   resolveSelectableModelSelection,
 } from "../../lib/modelOptions";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { disarmMobileBoost, readMobileBoostArm } from "../../state/boostArms";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
+import { ThreadSpendBar } from "./ThreadSpendBar";
 import {
   useRemoteConnections,
   useRemoteEnvironmentRuntime,
@@ -757,9 +760,12 @@ export function NewTaskDraftScreen(props: {
     if (!message) {
       return null;
     }
+    const boostThreadKey = scopedThreadKey(scopeThreadRef(message.environmentId, message.threadId));
+    const boostArm = readMobileBoostArm(boostThreadKey);
+    const outgoingMessage = boostArm !== undefined ? { ...message, boost: true } : message;
     // Persist locally before clearing or leaving the draft; server setup runs on the thread.
     flow.setSubmitting(true);
-    const queued = await settlePromise(() => enqueueThreadOutboxMessage(message));
+    const queued = await settlePromise(() => enqueueThreadOutboxMessage(outgoingMessage));
     flow.setSubmitting(false);
     if (AsyncResult.isFailure(queued)) {
       const error = squashAtomCommandFailure(queued);
@@ -768,6 +774,9 @@ export function NewTaskDraftScreen(props: {
         errorDisplayMessage(error, m) ?? gt`The task could not be saved to the outbox.`,
       );
       return null;
+    }
+    if (boostArm !== undefined) {
+      disarmMobileBoost(boostThreadKey, boostArm);
     }
     promptInputRef.current?.blur();
     navigation.dispatch(
@@ -1067,6 +1076,13 @@ export function NewTaskDraftScreen(props: {
 
   const draftControls = (viewportHeight: number) => (
     <View className="pb-1">
+      {selectedProject ? (
+        <ThreadSpendBar
+          environmentId={selectedProject.environmentId}
+          threadId={ThreadId.make(creationMetadata.threadId)}
+          canOperateThread={canOperate}
+        />
+      ) : null}
       {projectClone && projectClone.phase !== "done" && selectedProject ? (
         <View className="px-1 pb-2">
           <ProjectCloneBanner

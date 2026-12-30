@@ -185,13 +185,16 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
+import { useThreadSpendCharges } from "./ThreadSpendBar";
 import {
-  formatTurnSpendCost,
+  formatChargeAmountLabel,
+  formatQuietTurnSpendSubject,
+  formatTurnSpendTotalLabel,
   isTempoTransactionUrl,
-  summarizeTurnSpend,
+  summarizeUnifiedTurnSpend,
   turnSpendCopy,
 } from "@t3tools/client-runtime/turn-spend";
-import { formatCostUsd } from "@t3tools/shared/usageFormat";
+import { formatTokens } from "@t3tools/shared/usageFormat";
 import {
   Image,
   Linking,
@@ -626,72 +629,86 @@ function AssistantSpend(props: {
     sourceThreadId: props.projectedItem.sourceThreadId,
     sourceItemId: props.projectedItem.sourceItemId,
   });
+  const gt = useGT();
   const m = useMessages();
   const locale = useFormattingLocale();
   const [receiptsOpen, setReceiptsOpen] = useState(false);
-  const spend = summarizeTurnSpend(support.providerTurns);
-  if (spend.cost === null && spend.receipts.length === 0) return null;
+  const ledgerCharges = useThreadSpendCharges(
+    props.environmentId,
+    props.projectedItem.sourceThreadId,
+  );
+  const spend = summarizeUnifiedTurnSpend(support.providerTurns, ledgerCharges);
+  if (spend === null) return null;
 
-  const formattedReceiptsTotal = formatCostUsd(spend.receiptsUsd, locale);
+  const formattedTotal = formatTurnSpendTotalLabel(spend, m(turnSpendCopy.settlingLabel), locale);
+  const subject = formatQuietTurnSpendSubject(spend);
+  const quietLabel =
+    subject.kind === "single"
+      ? gt`Used ${{ name: subject.name }}`
+      : gt`Paid tools (${{ count: subject.count }})`;
 
   return (
     <>
-      {spend.cost !== null ? (
-        <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
-          {formatTurnSpendCost(spend.cost, locale)}
-        </Text>
-      ) : null}
-      {spend.receipts.length > 0 ? (
-        <Pressable
-          accessibilityLabel={`${m(turnSpendCopy.receiptsLabel)}, ${formattedReceiptsTotal}`}
-          accessibilityRole="button"
-          className="flex-row items-center gap-1 rounded-md px-1.5 py-1 active:opacity-60"
-          onPress={() => setReceiptsOpen(true)}
-        >
-          <SymbolView name="doc.text" size={12} tintColor={props.iconColor} />
-          <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
-            {formattedReceiptsTotal}
-          </Text>
-        </Pressable>
-      ) : null}
+      <Pressable
+        accessibilityLabel={`${quietLabel}, ${formattedTotal}`}
+        accessibilityRole="button"
+        className="flex-row items-center gap-1 rounded-md px-1.5 py-1 active:opacity-60"
+        onPress={() => setReceiptsOpen(true)}
+      >
+        <SymbolView name="doc.text" size={12} tintColor={props.iconColor} />
+        <Text className="font-t3-medium text-xs text-foreground-secondary">{quietLabel}</Text>
+      </Pressable>
       {receiptsOpen ? (
         <Sheet title={m(turnSpendCopy.receiptsLabel)} onClose={() => setReceiptsOpen(false)}>
           <ScrollView
             contentInsetAdjustmentBehavior="automatic"
             contentContainerStyle={{ padding: 20, gap: 16 }}
           >
-            {spend.receipts.map((receipt) => {
-              const serviceLabel =
-                receipt.services.length > 0 ? receipt.services.join(", ") : "Mercator";
-              return (
-                <ListSection
-                  key={receipt.url}
-                  title={`${serviceLabel} · ${formatCostUsd(receipt.usd, locale)}`}
-                >
+            {spend.items.map((item) => (
+              <ListSection
+                key={item.id}
+                title={`${item.label} · ${formatChargeAmountLabel(
+                  item,
+                  {
+                    settling: m(turnSpendCopy.settlingLabel),
+                    estimated: m(turnSpendCopy.estimatedShortLabel),
+                  },
+                  locale,
+                )}`}
+              >
+                {item.reason ? (
+                  <Text className="px-4 py-2 text-xs text-foreground-secondary">{item.reason}</Text>
+                ) : null}
+                {item.inputTokens !== undefined || item.outputTokens !== undefined ? (
+                  <Text className="px-4 pb-2 text-xs text-foreground-secondary tabular-nums">
+                    {gt`${{ input: formatTokens(item.inputTokens ?? 0, locale) }} in · ${{ output: formatTokens(item.outputTokens ?? 0, locale) }} out`}
+                  </Text>
+                ) : null}
+                {item.url ? (
                   <ListActionRow
                     label={m(
-                      isTempoTransactionUrl(receipt.url)
+                      isTempoTransactionUrl(item.url)
                         ? turnSpendCopy.viewTransaction
                         : turnSpendCopy.viewReceipt,
                     )}
                     onPress={() => {
                       setReceiptsOpen(false);
-                      void Linking.openURL(receipt.url);
+                      void Linking.openURL(item.url!);
                     }}
                   />
-                  {receipt.transactionUrls.map((txUrl) => (
-                    <ListActionRow
-                      key={txUrl}
-                      label={m(turnSpendCopy.viewTransaction)}
-                      onPress={() => {
-                        setReceiptsOpen(false);
-                        void Linking.openURL(txUrl);
-                      }}
-                    />
-                  ))}
-                </ListSection>
-              );
-            })}
+                ) : null}
+                {item.extraTransactionUrls.map((txUrl) => (
+                  <ListActionRow
+                    key={txUrl}
+                    label={m(turnSpendCopy.viewTransaction)}
+                    onPress={() => {
+                      setReceiptsOpen(false);
+                      void Linking.openURL(txUrl);
+                    }}
+                  />
+                ))}
+              </ListSection>
+            ))}
           </ScrollView>
         </Sheet>
       ) : null}

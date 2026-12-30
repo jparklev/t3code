@@ -2,8 +2,12 @@ import type { ChatComposerProps } from "./ChatComposer";
 import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { type AppModelOption } from "../../modelSelection";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { canUseBoost } from "@t3tools/client-runtime/turn-spend";
 import { useGT, useMessages } from "gt-react";
-import { CircleAlertIcon } from "lucide-react";
+import { CircleAlertIcon, RocketIcon } from "lucide-react";
+import { useEnvironmentSpend } from "../../lib/spendState";
+import { armBoost, disarmBoost, useBoostArmed } from "./boostArms";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
 import {
@@ -164,6 +168,15 @@ export function ComposerControlsBar(props: {
     onPromptEdit,
   });
   const effort = describeComposerEffort(traitsInput, props.effortDisplay, controlSize, m);
+  const spend = useEnvironmentSpend(
+    environmentId,
+    routeKind === "server" ? routeThreadRef?.threadId : undefined,
+  );
+  const boostKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : (draftId ?? null);
+  const showBoostControl =
+    boostKey !== null && spend.isSupported && spend.canOperate && canUseBoost(spend.data);
+  const boostArmed = useBoostArmed(boostKey);
+
   const restingBlockDefs = showModeBlock
     ? [
         {
@@ -266,6 +279,22 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      {showBoostControl && boostKey ? (
+        <ComposerControl
+          type="button"
+          size={controlSize}
+          aria-pressed={boostArmed}
+          title={gt`Allow paid tools on your next message (resets after sending)`}
+          onClick={() => (boostArmed ? disarmBoost(boostKey) : armBoost(boostKey))}
+          className={cn(
+            "shrink-0 gap-1.5",
+            "aria-pressed:bg-foreground aria-pressed:text-background aria-pressed:hover:bg-foreground/90",
+          )}
+        >
+          <RocketIcon aria-hidden className="size-3.5 text-current" />
+          <span data-composer-control-label>{gt`Boost`}</span>
+        </ComposerControl>
+      ) : null}
 
       <>
         {restingBlockDefs.map((def, index) => {
