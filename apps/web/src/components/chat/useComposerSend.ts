@@ -26,7 +26,7 @@ import {
   makeThreadErrorSetter,
 } from "../ChatView.logic";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
-import { isSkillReloadCommand } from "@t3tools/client-runtime/providerSkills";
+import { skillReloadRefresh } from "@t3tools/client-runtime/providerSkills";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
@@ -753,6 +753,7 @@ export function useComposerSend(input: ComposerSendInput) {
         setThreadError(activeThread.id, capabilities.fileBlockReason);
         return;
       }
+      const targetAtSend = composerRef.current?.getAttachmentTargetKey();
       const sendsDraft = hasSendableContent && !sendCtx.answeringPendingUserInput;
       sendInFlightRef.current = true;
       if (capabilities.supportsAttachmentUploads) startDraftAttachmentUploads(snapshot.attachments);
@@ -827,7 +828,18 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       // Answering a question, the composer shows the answer, which lives apart from this draft.
       if (startedOk && currentRouteThreadKeyRef.current === routeThreadKey) {
-        if (!sendCtx.answeringPendingUserInput && promptRef.current === promptAtSend) {
+        if (sendCtx.answeringPendingUserInput) {
+          const composer = composerRef.current;
+          if (
+            composer &&
+            composer.getAttachmentTargetKey() === targetAtSend &&
+            promptRef.current === promptAtSend
+          ) {
+            composer.clearPendingAnswer();
+          }
+          return;
+        }
+        if (promptRef.current === promptAtSend) {
           setComposerDraftPrompt(composerDraftTarget, "");
           promptRef.current = "";
         }
@@ -1605,8 +1617,11 @@ export function useComposerSend(input: ComposerSendInput) {
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
     const wasFollowUpDraft = isFollowUpDraft(composerDraftTarget);
-    const messageSent = Promise.withResolvers<void>();
-    clearComposerDraftContent(composerDraftTarget, { keepSavedUntil: messageSent.promise });
+    let markMessageSent!: () => void;
+    const messageSent = new Promise<void>((resolve) => {
+      markMessageSent = resolve;
+    });
+    clearComposerDraftContent(composerDraftTarget, { keepSavedUntil: messageSent });
     writeToEditor("");
 
     const title = deriveComposerSendTitle(sendSnapshot, m);
@@ -1757,7 +1772,7 @@ export function useComposerSend(input: ComposerSendInput) {
           ...(bootstrap ? { bootstrap } : {}),
           createdAt: messageCreatedAt,
           waitForSession: true,
-          onSent: messageSent.resolve,
+          onSent: markMessageSent,
         },
       });
       const startPromise = finishProjectCheck ? launch.finally(finishProjectCheck) : launch;
@@ -1789,16 +1804,13 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
-        if (isSkillReloadCommand(trimmed)) {
-          void refreshProviders({
-            environmentId,
-            input: {
-              instanceId: ctxSelectedModelSelection.instanceId,
-              cwd: activeThread.worktreePath ?? activeProject.workspaceRoot,
-              fresh: true,
-            },
-          });
-        }
+        const skillRefresh = skillReloadRefresh({
+          prompt: trimmed,
+          environmentId,
+          instanceId: ctxSelectedModelSelection.instanceId,
+          cwd: activeThread.worktreePath ?? activeProject.workspaceRoot,
+        });
+        if (skillRefresh) void refreshProviders(skillRefresh);
         if (checkoutPullRequestUrl) {
           linkCheckoutPullRequest(
             scopeThreadRef(environmentId, threadIdForSend),
@@ -2018,7 +2030,7 @@ export function useComposerSend(input: ComposerSendInput) {
         }
       }
     }
-    messageSent.resolve();
+    markMessageSent();
     sendInFlightRef.current = false;
     setSetupQueueSendThreadKey((current) => (current === activeThreadKey ? null : current));
     if (!turnStartSucceeded) {

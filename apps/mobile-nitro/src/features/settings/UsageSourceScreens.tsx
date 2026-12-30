@@ -43,7 +43,7 @@ import { Icon } from "../../ui/Icon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { confirm, dismissKeyboard, showAlert } from "../../ui/uikit.ts";
-import { ActionRow, ChoiceRow, FieldRow, Note, SettingsPage, StatusRow } from "./controls.tsx";
+import { ActionRow, ChoiceMenuRow, FieldRow, Note, SettingsPage, StatusRow } from "./controls.tsx";
 import { EnvironmentMatrix, MatrixListRow } from "./EnvironmentMatrix.tsx";
 import { FormEnvironments } from "./FormEnvironments.tsx";
 import { showReason } from "./ProblemRow.tsx";
@@ -231,8 +231,6 @@ function SourceForm({ id, form }: { readonly id: number; readonly form: UsageSou
         {editing === null ? (
           <GroupedSection
             key="type"
-            title={m(msg("Type"))}
-            separated
             footer={
               openrouter
                 ? m(msg("Shows your OpenRouter credit balance and key limit."))
@@ -241,17 +239,18 @@ function SourceForm({ id, form }: { readonly id: number; readonly form: UsageSou
                   : m(msg("Shows every account the hub pools."))
             }
           >
-            {(["cliproxy", "openrouter", "http"] as const).map((kind) => (
-              <ChoiceRow
-                key={kind}
-                title={usageSourceKindLabel(kind, m)}
-                selected={form.kind === kind}
-                disabled={fixed}
-                onPress={() =>
-                  sourceForm.update(id, (latest) => changeUsageSourceKind(latest, kind))
-                }
-              />
-            ))}
+            <ChoiceMenuRow
+              label={m(msg("Type"))}
+              options={(["cliproxy", "openrouter", "http"] as const).map((kind) => ({
+                id: kind,
+                title: usageSourceKindLabel(kind, m),
+              }))}
+              selected={form.kind}
+              disabled={fixed}
+              onSelect={(kind) =>
+                sourceForm.update(id, (latest) => changeUsageSourceKind(latest, kind))
+              }
+            />
           </GroupedSection>
         ) : null}
         <GroupedSection

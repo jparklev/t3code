@@ -7,6 +7,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -20,7 +21,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { PiMaintenanceResolver } from "./maintenance.ts";
-import type { PiAdapterDriverEnv } from "./adapter.ts";
+import type { PiAdapterDriverEnv, PiExtensionFreeModels } from "./adapter.ts";
 import { makePiAuthFlow, OPENROUTER_API_KEY_VAR } from "./auth.ts";
 import { PiProviderCapabilities } from "./capabilities.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -174,20 +175,25 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       ),
     );
 
+    const extensionFreeModels = yield* Ref.make<PiExtensionFreeModels>({
+      listed: undefined,
+      rejected: new Set(),
+    });
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER_KIND,
       getCapabilities: () => Effect.succeed(PiProviderCapabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
       loadModule: () => import("./adapter.ts"),
-      create: ({ PiAdapterDriver }) =>
-        PiAdapterDriver.create({
+      create: ({ createPiAdapter }) =>
+        createPiAdapter({
           instanceId,
           displayName,
           accentColor,
           environment,
           enabled,
           config: effectiveConfig,
+          extensionFreeModels,
         }),
     });
     const textGeneration = yield* makeLazyProviderTextGeneration({
@@ -232,6 +238,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
           currentProbeEnv,
           probeCwd,
           host.compatibility,
+          (listed) => Ref.set(extensionFreeModels, { listed, rejected: new Set<string>() }),
           host.bundledPiCommand,
           boundlessModels,
         );

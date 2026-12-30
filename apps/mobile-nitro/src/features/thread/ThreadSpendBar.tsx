@@ -812,6 +812,7 @@ function openNitroWalletSheet(target: WalletSheetTarget): void {
     walletSheet,
     mNow(msg("Wallet")),
     "",
+    false,
     () => {},
     () => {
       if (appAtomRegistry.get(walletTargetAtom)?.session === session) {

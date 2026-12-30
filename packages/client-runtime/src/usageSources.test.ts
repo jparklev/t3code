@@ -196,3 +196,24 @@ describe("editing a usage limit source", () => {
     expect(addView.problems.get("url")).toBe("OpenRouter is already added on this environment.");
   });
 });
+
+it("lists a loopback quota source once per environment", () => {
+  const environment = (id: string, url: string) =>
+    ({
+      environmentId: EnvironmentId.make(id),
+      label: id,
+      online: true,
+      config: {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          usageLimitSources: { quota: { kind: "http", url, managementKey: "", enabled: true } },
+        },
+      },
+    }) as unknown as ProvidersEnvironment;
+  const targets = (url: string) =>
+    buildUsageSourceRows([environment("a", url), environment("b", url)]).map(({ cells }) =>
+      cells.map((cell) => cell.environment.environmentId),
+    );
+  expect(targets("https://quota.test/quota")).toEqual([["a", "b"]]);
+  expect(targets("http://127.0.0.1:9000/quota")).toEqual([["a"], ["b"]]);
+});
