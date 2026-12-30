@@ -15,6 +15,12 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { T, Var, useGT, useMessages, plural, part } from "gt-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
+import {
+  accessExpiry,
+  formatAccessExpiryText,
+  formatUsageBalances,
+  usageBalanceCopy,
+} from "@t3tools/client-runtime/usage-balances";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import { AlertTriangleIcon, ExternalLinkIcon, InfoIcon, TicketIcon } from "lucide-react";
 import {
@@ -28,6 +34,7 @@ import {
   useState,
 } from "react";
 
+import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { ensureLocalApi } from "../../localApi";
 import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
@@ -44,7 +51,14 @@ import { Button } from "../ui/button";
 import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { PaceIcon, ResetCreditDialog, barColor, usePaceMark, useResetCredit } from "./UsageLimits";
+import {
+  LimitWindows,
+  PaceIcon,
+  ResetCreditDialog,
+  barColor,
+  usePaceMark,
+  useResetCredit,
+} from "./UsageLimits";
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
@@ -855,8 +869,6 @@ export function UsageLimitsPooled({
   readonly presentations: LimitPresentations;
   readonly now: number;
 }) {
-  const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
-  const gt = useGT();
   const m = useMessages();
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
@@ -903,32 +915,7 @@ export function UsageLimitsPooled({
         }
       </Popover>
       {quotaSources.map((source) => (
-        <section key={source.key} className="space-y-3 rounded-xl border p-4">
-          <h2 className="text-sm font-medium">{source.label}</h2>
-          {source.quotaAccounts?.map((account) => (
-            <div key={account.id} className="space-y-1">
-              <h3 className="text-sm font-medium">{account.label}</h3>
-              {account.windows.map((window) => {
-                const remaining = remainingPercent(window);
-                const reset = formatResetsIn(window, now, m);
-                return (
-                  <div
-                    key={window.id}
-                    className="flex justify-between gap-3 text-sm text-muted-foreground"
-                  >
-                    <span>{window.label}</span>
-                    <span>
-                      {showUsed
-                        ? gt`${{ used: usageLimitDisplayPercent(remaining, true) }}% used`
-                        : gt`${{ remaining }}% left`}
-                      {reset ? ` · ${reset}` : ""}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          ))}
-        </section>
+        <QuotaSourceCard key={source.key} source={source} now={now} />
       ))}
       {unplacedLinks.map((link) => (
         <section
@@ -954,6 +941,87 @@ export function UsageLimitsPooled({
       ))}
       <LimitNotices notices={notices} />
     </div>
+  );
+}
+
+function QuotaSourceCard({
+  source,
+  now,
+}: {
+  readonly source: ReturnType<typeof collectHttpQuotaSources>[number];
+  readonly now: number;
+}) {
+  const m = useMessages();
+  const locale = useFormattingLocale();
+  const accounts = source.quotaAccounts ?? [];
+  const singleAccount = accounts.length === 1 ? accounts[0] : undefined;
+  return (
+    <section className="space-y-3 rounded-xl border p-4">
+      {singleAccount ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-baseline gap-2">
+            <h2 className="text-sm font-medium">{source.label}</h2>
+            <span className="truncate text-xs text-muted-foreground">{singleAccount.label}</span>
+          </div>
+          {singleAccount.manageUrl ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => void ensureLocalApi().shell.openExternal(singleAccount.manageUrl!)}
+            >
+              {m(usageBalanceCopy.manage)}
+              <ExternalLinkIcon className="size-3" aria-hidden />
+            </Button>
+          ) : null}
+        </div>
+      ) : (
+        <h2 className="text-sm font-medium">{source.label}</h2>
+      )}
+      {accounts.map((account) => {
+        const expiry = accessExpiry(account, now);
+        return (
+          <div key={account.id} className="space-y-2">
+            {!singleAccount ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-medium">{account.label}</h3>
+                {account.manageUrl ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void ensureLocalApi().shell.openExternal(account.manageUrl!)}
+                  >
+                    {m(usageBalanceCopy.manage)}
+                    <ExternalLinkIcon className="size-3" aria-hidden />
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+            {account.balances && account.balances.length > 0 ? (
+              <p className="text-sm font-medium text-foreground tabular-nums">
+                {formatUsageBalances(account.balances, locale)}
+              </p>
+            ) : null}
+            {account.windows.length > 0 ? (
+              <LimitWindows windows={account.windows} now={now} />
+            ) : null}
+            {expiry ? (
+              <p
+                className={cn(
+                  "text-xs",
+                  expiry.expired
+                    ? "text-error-foreground"
+                    : expiry.soon
+                      ? "text-warning-foreground"
+                      : "text-muted-foreground",
+                )}
+              >
+                {formatAccessExpiryText(expiry, m, locale, now)}
+              </p>
+            ) : null}
+          </div>
+        );
+      })}
+    </section>
   );
 }
 

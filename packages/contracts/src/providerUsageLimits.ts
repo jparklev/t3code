@@ -103,6 +103,23 @@ export const HttpQuotaAccount = Schema.Struct({
   ),
 });
 
+export const UsageBalance = Schema.Struct({
+  /** Ticker, or "USD". Units are never converted or summed. */
+  unit: TrimmedNonEmptyString.check(Schema.isMaxLength(32)),
+  /** Null when it could not be read, which is not zero. */
+  amount: Schema.NullOr(Schema.Number.check(Schema.isFinite())),
+});
+export type UsageBalance = typeof UsageBalance.Type;
+
+export const UsageQuotaAccount = Schema.Struct({
+  ...HttpQuotaAccount.fields,
+  balances: Schema.optional(Schema.Array(UsageBalance)),
+  manageUrl: Schema.optional(TrimmedNonEmptyString),
+  /** When the access behind this reading ends. */
+  expiresAt: Schema.optional(IsoDateTime),
+});
+export type UsageQuotaAccount = typeof UsageQuotaAccount.Type;
+
 export const HttpQuotaResponse = Schema.Struct({
   version: Schema.Literal(1),
   accounts: Schema.Array(HttpQuotaAccount),
@@ -118,7 +135,7 @@ export const UsageLimitSourceSnapshot = Schema.Struct({
   endpoint: Schema.optional(TrimmedNonEmptyString),
   checkedAt: IsoDateTime,
   accounts: ForwardCompatibleArray(UsageLimitSourceAccount),
-  quotaAccounts: Schema.optional(ForwardCompatibleArray(HttpQuotaAccount)),
+  quotaAccounts: Schema.optional(ForwardCompatibleArray(UsageQuotaAccount)),
   /** Hub provider names of enabled accounts that T3 Code cannot read. */
   unreadProviders: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   error: Schema.optional(TrimmedNonEmptyString),

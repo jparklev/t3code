@@ -31,6 +31,12 @@ import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import { resolveProvidersForCwd } from "@t3tools/client-runtime/providerSkills";
+import {
+  accessExpiry,
+  balanceAccounts,
+  formatAccessExpiryText,
+  formatUsageBalances,
+} from "@t3tools/client-runtime/usage-balances";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
@@ -98,6 +104,7 @@ export function ThreadDetailsUsage({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const locale = useFormattingLocale();
   const providers = resolveProvidersForCwd(
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS,
     cwd,
@@ -108,6 +115,7 @@ export function ThreadDetailsUsage({
   const now = Date.parse(`${nowMinute}:00Z`);
   const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
   const quotas = resolveThreadHttpQuotas(providerInstanceId, sources);
+  const balances = balanceAccounts(sources);
 
   const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
   const limits = resolved?.kind === "instance" ? resolved.limits : undefined;
@@ -155,7 +163,7 @@ export function ThreadDetailsUsage({
     ]);
   }
   const collapsed = collapsedGroups(saved);
-  if (!resolved && quotas.length === 0) return null;
+  if (!resolved && quotas.length === 0 && balances.length === 0) return null;
 
   return (
     <ThreadDetailsSection
@@ -290,6 +298,37 @@ export function ThreadDetailsUsage({
                 </div>
               </CollapsiblePanel>
             </Collapsible>
+          );
+        })}
+        {balances.map((entry) => {
+          const value = formatUsageBalances(entry.account.balances ?? [], locale);
+          const expiry = accessExpiry(entry.account, now);
+          const expiryText = expiry ? formatAccessExpiryText(expiry, m, locale, now) : null;
+          const details = [
+            entry.account.label,
+            ...(expiryText ? [expiryText] : []),
+            ...(entry.error ? [entry.error] : []),
+          ];
+          return (
+            <UsageRow
+              key={entry.key}
+              label={entry.name}
+              fill={null}
+              tone={expiry?.expired || entry.error ? "error" : expiry?.soon ? "warning" : null}
+              value={value}
+              description={details}
+              tooltip={
+                <>
+                  <span className="text-foreground">{entry.account.label}</span>
+                  <span className="text-muted-foreground tabular-nums">{value}</span>
+                  {expiryText ? <span className="text-muted-foreground">{expiryText}</span> : null}
+                  {entry.error ? (
+                    <span className="text-error-foreground">{entry.error}</span>
+                  ) : null}
+                </>
+              }
+              opensUsage
+            />
           );
         })}
       </div>

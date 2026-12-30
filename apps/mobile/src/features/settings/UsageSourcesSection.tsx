@@ -2,6 +2,7 @@ import { settleFormSave, startFormSave } from "@t3tools/client-runtime/environme
 import type { ProvidersEnvironment } from "@t3tools/client-runtime/providers-matrix";
 import {
   buildUsageSourceRows,
+  changeUsageSourceKind,
   hasUsageSourceInput,
   sameSentUsageSource,
   saveUsageSource,
@@ -122,6 +123,7 @@ export function UsageSourceSheet(props: {
   const change = (patch: Partial<UsageSourceForm>) =>
     setForm((current) => ({ ...current, ...patch }));
   const http = form.kind === "http";
+  const openrouter = form.kind === "openrouter";
   const save = async () => {
     Keyboard.dismiss();
     if (saving) return;
@@ -200,45 +202,57 @@ export function UsageSourceSheet(props: {
             title={gt`Type`}
             separated
             footer={
-              http
-                ? gt`Reads an endpoint the environment can reach.`
-                : gt`Shows every account the hub pools.`
+              openrouter
+                ? gt`Shows your OpenRouter credit balance and key limit.`
+                : http
+                  ? gt`Reads an endpoint the environment can reach.`
+                  : gt`Shows every account the hub pools.`
             }
           >
-            {(["cliproxy", "http"] as const).map((kind) => (
+            {(["cliproxy", "openrouter", "http"] as const).map((kind) => (
               <ListChoiceRow
                 key={kind}
                 label={usageSourceKindLabel(kind, m)}
                 selected={form.kind === kind}
                 disabled={fixed}
-                onPress={() => change({ kind })}
+                onPress={() => setForm((current) => changeUsageSourceKind(current, kind))}
               />
             ))}
           </ListSection>
         ) : null}
         <ListSection separated problem={form.attempted ? problems.get("url") : undefined}>
-          <ListInputRow
-            label={gt`URL`}
-            accessibilityLabel={http ? gt`Endpoint URL` : gt`Hub URL`}
-            keyboard="url"
-            placeholder="https://hub.example.ts.net:8318"
-            value={form.url}
-            disabled={fixed}
-            onChangeText={(url) => change({ url })}
-          />
+          {!openrouter ? (
+            <ListInputRow
+              label={gt`URL`}
+              accessibilityLabel={http ? gt`Endpoint URL` : gt`Hub URL`}
+              keyboard="url"
+              placeholder="https://hub.example.ts.net:8318"
+              value={form.url}
+              disabled={fixed}
+              onChangeText={(url) => change({ url })}
+            />
+          ) : null}
           <ListInputRow
             label={gt`Name`}
             accessibilityLabel={gt`Name (optional)`}
-            placeholder={gt({ context: "a field that can be left empty" })`Optional`}
+            placeholder={
+              openrouter
+                ? "OpenRouter"
+                : gt({ context: "a field that can be left empty" })`Optional`
+            }
             value={form.label}
             disabled={fixed}
             onChangeText={(label) => change({ label })}
           />
         </ListSection>
         <SecretValueSections
-          title={http ? gt`Bearer token (optional)` : gt`Management key`}
+          title={openrouter ? gt`API key` : http ? gt`Bearer token (optional)` : gt`Management key`}
           setting={{
-            label: http ? gt`Bearer token (optional)` : gt`Management key`,
+            label: openrouter
+              ? gt`API key`
+              : http
+                ? gt`Bearer token (optional)`
+                : gt`Management key`,
             description: keyNote ?? gt`Stored on the environment and never returned to the app.`,
             placeholder: undefined,
             secret: true,

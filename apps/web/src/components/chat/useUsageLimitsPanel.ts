@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
 import { msg, useMessages } from "gt-react";
 
+import { balanceAccounts } from "@t3tools/client-runtime/usage-balances";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { UsageLimitSourceSnapshots } from "@t3tools/contracts/providerUsageLimits";
@@ -71,6 +72,7 @@ export function useUsageLimitsPanel(input: {
           model,
         )
       : null;
+  const balances = balanceAccounts(sources);
   const banner =
     report !== null && activePanel !== null
       ? // A fresh id per opening: the stack keeps the last dismissed id as "exiting".
@@ -80,6 +82,7 @@ export function useUsageLimitsPanel(input: {
           environmentId,
           () => setPanel(null),
           messages,
+          balances,
         )
       : null;
   // Intercept /usage-limits only when Limits has selected-provider data.

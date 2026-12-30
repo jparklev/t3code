@@ -1,6 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { McpServerName, type ResolvedMcpServer } from "@t3tools/contracts/agentTools";
 import { AuthSessionId, EnvironmentId, RpcClientId } from "@t3tools/contracts/baseSchemas";
+import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   ServerProviderUsageWindow,
@@ -34,10 +37,19 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "../background/HostPowerMonitor.ts";
+import * as ServerConfig from "../config.ts";
+import * as McpClientOAuth from "../mcp/McpClientOAuth.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
+import {
+  MERCATOR_MCP_URL,
+  MERCATOR_STATUS_URL,
+  mapMercatorStatusResponse,
+  mapOpenRouterResponses,
+} from "./walletBalances.ts";
 
 const encodeConfigEvent = Schema.encodeSync(ServerConfigStreamEvent);
 
@@ -58,13 +70,24 @@ const layerUsageTestEnv = (
   overrides: Parameters<typeof ServerSettings.layerTest>[0],
   httpClient: HttpClient.HttpClient,
   secretResolver: Layer.Layer<SecretResolver.SecretResolver> = layerEmptySecretResolver,
-) =>
-  Layer.mergeAll(
+  options?: {
+    readonly managedPolicy?: ManagedPolicySummary;
+  },
+) => {
+  const layerHttp = Layer.succeed(HttpClient.HttpClient, httpClient);
+  const layerOAuth = McpClientOAuth.layer.pipe(
+    Layer.provide(ServerSecretStore.layer),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-usage-oauth-test-" })),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerHttp)),
+  );
+  return Layer.mergeAll(
     layerBackgroundPolicy,
     secretResolver,
-    Layer.succeed(HttpClient.HttpClient, httpClient),
+    layerOAuth,
+    layerHttp,
     NodeCrypto.layer,
-  ).pipe(Layer.provideMerge(ServerSettings.layerTest(overrides)));
+  ).pipe(Layer.provideMerge(ServerSettings.layerTest(overrides, options?.managedPolicy)));
+};
 
 it.effect("keeps malformed source URLs encodable for config subscribers", () =>
   Effect.gen(function* () {
@@ -882,3 +905,694 @@ it.effect(
     });
   },
 );
+
+const mercatorServer: ResolvedMcpServer = {
+  name: McpServerName.make("mercator"),
+  transport: { type: "http", url: MERCATOR_MCP_URL, headers: [] },
+};
+
+const mercatorOAuthResponse = (
+  request: Parameters<Parameters<typeof HttpClient.make>[0]>[0],
+  url: URL,
+  accessToken: string,
+): HttpClientResponse.HttpClientResponse | null => {
+  if (url.href === "https://mercator.sh/.well-known/oauth-protected-resource/mcp/auth") {
+    return HttpClientResponse.fromWeb(
+      request,
+      Response.json({
+        resource: MERCATOR_MCP_URL,
+        authorization_servers: ["https://mercator.sh"],
+      }),
+    );
+  }
+  if (url.href === "https://mercator.sh/.well-known/oauth-authorization-server") {
+    return HttpClientResponse.fromWeb(
+      request,
+      Response.json({
+        issuer: "https://mercator.sh",
+        authorization_endpoint: "https://mercator.sh/oauth/authorize",
+        token_endpoint: "https://mercator.sh/oauth/token",
+        registration_endpoint: "https://mercator.sh/oauth/register",
+      }),
+    );
+  }
+  if (url.href === "https://mercator.sh/oauth/register") {
+    return HttpClientResponse.fromWeb(
+      request,
+      Response.json({ client_id: "mercator-test-client" }, { status: 201 }),
+    );
+  }
+  if (url.href === "https://mercator.sh/oauth/token") {
+    return HttpClientResponse.fromWeb(
+      request,
+      Response.json({
+        access_token: accessToken,
+        token_type: "Bearer",
+        expires_in: 3600,
+      }),
+    );
+  }
+  return null;
+};
+
+const signInMercator = Effect.gen(function* () {
+  const oauth = yield* McpClientOAuth.McpClientOAuth;
+  const { authorizationUrl } = yield* oauth.start(mercatorServer);
+  const auth = new URL(authorizationUrl);
+  const callback = new URL(auth.searchParams.get("redirect_uri")!);
+  callback.searchParams.set("code", "test-code");
+  callback.searchParams.set("state", auth.searchParams.get("state")!);
+  yield* oauth.complete(mercatorServer, callback.href);
+});
+
+it.effect(
+  "discovers signed-in Mercator wallet, protects token/addresses, and drops it on sign-out",
+  () => {
+    const secretToken = "mercator-secret-bearer-token";
+    const fullWallet = "0x3b098a4bd4fd4414be203c39057a82a00cd0d33f";
+    const fullAccessKey = "0x9cad8ea6ce1acfae674898ed05b1c795b714a72c";
+    const statusUrls: Array<string> = [];
+
+    const client = HttpClient.make((request, url) =>
+      Effect.sync(() => {
+        const oauthRes = mercatorOAuthResponse(request, url, secretToken);
+        if (oauthRes !== null) return oauthRes;
+        statusUrls.push(url.href);
+        expect(url.href).toBe(MERCATOR_STATUS_URL);
+        expect(request.headers.authorization).toBe(`Bearer ${secretToken}`);
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json({
+            account: {
+              walletAddress: fullWallet,
+              accessKey: {
+                address: fullAccessKey,
+                status: "active",
+                spendPolicy: "limited",
+                expiresAt: "2027-01-25T03:38:48Z",
+              },
+              tokens: [
+                {
+                  symbol: "MACH",
+                  balance: { status: "available", amount: "4.997" },
+                  authorization: {
+                    status: "available",
+                    grantLimit: "50",
+                    remainingLimit: "49.5",
+                    periodEndsAt: "2027-01-25T03:38:48Z",
+                  },
+                },
+                {
+                  symbol: "USDC.e",
+                  balance: { status: "available", amount: "0" },
+                  authorization: { status: "not_authorized" },
+                },
+              ],
+            },
+          }),
+        );
+      }),
+    );
+
+    return Effect.gen(function* () {
+      const oauth = yield* McpClientOAuth.McpClientOAuth;
+      const sources = yield* UsageLimitSources.make;
+      expect(yield* sources.current).toEqual([]);
+
+      const emissions = yield* Queue.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>();
+      yield* sources.streamChanges.pipe(
+        Stream.runForEach((rows) => Queue.offer(emissions, rows)),
+        Effect.forkScoped,
+      );
+      expect(yield* Queue.take(emissions)).toEqual([]);
+
+      yield* signInMercator;
+      const snapshots = yield* Queue.take(emissions);
+      expect(snapshots).toHaveLength(1);
+      expect(statusUrls).toEqual([MERCATOR_STATUS_URL]);
+      const encoded = JSON.stringify(
+        encodeConfigEvent({
+          version: 1,
+          type: "usageLimitSourcesUpdated",
+          payload: { sources: snapshots },
+        }),
+      );
+      expect(encoded).not.toContain(secretToken);
+      expect(encoded).not.toContain(fullWallet);
+      expect(encoded).not.toContain(fullAccessKey);
+      expect(snapshots[0]).toMatchObject({
+        id: "mcp:mercator",
+        kind: "http",
+        label: "Mercator",
+        quotaAccounts: [
+          {
+            id: "wallet",
+            label: "0x3b09…d33f",
+            manageUrl: "https://mercator.sh/account",
+            expiresAt: "2027-01-25T03:38:48.000Z",
+            balances: [{ unit: "MACH", amount: 4.997 }],
+            windows: [
+              {
+                id: "mercator:mach",
+                kind: "other",
+                label: "50 MACH limit",
+                usedPercent: 1,
+                resetsAt: "2027-01-25T03:38:48.000Z",
+              },
+            ],
+          },
+        ],
+      });
+
+      yield* oauth.signOut(mercatorServer);
+      expect(yield* Queue.take(emissions)).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        layerUsageTestEnv(
+          {
+            mcpServers: {
+              [McpServerName.make("mercator")]: {
+                enabled: true,
+                transport: { type: "http", url: MERCATOR_MCP_URL },
+              },
+              [McpServerName.make("evil")]: {
+                enabled: true,
+                transport: { type: "http", url: "https://mercator.sh.evil.test/mcp/auth" },
+              },
+            },
+          },
+          client,
+        ),
+      ),
+    );
+  },
+);
+
+it.effect.each([
+  {
+    name: "disabled server",
+    enabled: false,
+    signIn: true,
+    denied: false,
+  },
+  {
+    name: "no OAuth grant",
+    enabled: true,
+    signIn: false,
+    denied: false,
+  },
+  {
+    name: "mcpGateway denied by policy",
+    enabled: true,
+    signIn: true,
+    denied: true,
+  },
+])("skips Mercator requests when $name", ({ enabled, signIn, denied }) => {
+  const client = HttpClient.make((request, url) => {
+    const oauthRes = mercatorOAuthResponse(request, url, "token");
+    if (oauthRes !== null) return Effect.succeed(oauthRes);
+    return Effect.die(`Unexpected Mercator status request: ${url.href}`);
+  });
+  return Effect.gen(function* () {
+    if (signIn) yield* signInMercator;
+    const sources = yield* UsageLimitSources.make;
+    yield* sources.refresh;
+    expect(yield* sources.current).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      layerUsageTestEnv(
+        {
+          mcpServers: {
+            [McpServerName.make("mercator")]: {
+              enabled,
+              transport: { type: "http", url: MERCATOR_MCP_URL },
+            },
+          },
+        },
+        client,
+        layerEmptySecretResolver,
+        denied
+          ? {
+              managedPolicy: {
+                organization: "Acme",
+                lockedSettings: [],
+                limits: { mcpGateway: false },
+              },
+            }
+          : undefined,
+      ),
+    ),
+  );
+});
+
+it.each([
+  {
+    name: "ready key with zero remaining treats full grant as unused",
+    body: {
+      account: {
+        walletAddress: "0x3b098a4bd4fd4414be203c39057a82a00cd0d33f",
+        accessKey: { status: "ready", spendPolicy: "limited" },
+        tokens: [
+          {
+            symbol: "MACH",
+            balance: { status: "available", amount: "5" },
+            authorization: { status: "available", grantLimit: "50", remainingLimit: "0" },
+          },
+        ],
+      },
+    },
+    expectedBalances: [{ unit: "MACH", amount: 5 }],
+    expectedWindows: [
+      { id: "mercator:mach", kind: "other", label: "50 MACH limit", usedPercent: 0 },
+    ],
+    expectedError: undefined,
+  },
+  {
+    name: "zero grant limit reports 100% used without NaN",
+    body: {
+      account: {
+        walletAddress: "0x3b098a4bd4fd4414be203c39057a82a00cd0d33f",
+        accessKey: { status: "active", spendPolicy: "limited" },
+        tokens: [
+          {
+            symbol: "OUSD",
+            balance: { status: "available", amount: "10" },
+            authorization: { status: "available", grantLimit: "0", remainingLimit: "0" },
+          },
+        ],
+      },
+    },
+    expectedBalances: [{ unit: "OUSD", amount: 10 }],
+    expectedWindows: [
+      { id: "mercator:ousd", kind: "other", label: "0 OUSD limit", usedPercent: 100 },
+    ],
+    expectedError: undefined,
+  },
+  {
+    name: "unavailable balance maps to null instead of zero",
+    body: {
+      account: {
+        walletAddress: "0x3b098a4bd4fd4414be203c39057a82a00cd0d33f",
+        accessKey: { status: "active", spendPolicy: "unlimited" },
+        tokens: [
+          {
+            symbol: "USDC.e",
+            balance: { status: "unavailable" },
+            authorization: { status: "available" },
+          },
+        ],
+      },
+    },
+    expectedBalances: [{ unit: "USDC.e", amount: null }],
+    expectedWindows: [],
+    expectedError: undefined,
+  },
+  {
+    name: "expired access key clears windows and reports error",
+    body: {
+      account: {
+        walletAddress: "0x3b098a4bd4fd4414be203c39057a82a00cd0d33f",
+        accessKey: { status: "expired", spendPolicy: "limited" },
+        tokens: [
+          {
+            symbol: "MACH",
+            balance: { status: "available", amount: "4.2" },
+            authorization: { status: "available", grantLimit: "50", remainingLimit: "40" },
+          },
+        ],
+      },
+    },
+    expectedBalances: [{ unit: "MACH", amount: 4.2 }],
+    expectedWindows: [],
+    expectedError: "Mercator access ended. Sign in again.",
+    expectedExpiresAt: undefined,
+  },
+  {
+    name: "revoked access key clears windows, omits future expiry, and reports error",
+    body: {
+      account: {
+        walletAddress: "0x3b098a4bd4fd4414be203c39057a82a00cd0d33f",
+        accessKey: {
+          status: "revoked",
+          spendPolicy: "limited",
+          expiresAt: "2027-01-25T03:38:48Z",
+        },
+        tokens: [
+          {
+            symbol: "MACH",
+            balance: { status: "available", amount: "4.2" },
+            authorization: { status: "available", grantLimit: "50", remainingLimit: "40" },
+          },
+        ],
+      },
+    },
+    expectedBalances: [{ unit: "MACH", amount: 4.2 }],
+    expectedWindows: [],
+    expectedError: "Mercator access ended. Sign in again.",
+    expectedExpiresAt: undefined,
+  },
+  {
+    name: "small caps keep significant digits and repeated symbols get unique window ids",
+    body: {
+      account: {
+        walletAddress: "0x3b098a4bd4fd4414be203c39057a82a00cd0d33f",
+        accessKey: { status: "active", spendPolicy: "limited" },
+        tokens: [
+          {
+            symbol: "WBTC",
+            balance: { status: "available", amount: "0.01" },
+            authorization: { status: "available", grantLimit: "0.004", remainingLimit: "0.002" },
+          },
+          {
+            symbol: "WBTC",
+            balance: { status: "available", amount: "0.02" },
+            authorization: { status: "available", grantLimit: "0.008", remainingLimit: "0.008" },
+          },
+        ],
+      },
+    },
+    expectedBalances: [
+      { unit: "WBTC", amount: 0.01 },
+      { unit: "WBTC", amount: 0.02 },
+    ],
+    expectedWindows: [
+      { id: "mercator:wbtc", kind: "other", label: "0.004 WBTC limit", usedPercent: 50 },
+      { id: "mercator:wbtc:2", kind: "other", label: "0.008 WBTC limit", usedPercent: 0 },
+    ],
+    expectedError: undefined,
+    expectedExpiresAt: undefined,
+  },
+])(
+  "maps Mercator status edge case: $name",
+  ({ body, expectedBalances, expectedWindows, expectedError, expectedExpiresAt }) => {
+    const mapped = mapMercatorStatusResponse(JSON.stringify(body));
+    expect(mapped.account?.balances).toEqual(expectedBalances);
+    expect(mapped.account?.windows).toEqual(expectedWindows);
+    expect(mapped.error).toBe(expectedError);
+    if ("expectedExpiresAt" in { expectedExpiresAt }) {
+      expect(mapped.account?.expiresAt).toBe(expectedExpiresAt);
+    }
+  },
+);
+
+it.effect(
+  "retries Mercator 401 once after refresh, keeps balances on 503, and keeps lapsed error",
+  () => {
+    let tokenCounter = 0;
+    let refreshRejected = false;
+    let statusMode: "ok" | "401-once" | "503" | "401-always" = "401-once";
+    let statusCalls = 0;
+
+    const client = HttpClient.make((request, url) =>
+      Effect.sync(() => {
+        if (url.href === "https://mercator.sh/oauth/token") {
+          if (refreshRejected) {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({ error: "invalid_grant" }, { status: 400 }),
+            );
+          }
+          tokenCounter += 1;
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({
+              access_token: `mercator-token-${tokenCounter}`,
+              refresh_token: `mercator-refresh-${tokenCounter}`,
+              token_type: "Bearer",
+              expires_in: 3600,
+            }),
+          );
+        }
+        const oauthRes = mercatorOAuthResponse(request, url, "unused");
+        if (oauthRes !== null) return oauthRes;
+        expect(url.href).toBe(MERCATOR_STATUS_URL);
+        statusCalls += 1;
+        if (statusMode === "401-once") {
+          statusMode = "ok";
+          return HttpClientResponse.fromWeb(request, new Response("unauthorized", { status: 401 }));
+        }
+        if (statusMode === "401-always") {
+          return HttpClientResponse.fromWeb(request, new Response("unauthorized", { status: 401 }));
+        }
+        if (statusMode === "503") {
+          return HttpClientResponse.fromWeb(request, new Response("unavailable", { status: 503 }));
+        }
+        expect(request.headers.authorization).toBe(`Bearer mercator-token-${tokenCounter}`);
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json({
+            account: {
+              walletAddress: "0x3b098a4bd4fd4414be203c39057a82a00cd0d33f",
+              accessKey: { status: "active", spendPolicy: "limited" },
+              tokens: [
+                {
+                  symbol: "MACH",
+                  balance: { status: "available", amount: "4.5" },
+                  authorization: { status: "available", grantLimit: "50", remainingLimit: "45" },
+                },
+              ],
+            },
+          }),
+        );
+      }),
+    );
+
+    return Effect.gen(function* () {
+      yield* signInMercator;
+      const sources = yield* UsageLimitSources.make;
+      yield* sources.refresh;
+      expect(statusCalls).toBe(2);
+      const [afterRetry] = yield* sources.current;
+      expect(afterRetry?.error).toBeUndefined();
+      expect(afterRetry).toMatchObject({
+        quotaAccounts: [{ balances: [{ unit: "MACH", amount: 4.5 }] }],
+      });
+
+      // Transient 503 keeps the last good balances alongside the error.
+      statusMode = "503";
+      yield* sources.refresh;
+      expect((yield* sources.current)[0]).toMatchObject({
+        error: "Could not read Mercator wallet status.",
+        quotaAccounts: [{ balances: [{ unit: "MACH", amount: 4.5 }] }],
+      });
+
+      // Lapsed grant (401 + rejected refresh) clears windows and stays visible across later polls.
+      statusMode = "401-always";
+      refreshRejected = true;
+      yield* sources.refresh;
+      expect((yield* sources.current)[0]).toMatchObject({
+        error: "Mercator access ended. Sign in again.",
+        quotaAccounts: [{ balances: [{ unit: "MACH", amount: 4.5 }], windows: [] }],
+      });
+
+      yield* sources.refresh;
+      expect((yield* sources.current)[0]).toMatchObject({
+        error: "Mercator access ended. Sign in again.",
+        quotaAccounts: [{ balances: [{ unit: "MACH", amount: 4.5 }], windows: [] }],
+      });
+    }).pipe(
+      Effect.provide(
+        layerUsageTestEnv(
+          {
+            mcpServers: {
+              [McpServerName.make("mercator")]: {
+                enabled: true,
+                transport: { type: "http", url: MERCATOR_MCP_URL },
+              },
+            },
+          },
+          client,
+        ),
+      ),
+    );
+  },
+);
+
+it.each([
+  {
+    name: "prefers effective_budget limit_usd/remaining_usd/resets_at over key limit",
+    key: {
+      data: {
+        limit: 100,
+        limit_remaining: 74.5,
+        limit_reset: "monthly",
+        effective_budget: {
+          limit_usd: 50,
+          remaining_usd: 0,
+          resets_at: "2027-02-01T00:00:00Z",
+        },
+      },
+    },
+    credits: { data: { total_credits: 10, total_usage: 11.25 } },
+    expectedBalance: -1.25,
+    expectedWindow: {
+      id: "openrouter:limit",
+      kind: "other",
+      label: "$50 limit",
+      usedPercent: 100,
+      resetsAt: "2027-02-01T00:00:00.000Z",
+    },
+  },
+  {
+    name: "clamps negative effective_budget remaining_usd to 100% used",
+    key: {
+      data: {
+        limit: null,
+        limit_remaining: null,
+        effective_budget: {
+          limit_usd: 25,
+          remaining_usd: -3.5,
+          resets_at: null,
+        },
+      },
+    },
+    credits: { data: { total_credits: 25, total_usage: 17.58 } },
+    expectedBalance: 7.42,
+    expectedWindow: {
+      id: "openrouter:limit",
+      kind: "other",
+      label: "$25 limit",
+      usedPercent: 100,
+    },
+  },
+  {
+    name: "falls back to key limit when effective_budget is null without parsing cadence words",
+    key: {
+      data: {
+        limit: 20,
+        limit_remaining: 12.5,
+        limit_reset: "monthly",
+        effective_budget: null,
+      },
+    },
+    credits: { data: { total_credits: 25, total_usage: 17.58 } },
+    expectedBalance: 7.42,
+    expectedWindow: {
+      id: "openrouter:limit",
+      kind: "other",
+      label: "$20 limit",
+      usedPercent: 37.5,
+    },
+  },
+])(
+  "maps OpenRouter budget edge case: $name",
+  ({ key, credits, expectedBalance, expectedWindow }) => {
+    const mapped = mapOpenRouterResponses({
+      keyBody: JSON.stringify(key),
+      creditsBody: JSON.stringify(credits),
+      creditsForbidden: false,
+    });
+    expect(mapped.error).toBeUndefined();
+    expect(mapped.account?.balances).toEqual([{ unit: "USD", amount: expectedBalance }]);
+    expect(mapped.account?.windows).toEqual([expectedWindow]);
+  },
+);
+
+it.effect("reads OpenRouter credits, handles 403/500/401, and never leaks the key", () => {
+  const apiKey = "sk-or-v1-secret-openrouter-key";
+  let keyStatus = 200;
+  let creditsStatus = 200;
+  const client = HttpClient.make((request, url) =>
+    Effect.sync(() => {
+      expect(request.headers.authorization).toBe(`Bearer ${apiKey}`);
+      if (url.href === "https://openrouter.ai/api/v1/credits") {
+        return HttpClientResponse.fromWeb(
+          request,
+          creditsStatus === 200
+            ? Response.json({ data: { total_credits: 25, total_usage: 17.58 } })
+            : new Response("error", { status: creditsStatus }),
+        );
+      }
+      if (url.href === "https://openrouter.ai/api/v1/key") {
+        return HttpClientResponse.fromWeb(
+          request,
+          keyStatus === 200
+            ? Response.json({
+                data: {
+                  limit: 100,
+                  limit_remaining: 74.5,
+                  limit_reset: "monthly",
+                  effective_budget: {
+                    limit_usd: 20,
+                    remaining_usd: 12.5,
+                    resets_at: "2027-02-01T00:00:00Z",
+                  },
+                },
+              })
+            : new Response("unauthorized", { status: keyStatus }),
+        );
+      }
+      throw new Error(`Unexpected URL: ${url.href}`);
+    }),
+  );
+
+  return Effect.gen(function* () {
+    const sources = yield* UsageLimitSources.make;
+    yield* sources.refresh;
+    const [full] = yield* sources.current;
+    const encoded = JSON.stringify(
+      encodeConfigEvent({
+        version: 1,
+        type: "usageLimitSourcesUpdated",
+        payload: { sources: [full!] },
+      }),
+    );
+    expect(encoded).not.toContain(apiKey);
+    expect(full).toMatchObject({
+      kind: "http",
+      label: "OpenRouter",
+      quotaAccounts: [
+        {
+          id: "openrouter",
+          label: "Credits",
+          manageUrl: "https://openrouter.ai/settings/credits",
+          balances: [{ unit: "USD", amount: 7.42 }],
+          windows: [
+            {
+              id: "openrouter:limit",
+              kind: "other",
+              label: "$20 limit",
+              usedPercent: 37.5,
+              resetsAt: "2027-02-01T00:00:00.000Z",
+            },
+          ],
+        },
+      ],
+    });
+
+    creditsStatus = 403;
+    yield* sources.refresh;
+    const [capOnly] = yield* sources.current;
+    expect(capOnly?.error).toBeUndefined();
+    expect(capOnly?.quotaAccounts?.[0]?.balances).toBeUndefined();
+    expect(capOnly?.quotaAccounts?.[0]?.windows).toHaveLength(1);
+
+    creditsStatus = 500;
+    yield* sources.refresh;
+    const [partialFailure] = yield* sources.current;
+    expect(partialFailure?.error).toBe("Could not read OpenRouter credits.");
+    expect(partialFailure?.quotaAccounts?.[0]?.windows).toHaveLength(1);
+
+    keyStatus = 401;
+    yield* sources.refresh;
+    const [refused] = yield* sources.current;
+    expect(refused?.error).toBe("OpenRouter refused the key.");
+  }).pipe(
+    Effect.provide(
+      layerUsageTestEnv(
+        {
+          usageLimitSources: {
+            [UsageLimitSourceId.make("openrouter")]: {
+              kind: "http",
+              label: "OpenRouter",
+              url: "https://openrouter.ai/api/v1/credits",
+              managementKey: apiKey,
+              enabled: true,
+            },
+          },
+        },
+        client,
+      ),
+    ),
+  );
+});

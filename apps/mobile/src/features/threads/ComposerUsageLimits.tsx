@@ -1,25 +1,40 @@
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
+import {
+  accessExpiry,
+  balanceAccounts,
+  formatAccessExpiryText,
+  formatUsageBalances,
+} from "@t3tools/client-runtime/usage-balances";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { UsageLimitsReport } from "@t3tools/contracts/providerUsageLimits";
-import { T, useGT } from "gt-react-native";
+import type {
+  UsageLimitSourceSnapshots,
+  UsageLimitsReport,
+} from "@t3tools/contracts/providerUsageLimits";
+import { T, useGT, useMessages } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { AccountLimits, ResetCredits } from "../usage/UsageLimitsSection";
 
 export function ComposerUsageLimits({
   report,
+  sources = [],
   environmentId,
   maxHeight,
   onClose,
 }: {
   readonly report: UsageLimitsReport;
+  readonly sources?: UsageLimitSourceSnapshots;
   readonly environmentId: EnvironmentId;
   readonly maxHeight: number;
   readonly onClose: () => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
+  const locale = useFormattingLocale();
+  const balances = balanceAccounts(sources);
   const now = Date.parse(report.createdAt);
   const close = (
     <Pressable
@@ -80,6 +95,41 @@ export function ComposerUsageLimits({
               <T>Usage limits</T>
             </Text>
             {close}
+          </View>
+        ) : null}
+        {balances.length > 0 ? (
+          <View
+            className={
+              report.accounts.length === 0
+                ? "gap-1 px-4 py-3"
+                : "gap-1 border-t border-border-subtle px-4 py-3"
+            }
+          >
+            {balances.map((entry) => {
+              const expiry = accessExpiry(entry.account, now);
+              const expiryText = expiry ? formatAccessExpiryText(expiry, m, locale, now) : null;
+              return (
+                <View key={entry.key} className="gap-0.5">
+                  <View className="flex-row items-baseline justify-between gap-3">
+                    <Text numberOfLines={1} className="shrink text-xs text-foreground-muted">
+                      {entry.name}
+                    </Text>
+                    <Text className="text-xs font-t3-medium tabular-nums text-foreground">
+                      {formatUsageBalances(entry.account.balances ?? [], locale)}
+                    </Text>
+                  </View>
+                  {entry.error ? (
+                    <Text className="text-xs text-red-500">{entry.error}</Text>
+                  ) : expiryText && (expiry?.expired || expiry?.soon) ? (
+                    <Text
+                      className={expiry.expired ? "text-xs text-red-500" : "text-xs text-amber-500"}
+                    >
+                      {expiryText}
+                    </Text>
+                  ) : null}
+                </View>
+              );
+            })}
           </View>
         ) : null}
         {report.notices.map((notice) => (

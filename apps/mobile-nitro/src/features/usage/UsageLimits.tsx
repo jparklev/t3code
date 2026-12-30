@@ -2,6 +2,12 @@ import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { minuteTick } from "@t3tools/client-runtime/clock";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
+import {
+  accessExpiry,
+  formatAccessExpiryText,
+  formatUsageBalances,
+  usageBalanceCopy,
+} from "@t3tools/client-runtime/usage-balances";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   collectHttpQuotaSources,
@@ -27,7 +33,7 @@ import { useNavigation } from "nitro-ui-navigation";
 import type { StackNavigationProp } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
-import { type MessageResolver, useMessages } from "../../i18n/messages.ts";
+import { type MessageResolver, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import type { UsageRoutes } from "../../routes.ts";
 import { environmentPresentations } from "../../state/environments.ts";
 import { preferencesAtom } from "../../state/preferences.ts";
@@ -37,6 +43,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { OpenLink } from "../../ui/OpenLink.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { ProviderIcon } from "../modelPicker/ProviderIcon.tsx";
+import { WindowRow } from "../thread/ComposerUsageLimits.tsx";
 import {
   accountHue,
   emailInitials,
@@ -476,46 +483,78 @@ const QuotaSourceCard = memo(function QuotaSourceCard(props: {
   readonly now: number;
 }) {
   const { source, now } = props;
-  const showUsed = useAtomValue(preferencesAtom, (preferences) => preferences.usageLimitsShowUsed);
   const theme = useTheme();
   const m = useMessages();
+  const locale = useFormattingLocale();
+  const accounts = source.quotaAccounts ?? [];
+  const singleAccount = accounts.length === 1 ? accounts[0] : undefined;
   return (
     <View layout={CARD_SLOT_LAYOUT}>
       <View
         layout={{ gap: 12, padding: 16 }}
         style={{ background: theme.groupedCard, cornerRadius: 24 }}
       >
-        <Text fontSize={16} fontWeight="medium" color={theme.foreground}>
-          {source.label}
-        </Text>
-        {source.quotaAccounts?.map((account) => (
-          <View key={account.id} layout={{ gap: 4 }}>
-            <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
-              {account.label}
+        {singleAccount ? (
+          <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Text fontSize={16} fontWeight="medium" color={theme.foreground}>
+              {source.label}
             </Text>
-            {account.windows.map((window) => {
-              const remaining = remainingPercent(window);
-              const reset = resetLabels(window, now, m);
-              return (
-                <View
-                  key={window.id}
-                  layout={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}
-                >
-                  <Text fontSize={14} color={theme.secondary} layout={{ flexShrink: 1 }}>
-                    {window.label}
-                  </Text>
-                  <Text fontSize={14} color={theme.secondary}>
-                    {`${
-                      showUsed
-                        ? m(msg`${{ used: usageLimitDisplayPercent(remaining, true) }}% used`)
-                        : m(msg`${{ remaining }}% left`)
-                    }${reset ? ` · ${reset.compact}` : ""}`}
-                  </Text>
-                </View>
-              );
-            })}
+            <Text
+              fontSize={12}
+              color={theme.secondary}
+              numberOfLines={1}
+              layout={{ flexShrink: 1 }}
+            >
+              {singleAccount.label}
+            </Text>
+            <View layout={{ flex: 1 }} />
+            {singleAccount.manageUrl ? (
+              <OpenLink url={singleAccount.manageUrl} label={m(usageBalanceCopy.manage)} />
+            ) : null}
           </View>
-        ))}
+        ) : (
+          <Text fontSize={16} fontWeight="medium" color={theme.foreground}>
+            {source.label}
+          </Text>
+        )}
+        {accounts.map((account) => {
+          const expiry = accessExpiry(account, now);
+          return (
+            <View key={account.id} layout={{ gap: 8 }}>
+              {!singleAccount ? (
+                <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Text
+                    fontSize={14}
+                    fontWeight="medium"
+                    color={theme.foreground}
+                    layout={{ flex: 1 }}
+                  >
+                    {account.label}
+                  </Text>
+                  {account.manageUrl ? (
+                    <OpenLink url={account.manageUrl} label={m(usageBalanceCopy.manage)} />
+                  ) : null}
+                </View>
+              ) : null}
+              {account.balances && account.balances.length > 0 ? (
+                <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+                  {formatUsageBalances(account.balances, locale)}
+                </Text>
+              ) : null}
+              {account.windows.map((window) => (
+                <WindowRow key={window.id} window={window} color={theme.foreground} now={now} />
+              ))}
+              {expiry ? (
+                <Text
+                  fontSize={12}
+                  color={expiry.expired ? "#fb2c36" : expiry.soon ? "#fe9a00" : theme.secondary}
+                >
+                  {formatAccessExpiryText(expiry, m, locale, now)}
+                </Text>
+              ) : null}
+            </View>
+          );
+        })}
       </View>
     </View>
   );

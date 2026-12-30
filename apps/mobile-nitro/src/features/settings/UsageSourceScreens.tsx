@@ -13,6 +13,7 @@ import type { ProvidersEnvironment } from "@t3tools/client-runtime/providers-mat
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   buildUsageSourceRows,
+  changeUsageSourceKind,
   hasUsageSourceInput,
   removeUsageSource,
   sameSentUsageSource,
@@ -151,6 +152,7 @@ function SourceForm({ id, form }: { readonly id: number; readonly form: UsageSou
     if (landed) finishLanded();
   }, [landed]);
   const http = form.kind === "http";
+  const openrouter = form.kind === "openrouter";
   const firstSection =
     targets.listed.length > 1 ||
     targets.failure !== null ||
@@ -232,18 +234,22 @@ function SourceForm({ id, form }: { readonly id: number; readonly form: UsageSou
             title={m(msg("Type"))}
             separated
             footer={
-              http
-                ? m(msg("Reads an endpoint the environment can reach."))
-                : m(msg("Shows every account the hub pools."))
+              openrouter
+                ? m(msg("Shows your OpenRouter credit balance and key limit."))
+                : http
+                  ? m(msg("Reads an endpoint the environment can reach."))
+                  : m(msg("Shows every account the hub pools."))
             }
           >
-            {(["cliproxy", "http"] as const).map((kind) => (
+            {(["cliproxy", "openrouter", "http"] as const).map((kind) => (
               <ChoiceRow
                 key={kind}
                 title={usageSourceKindLabel(kind, m)}
                 selected={form.kind === kind}
                 disabled={fixed}
-                onPress={() => change({ kind })}
+                onPress={() =>
+                  sourceForm.update(id, (latest) => changeUsageSourceKind(latest, kind))
+                }
               />
             ))}
           </GroupedSection>
@@ -253,26 +259,40 @@ function SourceForm({ id, form }: { readonly id: number; readonly form: UsageSou
           separated
           problem={form.attempted ? problems.get("url") : undefined}
         >
-          <FieldRow
-            label={m(msg("URL"))}
-            placeholder="https://hub.example.ts.net:8318"
-            defaultValue={form.url}
-            verbatim
-            disabled={fixed}
-            onChange={(url) => change({ url })}
-          />
+          {!openrouter ? (
+            <FieldRow
+              label={m(msg("URL"))}
+              placeholder="https://hub.example.ts.net:8318"
+              defaultValue={form.url}
+              verbatim
+              disabled={fixed}
+              onChange={(url) => change({ url })}
+            />
+          ) : null}
           <FieldRow
             label={m(msg("Name"))}
-            placeholder={m(msg({ context: "a field that can be left empty" })`Optional`)}
+            placeholder={
+              openrouter
+                ? "OpenRouter"
+                : m(msg({ context: "a field that can be left empty" })`Optional`)
+            }
             defaultValue={form.label}
             disabled={fixed}
             onChange={(label) => change({ label })}
           />
         </GroupedSection>
         {secretValueSections(m, {
-          title: http ? m(msg("Bearer token (optional)")) : m(msg("Management key")),
+          title: openrouter
+            ? m(msg("API key"))
+            : http
+              ? m(msg("Bearer token (optional)"))
+              : m(msg("Management key")),
           setting: {
-            label: http ? m(msg("Bearer token (optional)")) : m(msg("Management key")),
+            label: openrouter
+              ? m(msg("API key"))
+              : http
+                ? m(msg("Bearer token (optional)"))
+                : m(msg("Management key")),
             description:
               keyNote ?? m(msg("Stored on the environment and never returned to the app.")),
             placeholder: undefined,

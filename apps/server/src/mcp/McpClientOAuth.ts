@@ -1,6 +1,6 @@
 // T3 Code signs agents' MCP servers in itself and keeps the tokens in its secret store.
-// Only the MCP gateway reads them, to add them to the upstream request; they never reach
-// provider config, logs, transcripts or tool output.
+// Only T3's MCP gateway and usage balance polling read them; they never reach provider
+// config, logs, transcripts or tool output.
 import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -15,6 +15,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -243,6 +244,11 @@ function discoveryFrom(
   };
 }
 
+export interface McpClientOAuthChange {
+  readonly kind: "signedIn" | "signedOut" | "lapsed";
+  readonly server: ResolvedMcpServer;
+}
+
 export class McpClientOAuth extends Context.Service<
   McpClientOAuth,
   {
@@ -271,6 +277,8 @@ export class McpClientOAuth extends Context.Service<
     readonly holdsToken: (server: ResolvedMcpServer) => Effect.Effect<boolean>;
     /** Forgets T3's sign-in to the server, and any sign-in still waiting for its address. */
     readonly signOut: (server: ResolvedMcpServer) => Effect.Effect<void, McpClientOAuthError>;
+    /** Emits when a sign-in completes, signs out, or lapses after being rejected. */
+    readonly changes: Stream.Stream<McpClientOAuthChange>;
   }
 >()("t3/mcp/McpClientOAuth") {}
 
@@ -279,6 +287,11 @@ const make = Effect.gen(function* () {
   const http = yield* HttpClient.HttpClient;
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
+  const grantChanges = yield* Effect.acquireRelease(
+    PubSub.unbounded<McpClientOAuthChange>(),
+    PubSub.shutdown,
+  );
+  const emitChange = (change: McpClientOAuthChange) => PubSub.publish(grantChanges, change);
   const pending = new Map<string, PendingSignIn>();
   const discovered = new Map<string, { readonly at: number; readonly value: Discovery | null }>();
   // Per server, so one slow sign-in server never holds another server's requests.
@@ -668,6 +681,7 @@ const make = Effect.gen(function* () {
         yield* keepFresh(key, server, grant);
       }).pipe(Effect.uninterruptible),
     );
+    yield* emitChange({ kind: "signedIn", server });
   });
 
   /**
@@ -704,6 +718,7 @@ const make = Effect.gen(function* () {
               // A token that still works lasts until it expires; then the user signs in again.
               if (!rejected && token.expiresAt !== undefined && token.expiresAt > now) return token;
               yield* forget(server);
+              yield* emitChange({ kind: "lapsed", server });
               return undefined;
             }
             const refreshed = yield* tokenRequest(
@@ -727,6 +742,7 @@ const make = Effect.gen(function* () {
               // Only a refused grant is forgotten; an outage keeps it for the next try.
               if (refreshed.failure.rejected === true && usable === undefined) {
                 yield* forget(server);
+                yield* emitChange({ kind: "lapsed", server });
               }
               return usable;
             }
@@ -856,9 +872,20 @@ const make = Effect.gen(function* () {
         yield* FiberMap.remove(backgroundRefreshes, key);
       }).pipe(Effect.uninterruptible),
     );
+    yield* emitChange({ kind: "signedOut", server });
   });
 
-  return McpClientOAuth.of({ start, complete, status, accessToken, holdsToken, signOut });
+  return McpClientOAuth.of({
+    start,
+    complete,
+    status,
+    accessToken,
+    holdsToken,
+    signOut,
+    get changes() {
+      return Stream.fromPubSub(grantChanges);
+    },
+  });
 });
 
 export const layer = Layer.effect(McpClientOAuth, make);

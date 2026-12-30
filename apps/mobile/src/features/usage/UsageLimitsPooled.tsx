@@ -5,6 +5,12 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
+  accessExpiry,
+  formatAccessExpiryText,
+  formatUsageBalances,
+  usageBalanceCopy,
+} from "@t3tools/client-runtime/usage-balances";
+import {
   collectHttpQuotaSources,
   collectLimitAccounts,
   collectLimitPools,
@@ -32,12 +38,13 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import type { MessageResolver } from "../../i18n/messages";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { environmentPresentations } from "../../state/presentation";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import { useAtomValueWhileVisible } from "../home/home-route-visibility";
-import { refillLabel, ResetCredits, resetLabels } from "./UsageLimitsSection";
+import { refillLabel, ResetCredits, resetLabels, WindowRow } from "./UsageLimitsSection";
 import { usageProviderKind, useProviderColors } from "./usageProviders";
 
 const PACE_LABEL = {
@@ -571,7 +578,6 @@ export function UsageLimitsSection({
   readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
   readonly wide?: boolean;
 }) {
-  const showUsed = useAtomValue(usageLimitsShowUsedAtom) === true;
   const presentations = useAtomValueWhileVisible(
     environmentPresentations.presentationsWithProvidersAtom,
     use(NativeWorkspaceTabActivityContext)?.active ?? true,
@@ -583,6 +589,7 @@ export function UsageLimitsSection({
   const pools = collectLimitPools(collectLimitAccounts(selected), now);
   const quotaSources = collectHttpQuotaSources(selected);
   const m = useMessages();
+  const locale = useFormattingLocale();
   const notices = collectLimitNotices(selected, m);
   const externalLinks = collectExternalUsageLinks(selected, m);
   const colors = useProviderColors();
@@ -600,31 +607,93 @@ export function UsageLimitsSection({
             : gt`No provider on the selected environments reports subscription limits.`}
         </Text>
       ) : null}
-      {quotaSources.map((source) => (
-        <View key={source.key} className="gap-3 rounded-[24px] bg-grouped-card p-4">
-          <Text className="text-base font-t3-medium text-foreground">{source.label}</Text>
-          {source.quotaAccounts?.map((account) => (
-            <View key={account.id} className="gap-1">
-              <Text className="text-sm font-t3-medium text-foreground">{account.label}</Text>
-              {account.windows.map((window) => {
-                const remaining = remainingPercent(window);
-                const reset = resetLabels(window, now, m);
-                return (
-                  <View key={window.id} className="flex-row justify-between gap-3">
-                    <Text className="shrink text-sm text-foreground-muted">{window.label}</Text>
-                    <Text className="text-sm text-foreground-muted">
-                      {showUsed
-                        ? gt`${{ used: usageLimitDisplayPercent(remaining, true) }}% used`
-                        : gt`${{ remaining }}% left`}
-                      {reset ? ` · ${reset.compact}` : ""}
+      {quotaSources.map((source) => {
+        const accounts = source.quotaAccounts ?? [];
+        const singleAccount = accounts.length === 1 ? accounts[0] : undefined;
+        return (
+          <View key={source.key} className="gap-3 rounded-[24px] bg-grouped-card p-4">
+            {singleAccount ? (
+              <View className="flex-row items-center justify-between gap-3">
+                <View className="min-w-0 flex-1 flex-row items-baseline gap-2">
+                  <Text className="text-base font-t3-medium text-foreground">{source.label}</Text>
+                  <Text numberOfLines={1} className="shrink text-xs text-foreground-muted">
+                    {singleAccount.label}
+                  </Text>
+                </View>
+                {singleAccount.manageUrl ? (
+                  <Pressable
+                    accessibilityRole="link"
+                    onPress={() => void tryOpenExternalUrl(singleAccount.manageUrl!)}
+                    className="flex-row items-center gap-1 active:opacity-60"
+                  >
+                    <Text className="text-xs font-t3-medium text-foreground-muted">
+                      {m(usageBalanceCopy.manage)}
                     </Text>
-                  </View>
-                );
-              })}
-            </View>
-          ))}
-        </View>
-      ))}
+                    <SymbolView
+                      name="arrow.up.right"
+                      size={11}
+                      tintColorClassName="accent-icon-muted"
+                    />
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : (
+              <Text className="text-base font-t3-medium text-foreground">{source.label}</Text>
+            )}
+            {accounts.map((account) => {
+              const expiry = accessExpiry(account, now);
+              return (
+                <View key={account.id} className="gap-2">
+                  {!singleAccount ? (
+                    <View className="flex-row items-center justify-between gap-3">
+                      <Text className="text-sm font-t3-medium text-foreground">
+                        {account.label}
+                      </Text>
+                      {account.manageUrl ? (
+                        <Pressable
+                          accessibilityRole="link"
+                          onPress={() => void tryOpenExternalUrl(account.manageUrl!)}
+                          className="flex-row items-center gap-1 active:opacity-60"
+                        >
+                          <Text className="text-xs font-t3-medium text-foreground-muted">
+                            {m(usageBalanceCopy.manage)}
+                          </Text>
+                          <SymbolView
+                            name="arrow.up.right"
+                            size={11}
+                            tintColorClassName="accent-icon-muted"
+                          />
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
+                  {account.balances && account.balances.length > 0 ? (
+                    <Text className="text-sm font-t3-medium tabular-nums text-foreground">
+                      {formatUsageBalances(account.balances, locale)}
+                    </Text>
+                  ) : null}
+                  {account.windows.map((window) => (
+                    <WindowRow key={window.id} window={window} color={null} now={now} />
+                  ))}
+                  {expiry ? (
+                    <Text
+                      className={
+                        expiry.expired
+                          ? "text-xs text-red-500"
+                          : expiry.soon
+                            ? "text-xs text-amber-500"
+                            : "text-xs text-foreground-muted"
+                      }
+                    >
+                      {formatAccessExpiryText(expiry, m, locale, now)}
+                    </Text>
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+        );
+      })}
       {pools.map((pool) => {
         const windows = displayLimitWindows(pool);
         const single = pool.accounts.length === 1 ? pool.accounts[0] : undefined;
